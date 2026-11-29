@@ -2,7 +2,7 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const db = require('../core/db');
-const { CORRECTOR_REV, TRACKS_TAG, isGroqModel, geminiModelFor } = require('../ai/corrector');
+const { CORRECTOR_REV, TRACKS_TAG, isMistralModel, geminiModelFor } = require('../ai/corrector');
 let notify = null;
 try { notify = require('./notify'); } catch (e) { notify = null; }
 let filler = null;
@@ -619,7 +619,7 @@ const BATCH_MODELS = [
   { code: 'd', model: '', label: 'الافتراضي' },
   { code: '1', model: 'gemini-3.1-flash-lite', label: '3.1 لايت' },
   { code: '5', model: 'gemini-3.5-flash-lite', label: '3.5 لايت' },
-  { code: 'g', model: 'groq', label: 'Groq' }
+  { code: 'm', model: 'mistral', label: 'Mistral' }
 ];
 
 function trackRows(h, r) {
@@ -639,7 +639,7 @@ function trackRows(h, r) {
 }
 
 async function onModelCallback(cq) {
-  const m = /^bm:([0-9a-f]{8}):([d15g])$/.exec(String(cq.data || ''));
+  const m = /^bm:([0-9a-f]{8}):([d15m])$/.exec(String(cq.data || ''));
   const r = m && reqs.get(m[1]);
   const opt = m && BATCH_MODELS.find(x => x.code === m[2]);
   if (!r || !opt || !r.count) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
@@ -1253,7 +1253,7 @@ const CORRECTOR_PRESETS = [
   { id: 'gemini-3.1-flash-lite', label: '3.1 لايت' },
   { id: 'gemini-3.5-flash-lite', label: '3.5 لايت' },
   { id: 'gemini-3.6-flash', label: '3.6 فلاش' },
-  { id: 'groq', label: 'Groq' }
+  { id: 'mistral', label: 'Mistral' }
 ];
 function currentCorrectorModel() {
   const saved = String(settings.get('corrector_model') || '').trim();
@@ -1262,7 +1262,7 @@ function currentCorrectorModel() {
     const raw = ctx && ctx.rawConfig;
     let d;
     try { d = JSON.parse(raw); } catch { d = JSON.parse(decodeURIComponent(raw)); }
-    return isGroqModel(d.model) ? 'groq' : String(d.model || 'gemini-3.1-flash-lite');
+    return isMistralModel(d.model) ? 'mistral' : String(d.model || 'gemini-3.1-flash-lite');
   } catch { return 'gemini-3.1-flash-lite'; }
 }
 const SRC_NAME = { tg: 'من تلغرام', env: 'من ريندر', def: 'افتراضي' };

@@ -261,8 +261,8 @@ const modelWon = new Map();
 const MODEL_WON_TTL_MS = 6 * 3600 * 1000;
 function shortModelName(m) {
   const s = String(m || '').replace(/^models\//, '').trim();
-  if (s === 'groq' || /^qwen\//i.test(s)) return 'Groq';
-  try { if (require('../ai/corrector').isGroqModel(s)) return 'Groq'; } catch {}
+  if (/^(groq|mistral|ministral|open-mistral|magistral|codestral)[-\w.]*$/i.test(s)) return 'Mistral';
+  try { if (require('../ai/corrector').isMistralModel(s)) return 'Mistral'; } catch {}
   let r = s.match(/^gemini-(\d+(?:\.\d+)?)-flash-lite/i);
   if (r) return r[1] + ' لايت';
   r = s.match(/^gemini-(\d+(?:\.\d+)?)-flash/i);
@@ -504,8 +504,8 @@ async function modelReport(ev) {
   const trk = (KIND[ev.label] || ev.label || '') ? 'تراك ' + (ev.trackNum || '؟') + ' ' + latin(KIND[ev.label] || ev.label) : '';
 
   const out = [];
-  if (kind === 'groq-unavailable') {
-    out.push('Groq غير متاح لهذا الإعداد. المصحح يستخدم ' + latin(shortModelName(ev.other)) + '.');
+  if (kind === 'mistral-unavailable') {
+    out.push('Mistral غير متاح لهذا الإعداد. المصحح يستخدم ' + latin(shortModelName(ev.other)) + '.');
   } else if (kind === 'provider-failed') {
     const msg = providerFailureText(Array.isArray(ev.models) ? ev.models : [ev.model, ev.other]);
     if (!msg) return;
@@ -530,9 +530,9 @@ async function modelReport(ev) {
   enqueue(outLines.join('\n'), null, codeEntities(outLines, [{ mark: '🎬', needle: shownId }]), kind !== 'both-failed' && kind !== 'provider-failed');
 }
 
-function groqKeyEvent(suffix) {
+function mistralKeyEvent(suffix) {
   if (!/^[A-Za-z0-9_-]{1,4}$/.test(String(suffix))) return;
-  enqueue('Groq: API key ...' + suffix + ' rejected (HTTP 401).', null, null, false);
+  enqueue('Mistral: API key ...' + suffix + ' rejected (HTTP 401).', null, null, false);
 }
 
 function modelEvent(ev) {
@@ -740,4 +740,4 @@ if (ENABLED) {
   console.log('[إشعار] تيليغرام غير مفعّل (أحد المتغيرين غير موجود) ⟵ أكتفي بسطر الملخص في اللوغ.');
 }
 
-module.exports = { trackEvent, modelEvent, groqKeyEvent, sourcesEvent, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };
+module.exports = { trackEvent, modelEvent, mistralKeyEvent, sourcesEvent, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };

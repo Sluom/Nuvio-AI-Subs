@@ -46,7 +46,7 @@ function validate(key, value) {
   if (key === 'srt_slots') return normalizeSlots(value, SRT_SLOT_CHOICES);
   if (key === 'corrector_model') {
     const v = trimEnv(value);
-    return ['', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'groq'].includes(v) ? { ok: true, value: v } : { ok: false };
+    return ['', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'mistral'].includes(v) ? { ok: true, value: v } : { ok: false };
   }
   if (key === 'search_model') {
     const v = trimEnv(value);

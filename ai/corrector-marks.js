@@ -345,8 +345,8 @@ async function classifyNames(cands, keysArray, modelName, deps) {
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent } = deps;
   const model = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   const parts = [];
-  const batch = deps.groqText ? deps.groqClassifyBatch : CLASSIFY_BATCH;
-  const workers = deps.groqText ? deps.groqClassifyWorkers : CLASSIFY_CONC;
+  const batch = deps.mistralText ? deps.mistralClassifyBatch : CLASSIFY_BATCH;
+  const workers = deps.mistralText ? deps.mistralClassifyWorkers : CLASSIFY_CONC;
   for (let i = 0; i < cands.length; i += batch) parts.push(cands.slice(i, i + batch));
   let nextPart = 0, noKeys = false;
   const tCls = Date.now();
@@ -371,9 +371,9 @@ ${JSON.stringify(part)}`;
       }
       return [...expected].every(word => out.has(word));
     }
-    if (deps.groqText) {
+    if (deps.mistralText) {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const r = await deps.groqText(prompt, { temperature: 0, expectedOutputTokens: Math.max(256, part.length * 24) });
+        const r = await deps.mistralText(prompt, { temperature: 0, expectedOutputTokens: Math.max(256, part.length * 24) });
         if (r.status === 'too_large') {
           if (part.length <= 1) return false;
           const mid = Math.ceil(part.length / 2);
@@ -387,7 +387,7 @@ ${JSON.stringify(part)}`;
         try {
           const arr = JSON.parse(r.text.replace(/```json|```/g, '').trim());
           if (acceptLabels(arr)) {
-            console.log(`[Groq Classify ✅] ${part.length} names | ...${r.keySuffix}`);
+            console.log(`[Mistral Classify ✅] ${part.length} names | ...${r.keySuffix}`);
             return true;
           }
         } catch {}
@@ -427,7 +427,7 @@ ${JSON.stringify(part)}`;
     while (!noKeys && nextPart < parts.length) {
       const part = parts[nextPart++];
       const ok = await runPart(part);
-      if (deps.groqText && ok) okParts++;
+      if (deps.mistralText && ok) okParts++;
     }
   }));
   out.complete = okParts === parts.length;

@@ -20,11 +20,33 @@ function retryAfterMs(headers, now = Date.now()) {
   return Number.isFinite(date) ? Math.max(0, date - now) : null;
 }
 
-function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, reasoningEffort, tpm, rpm, onDeadKey = () => {}, timeout = 60000, maxWait = 60000, httpAgent, httpsAgent }) {
+// Mistral may return the answer as a string or as an array of chunks (text / thinking).
+function contentText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts = content.filter(c => typeof c === 'string' || (c && c.type === 'text' && typeof c.text === 'string'));
+  return parts.length ? parts.map(c => (typeof c === 'string' ? c : c.text)).join('') : null;
+}
+
+// Fallback for replies whose inner quotation marks were not escaped (invalid JSON). Every line still goes
+// through the corrector's normal word-preservation checks afterwards.
+function lenientIdTexts(raw) {
+  const text = String(raw || '').replace(/```(?:json)?/gi, '');
+  const re = /\{\s*"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"([\s\S]*?)"\s*\}(?=\s*(?:,\s*\{\s*"id"|\]|$))/g;
+  const map = new Map();
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const t = m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+    if (t) map.set(Number(m[1]), t);
+  }
+  return map.size ? map : null;
+}
+
+function createMistralProvider({ axios, model, keys, maxWorkers, maxOutputTokens, reasoningEffort, tpm, rpm, minGapMs = 0, maxPerKey = 1, onDeadKey = () => {}, timeout = 60000, maxWait = 60000, httpAgent, httpsAgent }) {
   const pool = parseKeys(Array.isArray(keys) ? keys.join(',') : keys);
-  const dead = new Set(), cooldown = new Map(), busy = new Set();
+  const dead = new Set(), cooldown = new Map(), busy = new Map();
   const usage = [];
-  let cursor = 0, active = 0, orgUntil = 0;
+  let cursor = 0, active = 0, orgUntil = 0, lastStart = 0, rateHits = 0;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const alive = () => pool.filter(key => !dead.has(key)).length;
   const enabled = () => alive() > 0;
@@ -37,13 +59,14 @@ function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, r
       const now = Date.now();
       prune(now);
       const used = usage.reduce((sum, x) => sum + x.tokens, 0);
-      if (active < maxWorkers && now >= orgUntil && (!tpm || used + tokens <= tpm) && (!rpm || usage.length < rpm)) {
+      if (active < maxWorkers && now >= orgUntil && now >= lastStart + minGapMs && (!tpm || used + tokens <= tpm) && (!rpm || usage.length < rpm)) {
         for (let i = 0; i < pool.length; i++) {
           const key = pool[cursor++ % pool.length];
-          if (dead.has(key) || busy.has(key) || (cooldown.get(key) || 0) > now) continue;
-          busy.add(key);
+          if (dead.has(key) || (busy.get(key) || 0) >= maxPerKey || (cooldown.get(key) || 0) > now) continue;
+          busy.set(key, (busy.get(key) || 0) + 1);
           active++;
           const entry = { at: now, tokens };
+          lastStart = now;
           usage.push(entry);
           return { key, entry };
         }
@@ -57,24 +80,24 @@ function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, r
     const inputTokens = estimateTokens(prompt) + 64;
     const outputTokens = Math.max(128, Math.ceil(expectedOutputTokens));
     if (outputTokens > maxOutputTokens || (tpm && inputTokens + outputTokens > tpm)) {
-      console.log(`[Groq split] estimated input=${inputTokens} output=${outputTokens}`);
+      console.log(`[Mistral split] estimated input=${inputTokens} output=${outputTokens}`);
       return { status: 'too_large' };
     }
     const lease = await acquire(inputTokens + outputTokens, cancelled);
     if (!lease.key) {
-      if (lease.status !== 'cancelled') console.log(`[Groq] ${lease.status}: no available key within request budget`);
+      if (lease.status !== 'cancelled') console.log(`[Mistral] ${lease.status}: no available key within request budget`);
       return { status: lease.status };
     }
     const { key, entry } = lease;
     try {
       if (cancelled && cancelled()) { entry.tokens = 0; return { status: 'cancelled' }; }
       if (typeof onAttempt === 'function') onAttempt();
-      const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+      const response = await axios.post('https://api.mistral.ai/v1/chat/completions', {
         model,
         messages: [{ role: 'user', content: prompt }],
         temperature,
-        max_completion_tokens: outputTokens,
-        ...(reasoningEffort ? { reasoning_effort: reasoningEffort, reasoning_format: 'hidden' } : {})
+        max_tokens: outputTokens,
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {})
       }, {
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
         timeout, httpAgent, httpsAgent, maxContentLength: 20 * 1024 * 1024
@@ -83,10 +106,11 @@ function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, r
       if (Number.isFinite(actual) && actual >= 0) entry.tokens = actual;
       const choice = response.data?.choices?.[0];
       if (choice?.finish_reason === 'length') {
-        console.log(`[Groq] Truncated response via ...${key.slice(-4)}`);
+        console.log(`[Mistral] Truncated response via ...${key.slice(-4)}`);
         return { status: 'too_large' };
       }
-      const text = choice?.message?.content;
+      rateHits = 0;
+      const text = contentText(choice?.message?.content);
       if (typeof text !== 'string' || !text.trim() || (choice.finish_reason && choice.finish_reason !== 'stop')) return { status: 'bad_format' };
       return { status: 'ok', text, keySuffix: key.slice(-4) };
     } catch (e) {
@@ -96,16 +120,17 @@ function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, r
         if (!dead.has(key)) {
           dead.add(key);
           const suffix = key.slice(-4);
-          console.log(`[Groq dead key] ...${suffix} (HTTP 401)`);
+          console.log(`[Mistral dead key] ...${suffix} (HTTP 401)`);
           try { onDeadKey(suffix); } catch {}
         }
         return { status: enabled() ? 'retry' : 'no_keys' };
       }
       if (status === 429) {
         entry.tokens = 0;
-        const cd = Math.max(1000, retryAfterMs(e.response?.headers) ?? 60000);
+        rateHits++;
+        const cd = Math.max(1000, retryAfterMs(e.response?.headers) ?? Math.min(60000, 5000 * 2 ** Math.min(rateHits - 1, 4)));
         orgUntil = Math.max(orgUntil, Date.now() + cd);
-        console.log(`[Groq rate limit] ...${key.slice(-4)} retry after ${Math.ceil(cd / 1000)}s`);
+        console.log(`[Mistral rate limit] ...${key.slice(-4)} retry after ${Math.ceil(cd / 1000)}s`);
         return { status: 'retry' };
       }
       if (status === 413 || (status === 400 && /context.length|too many tokens|token limit|request too large|maximum context|reduce.*tokens/i.test(String(e.response?.data?.error?.message || '')))) {
@@ -114,18 +139,18 @@ function createGroqProvider({ axios, model, keys, maxWorkers, maxOutputTokens, r
       }
       if (status === 400 || status === 403 || status === 404 || status === 422) {
         entry.tokens = 0;
-        console.log(`[Groq request error] ...${key.slice(-4)} HTTP ${status}`);
+        console.log(`[Mistral request error] ...${key.slice(-4)} HTTP ${status}`);
         return { status: 'config_error' };
       }
       cooldown.set(key, Date.now() + 3000);
-      console.log(`[Groq transient error] ...${key.slice(-4)} HTTP ${status || 'network'}`);
+      console.log(`[Mistral transient error] ...${key.slice(-4)} HTTP ${status || 'network'}`);
       return { status: 'retry' };
     } finally {
-      busy.delete(key);
+      if ((busy.get(key) || 0) <= 1) busy.delete(key); else busy.set(key, busy.get(key) - 1);
       active--;
     }
   }
   return { request, enabled, alive, estimateTokens };
 }
 
-module.exports = { createGroqProvider, parseKeys, keyHash, authorized, estimateTokens, retryAfterMs };
+module.exports = { createMistralProvider, parseKeys, keyHash, authorized, estimateTokens, retryAfterMs, contentText, lenientIdTexts };

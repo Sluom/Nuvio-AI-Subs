@@ -179,9 +179,10 @@ function nameSim(q, t) {
 }
 const titleSim = (a, b) => Math.max(nameSim(a, b), 0.9 * nameSim(b, a));
 
+const MISTRAL_LIKE = /^(groq|mistral|ministral|open-mistral|magistral|codestral)[-\w.]*$/i;
 function searchGeminiModel(model) {
   const m = String(model || '').trim();
-  return /^groq$/i.test(m) || /^qwen\//i.test(m) ? DEFAULT_SEARCH_MODEL : (m || DEFAULT_SEARCH_MODEL);
+  return MISTRAL_LIKE.test(m) ? DEFAULT_SEARCH_MODEL : (m || DEFAULT_SEARCH_MODEL);
 }
 
 function geminiCfg() {
@@ -189,7 +190,7 @@ function geminiCfg() {
     const raw = getCtx().rawConfig;
     let d;
     try { d = JSON.parse(raw); } catch { d = JSON.parse(decodeURIComponent(raw)); }
-    return { keys: Array.isArray(d.keys) ? d.keys.filter(k => k && String(k).trim()) : [], model: searchGeminiModel(d.model === 'groq' || /^qwen\//i.test(String(d.model || '')) ? d.translationModel : d.model) };
+    return { keys: Array.isArray(d.keys) ? d.keys.filter(k => k && String(k).trim()) : [], model: searchGeminiModel(MISTRAL_LIKE.test(String(d.model || '')) ? d.translationModel : d.model) };
   } catch (e) {
     return { keys: [], model: '' };
   }

@@ -8,7 +8,7 @@ const { getHebHindiSubs } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
 const { setWyzieKey } = require('./sources/wyzie');
-const { handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isGroqModel, geminiModelFor, GROQ_MODEL, groqAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
+const { handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
 const {
     cancelNextEpisodePrefetch,
     scheduleNextEpisodePrefetch,
@@ -95,7 +95,7 @@ app.post('/api/short-config', async (req, res) => {
     if (!c || typeof c !== 'object' || !Array.isArray(c.keys) || !c.keys.length || !c.keys.every(k => typeof k === 'string' && k.length < 300) || c.keys.length > 200) {
         return res.status(400).json({ error: 'إعداد غير صالح.' });
     }
-    const clean = { keys: [...new Set(c.keys.map(k => k.trim()).filter(k => k && !/^gsk_/i.test(k)))] };
+    const clean = { keys: [...new Set(c.keys.map(k => k.trim()).filter(k => k && !/^(gsk_|mstrl_)/i.test(k)))] };
     if (!clean.keys.length) return res.status(400).json({ error: 'Gemini API key required.' });
     for (const f of SHORT_STR_FIELDS) if (typeof c[f] === 'string' && c[f] && c[f].length < 500) clean[f] = c[f];
     const json = JSON.stringify(clean);
@@ -110,8 +110,8 @@ app.post('/api/short-config', async (req, res) => {
     if (!ok) return res.status(503).json({ error: 'تعذر الحفظ بقاعدة البيانات.' });
     shortCachePut(id, json);
     const selected = selectCorrectorModel(clean.model, settings.get('corrector_model'), '');
-    const groqFallback = isGroqModel(selected) && !groqAvailable(clean.keys);
-    res.json({ id, groqFallback });
+    const mistralFallback = isMistralModel(selected) && !mistralAvailable(clean.keys);
+    res.json({ id, mistralFallback });
 });
 
 const PORT = process.env.PORT || 7000;
@@ -317,8 +317,8 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         let lastR = null;
         const roundPlan = healKind ? correctorRoundPlan(userKeys, userModel) : Array.from({ length: MAX_BACKGROUND_ROUNDS }, (_, i) => ({ model: geminiModelFor(userModel), phase: 'primary', round: i + 1 }));
         let activeModel = roundPlan[0].model;
-        if (healKind && isGroqModel(userModel) && !isGroqModel(activeModel)) {
-            notify.modelEvent({ kind: 'groq-unavailable', label, trackNum, targetId, model: userModel, other: activeModel });
+        if (healKind && isMistralModel(userModel) && !isMistralModel(activeModel)) {
+            notify.modelEvent({ kind: 'mistral-unavailable', label, trackNum, targetId, model: userModel, other: activeModel });
         }
         let lastCompletedModel = null;
         let roundsRun = 0;
@@ -346,7 +346,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 activeModel = step.model;
                 if (step.round === 1) phaseAttempts.clear();
                 if (step.phase === 'rescue' && step.round === 1) {
-                    if (isGroqModel(activeModel) && !groqAvailable(userKeys)) { activeModel = roundPlan[0].model; break; }
+                    if (isMistralModel(activeModel) && !mistralAvailable(userKeys)) { activeModel = roundPlan[0].model; break; }
                     console.log(`[Provider rescue] ${roundPlan[0].model} -> ${activeModel} | missing=${lastR?.missing || 0}`);
                     if (healKind) notify.modelEvent({ kind: 'provider-rescue', label, trackNum, targetId, model: roundPlan[0].model, other: activeModel });
                 }
@@ -385,13 +385,13 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 }
                 console.log('[' + label + '] Track ' + trackNum + ': ناقص ' + r.missing + ' من ' + r.total + ' سطر (جولة ' + round + '/' + roundPlan.length + ')');
                 const nextStep = roundPlan[round];
-                if (healKind && isGroqModel(activeModel) && nextStep && nextStep.phase !== step.phase && phaseAttempts.size) {
+                if (healKind && isMistralModel(activeModel) && nextStep && nextStep.phase !== step.phase && phaseAttempts.size) {
                     notify.modelEvent({ kind: 'provider-failed', label, trackNum, targetId, models: [...phaseAttempts] });
                 }
                 if (nextStep && nextStep.phase === step.phase) await sleep(ROUND_PAUSE_MS);
             }
             if (lastR && (lastR.missing > 0 || lastR.namesComplete === false)) {
-                if (lastR.missing > 0 && healKind && [...attemptedModels].some(isGroqModel)) notify.modelEvent({ kind: 'provider-failed', label, trackNum, targetId, models: [...attemptedModels] });
+                if (lastR.missing > 0 && healKind && [...attemptedModels].some(isMistralModel)) notify.modelEvent({ kind: 'provider-failed', label, trackNum, targetId, models: [...attemptedModels] });
                 if (lastR.namesComplete === false && translationCache[cacheKey]?.complete === false) {
                     translationCache[cacheKey].retryAfter = Date.now() + ROUND_PAUSE_MS;
                 }
@@ -749,9 +749,9 @@ function parseConfig(raw, onError) {
     try {
         let d;
         try { d = JSON.parse(raw); } catch { d = JSON.parse(decodeURIComponent(raw)); }
-        if (Array.isArray(d.keys)) cfg.keys = [...new Set(d.keys.filter(k => typeof k === 'string').map(k => k.trim()).filter(k => k && !/^gsk_/i.test(k)))];
-        if (d.model) cfg.model = isGroqModel(d.model) ? 'groq' : d.model;
-        cfg.translationModel = isGroqModel(cfg.model) ? geminiModelFor(d.translationModel) : geminiModelFor(cfg.model);
+        if (Array.isArray(d.keys)) cfg.keys = [...new Set(d.keys.filter(k => typeof k === 'string').map(k => k.trim()).filter(k => k && !/^(gsk_|mstrl_)/i.test(k)))];
+        if (d.model) cfg.model = isMistralModel(d.model) ? 'mistral' : d.model;
+        cfg.translationModel = isMistralModel(cfg.model) ? geminiModelFor(d.translationModel) : geminiModelFor(cfg.model);
         if (CORRECTOR_MODEL_CHOICES.includes(d.batchCorrectorModel)) cfg.batchCorrectorModel = d.batchCorrectorModel;
         if (d.tmdbKey) cfg.tmdbKey = d.tmdbKey;
         if (d.subdlKey) cfg.subdlKey = String(d.subdlKey).trim();
@@ -769,7 +769,7 @@ function parseConfig(raw, onError) {
 }
 
 const MODELS = [
-    ['groq', 'Groq - ' + GROQ_MODEL],
+    ['mistral', 'Mistral - ' + MISTRAL_MODEL],
     ['gemini-3.1-flash-lite', 'Gemini 3.1 Flash Lite'],
     ['gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite'],
     ['gemma-4-31b-it', 'Gemma 4 31B'],
@@ -856,9 +856,9 @@ input[type="text"],input[type="password"]{width:100%;padding:10px;border-radius:
 <input type="text" id="wyzie-key" placeholder="wyzie-..." value="` + attr(existingWyzieKey) + `">
 </div>
 <div class="input-group" style="margin-top:20px">
-<label>نموذج المصحح (Gemini / Groq)</label>
+<label>نموذج المصحح (Gemini / Mistral)</label>
 <select id="model-select" style="width:100%;padding:10px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#fff">` + modelOptions + `</select>
-<small>Groq يحتاج مفتاح سيرفر وصلاحية لهذا الإعداد. عند تعذّره يرجع المصحح إلى Gemini.</small>
+<small>Mistral يحتاج مفتاح سيرفر وصلاحية لهذا الإعداد. عند تعذّره يرجع المصحح إلى Gemini.</small>
 </div>
 <button class="btn" onclick="generateInstallLink()">` + btnText + `</button>
 <div id="test-link-box" style="display:none;margin-top:20px;padding:12px;background:#0f172a;border-radius:8px;border:1px solid #334155">
@@ -872,10 +872,10 @@ const CUR_ID=${JSON.stringify(req.shortId || '')};
 let LAST_GEMINI_MODEL=${JSON.stringify(existingTranslationModel).replace(/</g, '\\u003c')};
 const parseGeminiKeys=()=>[...new Set(document.getElementById('gemini-keys').value.split(/[\\s,]+/).map(s=>s.trim()).filter(Boolean))];
 document.getElementById('gemini-keys').addEventListener('input',()=>{document.getElementById('key-count').textContent=parseGeminiKeys().length;});
-document.getElementById('model-select').addEventListener('change',e=>{if(e.target.value!=='groq')LAST_GEMINI_MODEL=e.target.value;});
+document.getElementById('model-select').addEventListener('change',e=>{if(e.target.value!=='mistral')LAST_GEMINI_MODEL=e.target.value;});
 function buildConfigObj(){
 const keys=parseGeminiKeys();
-if(keys.some(k=>/^gsk_/i.test(k))){alert('مفاتيح Groq توضع في Render فقط.');return null;}
+if(keys.some(k=>/^(gsk_|mstrl_)/i.test(k))){alert('مفاتيح Mistral توضع في Render فقط.');return null;}
 if(keys.length===0){alert('الرجاء إدخال مفتاح API واحد على الأقل!');return null;}
 const tmdbKey=document.getElementById('tmdb-key').value.trim();
 const subdlKey=document.getElementById('subdl-key').value.trim();
@@ -901,7 +901,7 @@ let c=encodeURIComponent(JSON.stringify(config));
 let short=false;
 try{
 const r=await fetch('/api/short-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:config,id:CUR_ID})});
-if(r.ok){const j=await r.json();if(j&&j.id){c=j.id;short=true;if(j.groqFallback)alert('Groq غير متاح لهذا الإعداد. المصحح راح يستخدم Gemini.');}}
+if(r.ok){const j=await r.json();if(j&&j.id){c=j.id;short=true;if(j.mistralFallback)alert('Mistral غير متاح لهذا الإعداد. المصحح راح يستخدم Gemini.');}}
 }catch(e){}
 if(!short)alert('تعذر إنشاء الرابط القصير (القاعدة غير متاحة)، تم استعمال الرابط الطويل.');
 document.getElementById('test-link-input').value=window.location.origin+'/'+c+'/manifest.json';
