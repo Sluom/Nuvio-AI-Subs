@@ -96,18 +96,10 @@ const TRACKS_REV = String(process.env.TRACKS_REV || '').trim();
 const TRACKS_TAG = (TRACKS_REV && TRACKS_REV !== '0') ? '_t' + TRACKS_REV : '';
 const ELLIPSIS_AUTO = true;
 const DROP_DRAWINGS = true;
-// ===== حجم خط ASS (غيّر الأرقام من هنا) =====
-const ASS_FONT_PCT = 8.4;            // حجم خط الحوار الرئيسي = PlayResY × هذي النسبة %. إذا شفته كبير صغّرها، وإذا صغير كبّرها
+// ===== إزاحة ASS (غيّر الرقم من هنا) =====
 const ASS_MARGIN_V_PCT = 11;         // رفع الترجمة عن الحافة السفلية = PlayResY × هذي النسبة %. (القيمة هي المسافة من أسفل الشاشة لأسفل النص). 0 = ما ينلمس. جرّب بين 10 و20
 const ASS_FALLBACK_PLAYRESY = 288;   // إذا الملف ما فيه PlayResY
-const ASS_FONT_DECIMALS = 0;         // 0 = رقم صحيح، 1 = يسمح بكسر عشري (مثل 22.5)
-const ASS_MAIN_MIN_SHARE = 0.5;      // أقل حصة من أسطر الحوار لازم تغطيها مجموعة الستايلات ذات الحجم الواحد حتى ينكبر الملف (0.5 = 50%)
-const ASS_SCALE_OUTLINE = true;      // true = يكبّر الـOutline مع الخط. false = يبقى مثل الملف الأصلي
-const ASS_OUTLINE_AMOUNT = 1;      // كم من التكبير ينطبق على الـOutline: 1 كامل، 0.5 نص، 0.25 ربع، 0 = بدون
-const ASS_SCALE_SHADOW = true;       // true = يكبّر الـShadow مع الخط. false = يبقى مثل الملف الأصلي
-const ASS_SHADOW_AMOUNT = 1;       // كم من التكبير ينطبق على الـShadow: 1 كامل، 0.5 نص، 0.25 ربع، 0 = بدون
-const ASS_BOLD_OFF = false;          // true = يطفّي الـBold بالستايل الرئيسي (وبالستايلات اللي معه). false = ما ينلمس
-const ASS_SCALE_OTHER_STYLES = true; // true = أي ستايل ثاني حجمه الأصلي يساوي الرئيسي (مثل Italics) يتكبّر معه. false = الرئيسي فقط
+const ASS_MAIN_MIN_SHARE = 0.5;      // أقل حصة من أسطر الحوار لازم تغطيها مجموعة الستايلات ذات الحجم الواحد حتى تنرفع الترجمة (0.5 = 50%). الحجم هنا يُقرأ فقط لتمييز ستايلات الحوار ولا يتغيّر
 const TERM_CHARS = '.…!؟?،,؛:';
 const HAS_ARABIC = /[\u0600-\u06FF]/;
 const DASH_RE = /^[-–—]/;
@@ -1121,9 +1113,9 @@ function parseAssKeepingStructure(text) {
   });
   return { lines, cues, slots };
 }
-function applyAssFontSize(lines) {
+function applyAssOffset(lines) {
   const info = { changed: false };
-  const fail = why => { info.reason = why; console.log('[حجم ASS] ما تغيّر شي: ' + why); return info; };
+  const fail = why => { info.reason = why; console.log('[إزاحة ASS] ما تغيّر شي: ' + why); return info; };
   let sect = '', playResY = 0, fmt = null;
   const styles = new Map();
   for (let i = 0; i < lines.length; i++) {
@@ -1145,8 +1137,10 @@ function applyAssFontSize(lines) {
     }
   }
   if (!fmt) return fail('ما لقيت سطر Format تحت [V4+ Styles]');
-  const iName = fmt.indexOf('name'), iSize = fmt.indexOf('fontsize'), iOut = fmt.indexOf('outline'), iSh = fmt.indexOf('shadow');
+  const iName = fmt.indexOf('name'), iSize = fmt.indexOf('fontsize');
+  const iAlign = fmt.indexOf('alignment'), iMv = fmt.indexOf('marginv');
   if (iName < 0 || iSize < 0) return fail('سطر Format ما فيه Name أو Fontsize');
+  if (iAlign < 0 || iMv < 0) return fail('سطر Format ما فيه Alignment أو MarginV');
   const counts = new Map();
   let total = 0;
   for (const line of lines) {
@@ -1179,74 +1173,33 @@ function applyAssFontSize(lines) {
   let oldSize = 0, grp = null;
   for (const [sz, g] of groups) if (!grp || g.n > grp.n) { oldSize = sz; grp = g; }
   if (grp.n / total < ASS_MAIN_MIN_SHARE) return fail(`ما في مجموعة حجم واضحة (الأكبر: حجم ${oldSize} = ${grp.n} من ${total})`);
-  const top = grp.top, topN = grp.n;
-  const st = findStyle(top);
   const usedFallback = !(playResY > 0);
   if (usedFallback) playResY = ASS_FALLBACK_PLAYRESY;
-  const k = Math.pow(10, ASS_FONT_DECIMALS);
-  const target = Math.round(playResY * ASS_FONT_PCT / 100 * k) / k;
-  if (!(target > 0)) return fail('الحجم الجديد طلع صفر');
-  const sizeChanged = target !== oldSize;
-  const ratio = target / oldSize;
+  if (!(ASS_MARGIN_V_PCT > 0)) return fail('الإزاحة متوقفة (ASS_MARGIN_V_PCT = 0)');
+  const to = Math.round(playResY * ASS_MARGIN_V_PCT / 100);
+  if (!(to > 0)) return fail('الإزاحة الجديدة طلعت صفر');
   const lead = s => s.match(/^\s*/)[0];
-  const scale = (entry, idx, amount) => {
-    if (!sizeChanged || idx < 0 || idx >= entry.vals.length) return null;
-    const n = parseFloat(entry.vals[idx]);
-    const a = Number(amount);
-    if (!isFinite(n) || !isFinite(a)) return null;
-    const to = Math.round(n * (1 + (ratio - 1) * a) * 100) / 100;
-    if (to === n) return null;
-    entry.vals[idx] = lead(entry.vals[idx]) + String(to);
-    return { from: n, to };
-  };
-  const iBold = fmt.indexOf('bold');
-  const iAlign = fmt.indexOf('alignment'), iMv = fmt.indexOf('marginv');
-  const applyMargin = entry => {
-    if (!(ASS_MARGIN_V_PCT > 0) || iAlign < 0 || iMv < 0 || iAlign >= entry.vals.length || iMv >= entry.vals.length) return null;
-    const al = parseInt(entry.vals[iAlign], 10);
-    if (![1, 2, 3].includes(al)) return null;
-    const from = parseFloat(entry.vals[iMv]);
-    const to = Math.round(playResY * ASS_MARGIN_V_PCT / 100);
-    if (!(to > 0) || from === to) return null;
-    entry.vals[iMv] = lead(entry.vals[iMv]) + String(to);
-    return { from: isFinite(from) ? from : 0, to };
-  };
-  const restyle = entry => {
-    const r = { outline: null, shadow: null, bold: null };
-    if (ASS_SCALE_OUTLINE) r.outline = scale(entry, iOut, ASS_OUTLINE_AMOUNT);
-    if (ASS_SCALE_SHADOW) r.shadow = scale(entry, iSh, ASS_SHADOW_AMOUNT);
-    if (ASS_BOLD_OFF && iBold >= 0 && iBold < entry.vals.length) {
-      const bv = parseFloat(entry.vals[iBold]);
-      if (isFinite(bv) && bv !== 0) { r.bold = { from: bv, to: 0 }; entry.vals[iBold] = lead(entry.vals[iBold]) + '0'; }
-    }
-    if (sizeChanged) entry.vals[iSize] = lead(entry.vals[iSize]) + String(target);
-    return r;
-  };
-  const main = restyle(st);
-  const marginMain = applyMargin(st);
-  if (!sizeChanged && !main.bold && !marginMain) return fail(`الستايل ${top} حجمه أصلاً ${oldSize} (نفس الهدف، PlayResY=${playResY})`);
-  lines[st.i] = st.prefix + st.vals.join(',');
-  const others = [];
-  if (ASS_SCALE_OTHER_STYLES) {
-    const done = new Set([st.i]);
-    for (const nm of counts.keys()) {
-      let sv = styles.get(nm);
-      if (!sv) for (const [k2, v2] of styles) if (k2.toLowerCase() === nm.toLowerCase()) { sv = v2; break; }
-      if (!sv || done.has(sv.i)) continue;
-      done.add(sv.i);
-      if (parseFloat(sv.vals[iSize]) !== oldSize) continue;
-      const before = sv.vals.join(',');
-      restyle(sv);
-      applyMargin(sv);
-      if (sv.vals.join(',') !== before) { lines[sv.i] = sv.prefix + sv.vals.join(','); others.push(nm); }
-    }
+  const moved = [];
+  const done = new Set();
+  for (const nm of counts.keys()) {
+    const sv = findStyle(nm);
+    if (!sv || done.has(sv.i)) continue;
+    done.add(sv.i);
+    if (parseFloat(sv.vals[iSize]) !== oldSize) continue;
+    if (iAlign >= sv.vals.length || iMv >= sv.vals.length) continue;
+    if (![1, 2, 3].includes(parseInt(sv.vals[iAlign], 10))) continue;
+    const from = parseFloat(sv.vals[iMv]);
+    if (from === to) continue;
+    sv.vals[iMv] = lead(sv.vals[iMv]) + String(to);
+    lines[sv.i] = sv.prefix + sv.vals.join(',');
+    moved.push(nm);
   }
-  const { outline, shadow, bold } = main;
-  return Object.assign(info, { changed: true, style: top, from: oldSize, to: target, playResY, usedFallback, outline, shadow, bold, margin: marginMain, others, share: topN / total });
+  if (!moved.length) return fail(`الإزاحة أصلاً ${to} أو الستايل مو سفلي (PlayResY=${playResY})`);
+  return Object.assign(info, { changed: true, styles: moved, to, playResY, usedFallback, share: grp.n / total });
 }
 function rebuildAss(parsed, texts) {
   const out = parsed.lines.slice();
-  try { applyAssFontSize(out); } catch (e) { console.log('[حجم ASS] تعذر: ' + (e && e.message)); }
+  try { applyAssOffset(out); } catch (e) { console.log('[إزاحة ASS] تعذر: ' + (e && e.message)); }
   const drop = new Set();
   parsed.slots.forEach((lineIdx, k) => {
     if (DROP_DRAWINGS && DRAWING_RE.test(texts[k])) { drop.add(lineIdx); return; }
