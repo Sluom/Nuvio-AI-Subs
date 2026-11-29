@@ -920,7 +920,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text)) t = stripBrackets(fixArabicPunctuation(t));
       return (results[i] != null && needsTranslation(c.text)) ? wrapLongSubtitleLine(t) : t;
     }),
-    missing
+    missing,
+    translatable: toDo.length + fromCache
   };
 }
 function parseExternalIds(targetId) {
@@ -1017,7 +1018,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio] ${cues.length} cues -> CHUNK=${getDynamicChunkSize(modelName)} | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
-  const { texts: finalTranslations, missing } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
+  const { texts: finalTranslations, missing, translatable } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
@@ -1033,7 +1034,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     srtOutput += `${counter}\n${sTime} --> ${eTime}\n${text.trim()}\n\n`;
     counter++;
   });
-  return { content: srtOutput, missing, total: cues.length, failed: false };
+  return { content: srtOutput, missing, translatable, total: cues.length, failed: false };
 }
 async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
@@ -1052,13 +1053,13 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
-  const { texts: finalTranslations, missing } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
+  const { texts: finalTranslations, missing, translatable } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
   if (isRealAss) {
     const texts = cues.map((c, i) => {
       const t = finalTranslations[i];
       return (!needsTranslation(c.text) || t === normalizeLineBreakArtifacts(c.text)) ? c.text : t;
     });
-    return { content: rebuildAss(parsed, texts) + '\n', missing, total: cues.length, failed: false };
+    return { content: rebuildAss(parsed, texts) + '\n', missing, translatable, total: cues.length, failed: false };
   }
   const assLines = [];
   cues.forEach((c, idx) => {
@@ -1067,7 +1068,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     if (text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0) return;
     assLines.push(`Dialogue: 0,${c.start},${c.end},Default,,0,0,0,,${text.trim().replace(/\n/g, '\\N')}`);
   });
-  return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, total: cues.length, failed: false };
+  return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, translatable, total: cues.length, failed: false };
 }
 async function handleTranslationSrt(subUrl, keysArray, modelName) {
   return (await handleTranslationSrtDetailed(subUrl, keysArray, modelName)).content;

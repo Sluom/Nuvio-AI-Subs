@@ -327,12 +327,14 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         let healTried = false;
         let healed = false;
         const spellAcc = new Map();
+        const isAiLabel = label === 'SRT' || label === 'ASS';
+        const aiFailInfo = r => (r && r.translatable > 0 && r.missing >= r.translatable) ? { all: true } : null;
         const note = (kind, r, extra) => {
-            if (!healKind) return;
+            if (!healKind && !isAiLabel) return;
             try {
                 notify.trackEvent({
-                    kind, label, trackNum, targetId, url: curUrl, isPrefetch, cacheKey, model: lastCompletedModel, actualModel: true,
-                    ms: Date.now() - t0, total: r && r.total, missing: r && r.missing, namesComplete: r && r.namesComplete, rejected: r && r.rejected, failInfo: r && r.failInfo,
+                    kind, label, trackNum, targetId, url: curUrl, isPrefetch, cacheKey, model: lastCompletedModel || (isAiLabel ? activeModel : null), actualModel: true,
+                    ms: Date.now() - t0, total: r && r.total, missing: r && r.missing, namesComplete: r && r.namesComplete, rejected: r && r.rejected, failInfo: isAiLabel ? aiFailInfo(r) : (r && r.failInfo),
                     spell: spellAcc.size ? [...spellAcc.entries()].sort((a, b) => b[1] - a[1]) : null,
                     healTried, healed, rounds: roundsRun,
                     loadDoc: k => db.loadDoc('job', k),

@@ -12,6 +12,7 @@ const CINEMETA_TTL_MS = 6 * 3600 * 1000;
 const CINEMETA_MAX = 100;
 const RLM = '‏';
 const KIND = { 'ARA-ASS': 'ASS', 'ARA-SRT': 'SRT' };
+const AI_KIND = { SRT: 'SRT', ASS: 'ASS' };
 
 const queue = [];
 const recentTexts = new Map();
@@ -322,8 +323,9 @@ async function pinStatus(ev, slot) {
 }
 
 async function report(ev) {
-  statTrack(ev);
-  const doneBy = takeModelWon(ev);
+  const isAi = !!AI_KIND[ev.label];
+  if (!isAi) statTrack(ev);
+  const doneBy = takeModelWon(ev) || (isAi && ev.model ? shortModelName(ev.model) : null);
   let ep;
   try { ep = await describeEpisode(ev.targetId); } catch (e) { ep = null; }
   if (!ep) ep = { text: String(ev.targetId || ''), alt: null };
@@ -336,7 +338,7 @@ async function report(ev) {
   const workId = ttMatch ? ttMatch[1] : idStr;
 
   const kindName = KIND[ev.label] || ev.label;
-  const head = kindName + ' تراك ' + ev.trackNum;
+  const head = (isAi ? 'ترجمة AI ' : '') + kindName + ' تراك ' + ev.trackNum;
   const why = ev.isPrefetch ? 'تجهيز تلقائي للحلقة التالية' : 'بضغطة منك';
   const src = siteOfUrl(ev.url);
   const secs = Math.max(0, Math.round((ev.ms || 0) / 1000));
@@ -347,7 +349,7 @@ async function report(ev) {
   let detail = [];
   let retryKinds = null;
 
-  const tgHead = 'تراك ' + ev.trackNum + ' ' + latin(kindName);
+  const tgHead = isAi ? 'ترجمة ' + latin('AI ' + kindName) + (/^\d+$/.test(String(ev.trackNum)) ? ' تراك ' + ev.trackNum : '') : 'تراك ' + ev.trackNum + ' ' + latin(kindName);
 
   const pinSlot = ev.label === 'ARA-ASS' ? 'a' : ev.label === 'ARA-SRT' ? 's' : '';
   let pinSt = { state: 'off', pin: null };
