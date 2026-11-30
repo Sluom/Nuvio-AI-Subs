@@ -10,7 +10,7 @@ const TRACKS_DB = 'nuvio_tracks';
 const CACHE_VERSION = 'v1';
 const TTL_DAYS = 120;
 const TRACKS_TTL_DAYS = 90;
-const LISTS_TTL_DAYS = 4;
+const LISTS_TTL_DAYS = 7;
 const LISTS_COLL = 'lists';
 const RAW_NS = 'rawsrt';
 const DAY_SECONDS = 24 * 60 * 60;
@@ -409,4 +409,4 @@ async function deleteSrcPins(imdb) {
   }
 }
 
-module.exports = { init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+module.exports = { LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };

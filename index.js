@@ -1339,7 +1339,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
             if (stored.length) {
                 db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, subs: stored })
-                    .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (4 أيام)'); })
+                    .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (' + db.LISTS_TTL_DAYS + ' أيام)'); })
                     .catch(() => {});
             }
         }
