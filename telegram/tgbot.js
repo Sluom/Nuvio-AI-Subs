@@ -25,7 +25,6 @@ const PORT = process.env.PORT || 7000;
 const NS = 'adj';
 const POLL_SEC = 25;
 const ERR_LOG_GAP_MS = 10 * 60 * 1000;
-const MAX_PANELS = 200;
 const RLM = '‏';
 const LRI = '⁦';
 const PDI = '⁩';
@@ -42,7 +41,7 @@ const scrub = s => {
 const keyOf = d => [d.label, d.targetId, 'track' + d.trackNum].join('_') + (d.tracksTag || '');
 const hashOf = key => crypto.createHash('sha1').update(String(key)).digest('hex').slice(0, 8);
 
-const panels = new Map();
+let pendingClear = null;
 let last = null;
 let lastErrLogAt = 0;
 
@@ -180,8 +179,7 @@ async function clearTrack(targetId, ext, track, withLines) {
   return res;
 }
 
-async function headOf(d) {
-  const id = String(d.targetId || '');
+async function headOf(id) {
   const isMovie = /^tt\d+$/.test(id);
   let title = null, ep = null;
   if (notify) {
@@ -191,8 +189,9 @@ async function headOf(d) {
   }
   const lines = [];
   lines.push(rtl('🎬 ' + latin(title || id)));
-  if (!isMovie) lines.push(rtl('📺 ' + ((ep && ep.text) || id)));
-  lines.push(rtl('📄 تراك ' + d.trackNum + ' ' + latin(String(d.ext).toUpperCase())));
+  const rq = parseRequest(id);
+  if (!isMovie) lines.push(rtl('📺 ' + ((ep && ep.text) || (rq && rq.episode != null
+    ? 'الموسم ' + rq.season + ' الحلقة ' + rq.episode : id))));
   return lines;
 }
 
@@ -206,44 +205,60 @@ async function loadLast() {
   return last;
 }
 
-function rememberPanel(d, head) {
-  const h = hashOf(d.key);
-  panels.delete(h);
-  panels.set(h, { d, head });
-  while (panels.size > MAX_PANELS) panels.delete(panels.keys().next().value);
-  return h;
-}
-
-async function askClear(chatId, d, head) {
-  const h = rememberPanel(d, head);
-  const text = [rtl('🗑 مسح آخر حلقة'), ...head.slice(0, 2),
-    rtl('راح أمسح كل تراكاتها (SRT وASS) من الذاكرة، وتنترجم من جديد بالضغطة الجاية.'),
-    rtl('الملف الأصلي المحفوظ يبقى. متأكد؟')].join('\n');
-  const b = (t, op) => ({ text: t, callback_data: op + ':' + h });
-  await tg('sendMessage', { chat_id: chatId, text, reply_markup: { inline_keyboard: [[b('✅ نعم، امسح', 'cy'), b('إلغاء', 'cn')]] }, disable_web_page_preview: true });
+async function showClearPrompt(chatId, targetId, messageId) {
+  pendingClear = null;
+  const head = targetId ? await headOf(targetId) : [];
+  const token = crypto.randomBytes(12).toString('hex');
+  const text = [
+    rtl(messageId ? '🗑 مسح ترجمة الحلقة المحددة' : '🗑 مسح ترجمة آخر حلقة'),
+    ...head,
+    ...(targetId ? [
+      rtl('راح أمسح كل تراكاتها (SRT وASS) من الذاكرة، وتنترجم من جديد بالضغطة الجاية.'),
+      rtl('الملف الأصلي وترتيب التراكات يبقون.')
+    ] : [rtl('ما في حلقة شغّلتها بعد حتى أمسحها.')]),
+    rtl('حتى تختار حلقة ثانية، ابعث معرّفها هنا، مثال: ' + latin('tt1234567:2:5'))
+  ].join('\n');
+  const buttons = [];
+  if (targetId) buttons.push({ text: '✅ نعم، امسح', callback_data: 'cy:' + token });
+  buttons.push({ text: 'إلغاء', callback_data: 'cn:' + token });
+  const prompt = { chat_id: chatId, text, reply_markup: { inline_keyboard: [buttons] }, disable_web_page_preview: true };
+  // Arm only the buttons Telegram has acknowledged displaying.
+  const result = messageId
+    ? await tg('editMessageText', { ...prompt, message_id: messageId })
+    : await tg('sendMessage', prompt);
+  if (result && result.message_id) {
+    pendingClear = { chatId, messageId: result.message_id, token, targetId, head };
+  }
 }
 
 async function sendAskClear(chatId) {
+  pendingClear = null;
   const d = await loadLast();
-  if (!d) {
-    await tg('sendMessage', { chat_id: chatId, text: rtl('ما في حلقة شغّلتها بعد حتى أمسحها.') });
-    return;
-  }
-  await askClear(chatId, d, await headOf(d));
+  await showClearPrompt(chatId, d && d.targetId);
 }
 
-async function onClearCallback(cq, op, h, panel) {
+async function onClearCallback(cq) {
   const msg = cq.message;
-  if (op === 'cn') {
+  const m = /^(cy|cn):([0-9a-f]{24})$/.exec(String(cq.data || ''));
+  const prompt = pendingClear;
+  if (!m || !prompt || prompt.token !== m[2] || prompt.chatId !== msg.chat.id || prompt.messageId !== msg.message_id) {
+    await answerCb(cq, 'هذا التأكيد قديم، استخدم الأزرار الحالية أو ابعث /clear من جديد');
+    return;
+  }
+  if (m[1] === 'cy' && !prompt.targetId) {
+    await answerCb(cq, 'ابعث معرّف الحلقة أولاً');
+    return;
+  }
+  pendingClear = null;
+  if (m[1] === 'cn') {
     await answerCb(cq, 'تم الإلغاء');
     await editMsg(msg, rtl('تم الإلغاء، ما انمسح شي.'));
     return;
   }
-  panels.delete(h);
   await answerCb(cq, 'جاري المسح...');
-  const r = await clearEpisode(panel.d.targetId);
+  const r = await clearEpisode(prompt.targetId);
   console.log('[بوت التحكم] مسح الحلقة ' + r.ids.join(' + ') + ': ' + r.tracks + ' تراك، ' + r.lines + ' كاش أسطر' + (r.failed ? ' | ' + r.failed + ' خطوة فشلت' : ''));
-  const out = [rtl('🗑 تم مسح الحلقة'), ...panel.head.slice(0, 2),
+  const out = [rtl('🗑 تم مسح الحلقة'), ...prompt.head,
     rtl('🎞 تراكات انمسحت: ' + r.tracks),
     rtl('📄 كاش أسطر انمسح: ' + r.lines)];
   if (r.failed) out.push(rtl('⚠️ ' + r.failed + ' خطوة ما انمسحت (قاعدة البيانات ما ردّت)، جرّب مرة ثانية.'));
@@ -434,13 +449,6 @@ async function onOrderCallback(cq) {
   else if (!r.pins && !r.tracks && !r.raws && !r.lists) out.push(rtl('ما كان في ترتيب محفوظ لهذي الحلقة.'));
   else out.push(rtl('أول مرة تشغّل الحلقة من Nuvio ينبني الترتيب من جديد.'));
   await editMsg(cq.message, out.join('\n'));
-}
-
-async function onPanelCallback(cq) {
-  const m = /^([a-z]{2}):([0-9a-f]{8})$/.exec(String(cq.data || ''));
-  const panel = m && panels.get(m[2]);
-  if (m && panel && (m[1] === 'cy' || m[1] === 'cn')) return onClearCallback(cq, m[1], m[2], panel);
-  await answerCb(cq, 'انتهت صلاحية هذي الرسالة، ابعث /clear من جديد');
 }
 
 async function onRetryCallback(cq) {
@@ -1417,7 +1425,8 @@ async function handleUpdate(u) {
     if (cq && /^pg:/.test(data)) return await onPurgeCallback(cq);
     if (cq && /^nm:/.test(data)) return await onNamesCallback(cq);
     if (cq && /^rt:/.test(data)) return await onRetryCallback(cq);
-    if (cq) return await onPanelCallback(cq);
+    if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
+    if (cq) return await answerCb(cq, 'خيار غير صالح');
     const text = String((u.message && u.message.text) || '').trim();
     const mm = u.message;
     const isImg = !!(mm && ((Array.isArray(mm.photo) && mm.photo.length) || (mm.document && IMAGE_MIMES.test(String(mm.document.mime_type || '')))));
@@ -1441,8 +1450,17 @@ async function handleUpdate(u) {
     }
     const nmc = /^\/names(?:@\w+)?(?:\s+(.*))?$/i.exec(text);
     if (nmc) { await onNamesCmd(chatId, nmc[1] || ''); return; }
-    if (pendingNames && Date.now() - pendingNames.at < PENDING_TTL_MS && !/^\//.test(text)) { if (await onNamesText(chatId, text)) return; }
     const rq = parseRequest(text);
+    if (rq && pendingClear && pendingClear.chatId === chatId) {
+      try {
+        await showClearPrompt(chatId, rq.targetId, pendingClear.messageId);
+      } catch (e) {
+        logErr('تعذر تحديث تأكيد المسح', e);
+        await tg('sendMessage', { chat_id: chatId, text: rtl('تعذر تحديث رسالة التأكيد. ابعث /clear من جديد.') }).catch(() => {});
+      }
+      return;
+    }
+    if (pendingNames && Date.now() - pendingNames.at < PENDING_TTL_MS && !/^\//.test(text)) { if (await onNamesText(chatId, text)) return; }
     const fq = rq ? null : parseFind(text);
     const er = (!rq && !fq && search.getPendingEp() && Date.now() - search.getPendingEp().at < PENDING_TTL_MS) ? parseEpisode(text) : null;
     const po = pendingOrder && Date.now() - pendingOrder.at < PENDING_TTL_MS;
@@ -1458,7 +1476,7 @@ async function handleUpdate(u) {
     else if (isPurgeCmd(text)) await askPurge(chatId);
     else if (isStopCmd(text)) await stopBatch(chatId);
     else if (isClearCmd(text)) await sendAskClear(chatId);
-    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة كملفات'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة آخر حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
+    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة كملفات'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
     else if (isPlainSearchText(text)) { if (!startSearch(() => onFind(chatId, text))) await tg('sendMessage', { chat_id: chatId, text: rtl(SEARCH_BUSY_TEXT) }).catch(() => {}); }
   } catch (e) {
     logErr('خطأ بمعالجة أمر', e);
@@ -1470,7 +1488,7 @@ let stopped = false;
 
 async function loop() {
   let offset = 0, fails = 0, drained = false;
-  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة آخر حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/20)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
+  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/20)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
   while (!stopped) {
     try {
       if (!drained) {
@@ -1517,5 +1535,5 @@ loadCtx().catch(() => {});
 
 module.exports = {
   start, stop, noteTrack, noteContext, onDrop, enabled: ENABLED,
-  _t: { sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, panels, parseRequest, fetchTracks, startPath, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive: () => !!activeBatch }
+  _t: { sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive: () => !!activeBatch }
 };
