@@ -118,43 +118,25 @@ async function idsOf(targetId) {
   return ids;
 }
 
-async function pinUrlsOf(id) {
-  const out = [];
-  try {
-    const doc = await withTimeout(db.loadDoc('job', 'corr_pins_' + id + TRACKS_TAG), STEP_TIMEOUT_MS);
-    for (const k of ['srt', 'ass']) {
-      if (doc && Array.isArray(doc[k])) for (const it of doc[k]) if (it && it.url) out.push(String(it.url));
-    }
-  } catch (e) {}
-  return out;
-}
-
 const trackKey = (label, id, n) => [label, id, 'track' + n].join('_') + '_' + CORRECTOR_REV + TRACKS_TAG;
 const lineKey = (id, url) => LINE_VERSION + '_' + CORRECTOR_REV + '_' + id + '|' + url;
 
 async function clearEpisode(targetId) {
   const ids = await idsOf(targetId);
-  const res = { ids, tracks: 0, lines: 0, failed: 0 };
+  const res = { ids, corrected: 0, failed: 0 };
   const jobs = [];
   for (const id of ids) {
     for (const label of LABELS) {
       for (let n = 1; n <= MAX_TRACK; n++) {
         const key = trackKey(label, id, n);
         for (const fn of memDrops) { try { fn(key); } catch (e) {} }
-        jobs.push(withTimeout(db.deleteDoc('job', key), STEP_TIMEOUT_MS).then(r => ({ kind: 'track', r })));
+        jobs.push(withTimeout(db.deleteDoc('job', key), STEP_TIMEOUT_MS));
       }
     }
-    const urls = [...new Set(await pinUrlsOf(id))];
-    for (const url of urls) {
-      const key = lineKey(id, url);
-      try { if (shared && shared.getLineCache) shared.getLineCache(key).clear(); } catch (e) {}
-      jobs.push(withTimeout(db.deleteMap('line', key), STEP_TIMEOUT_MS).then(r => ({ kind: 'line', r })));
-    }
   }
-  const done = await Promise.all(jobs);
-  for (const x of done) {
-    if (typeof x.r !== 'number' || x.r < 0) res.failed++;
-    else if (x.r > 0) res[x.kind === 'track' ? 'tracks' : 'lines'] += x.r;
+  for (const deleted of await Promise.all(jobs)) {
+    if (typeof deleted !== 'number' || deleted < 0) res.failed++;
+    else res.corrected += deleted;
   }
   return res;
 }
@@ -213,8 +195,8 @@ async function showClearPrompt(chatId, targetId, messageId) {
     rtl(messageId ? '🗑 مسح ترجمة الحلقة المحددة' : '🗑 مسح ترجمة آخر حلقة'),
     ...head,
     ...(targetId ? [
-      rtl('راح أمسح كل تراكاتها (SRT وASS) من الذاكرة، وتنترجم من جديد بالضغطة الجاية.'),
-      rtl('الملف الأصلي وترتيب التراكات يبقون.')
+      rtl('راح أمسح كل الترجمات المصحّحة المحفوظة لهذي الحلقة (SRT وASS).'),
+      rtl('ملفات التراكات الأصلية وترتيبها وذاكرة الأسطر تبقى.')
     ] : [rtl('ما في حلقة شغّلتها بعد حتى أمسحها.')]),
     rtl('حتى تختار حلقة ثانية، ابعث معرّفها هنا، مثال: ' + latin('tt1234567:2:5'))
   ].join('\n');
@@ -257,12 +239,9 @@ async function onClearCallback(cq) {
   }
   await answerCb(cq, 'جاري المسح...');
   const r = await clearEpisode(prompt.targetId);
-  console.log('[بوت التحكم] مسح الحلقة ' + r.ids.join(' + ') + ': ' + r.tracks + ' تراك، ' + r.lines + ' كاش أسطر' + (r.failed ? ' | ' + r.failed + ' خطوة فشلت' : ''));
-  const out = [rtl('🗑 تم مسح الحلقة'), ...prompt.head,
-    rtl('🎞 تراكات انمسحت: ' + r.tracks),
-    rtl('📄 كاش أسطر انمسح: ' + r.lines)];
-  if (r.failed) out.push(rtl('⚠️ ' + r.failed + ' خطوة ما انمسحت (قاعدة البيانات ما ردّت)، جرّب مرة ثانية.'));
-  else out.push(rtl('شغّل الحلقة من Nuvio وتنترجم من جديد.'));
+  console.log('[بوت التحكم] مسح الترجمات المصحّحة للحلقة ' + r.ids.join(' + ') + ': ' + r.corrected + (r.failed ? ' | ' + r.failed + ' خطوة فشلت' : ''));
+  const out = [rtl('🗑 تم حذف ' + r.corrected + ' من الترجمات المصحّحة'), ...prompt.head];
+  if (r.failed) out.push(rtl('⚠️ ' + r.failed + ' خطوة حذف فشلت (قاعدة البيانات ما ردّت)، جرّب مرة ثانية.'));
   await editMsg(msg, out.join('\n'));
 }
 
