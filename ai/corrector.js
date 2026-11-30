@@ -97,7 +97,7 @@ const TRACKS_TAG = (TRACKS_REV && TRACKS_REV !== '0') ? '_t' + TRACKS_REV : '';
 const ELLIPSIS_AUTO = true;
 const DROP_DRAWINGS = true;
 // ===== إزاحة ASS (غيّر الرقم من هنا) =====
-const ASS_MARGIN_V_PCT = 11;         // رفع الترجمة عن الحافة السفلية = PlayResY × هذي النسبة %. (القيمة هي المسافة من أسفل الشاشة لأسفل النص). 0 = ما ينلمس. جرّب بين 10 و20
+const ASS_MARGIN_V_PCT = 10;         // رفع الترجمة عن الحافة السفلية = PlayResY × هذي النسبة %. (القيمة هي المسافة من أسفل الشاشة لأسفل النص). 0 = ما ينلمس. جرّب بين 10 و20
 const ASS_FALLBACK_PLAYRESY = 288;   // إذا الملف ما فيه PlayResY
 const ASS_MAIN_MIN_SHARE = 0.5;      // أقل حصة من أسطر الحوار لازم تغطيها مجموعة الستايلات ذات الحجم الواحد حتى تنرفع الترجمة (0.5 = 50%). الحجم هنا يُقرأ فقط لتمييز ستايلات الحوار ولا يتغيّر
 const TERM_CHARS = '.…!؟?،,؛:';
