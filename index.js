@@ -1078,7 +1078,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     const fromBot = !isPrefetch && String(req.query.bgq || '') === '1';
     const preview = fromBot && req.query.best === '1';
     if (!preview) tgbot.noteContext(req);
-    const priorityPins = !preview && (isPrefetch || (fromBot && req.query.manual === '1'));
+    const fromBatch = fromBot && !preview && req.query.batch === '1';
+    const priorityPins = !preview && (isPrefetch || fromBatch || (fromBot && req.query.manual === '1'));
     const bgQuality = isPrefetch || fromBot;
 
     let targetId = req.params.reqId.split('/')[0];
@@ -1087,7 +1088,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     const baseUrl = getBaseUrl(req);
     try {
         const wantsFresh = String(req.query.bgq || '') === '1';
-        const fromBatch = !preview && wantsFresh && !isPrefetch && String(req.query.batch || '') === '1';
         const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
         const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
@@ -1283,6 +1283,9 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt').catch(() => {});
             persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass').catch(() => {});
         }
+        const botPins = priorityPins && fromBot ? await srcpins.forSeries(finalTargetId) : [];
+        const isPinnedForBot = (kind, item) => !!(item._site || item._source) && botPins.some(pin =>
+            pin.kind === kind && srcpins.matches({ ...pin, strictPack: true }, item));
         if (corrSrtList.length > 0) {
             const maxAraSrt = Math.min(4, corrSrtList.length);
             for (let i = 0; i < maxAraSrt; i++) {
@@ -1293,6 +1296,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     lang: 'ara',
                     title: corrName,
                     ...(fromBot ? { rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source } : {}),
+                    ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
             }
@@ -1307,6 +1311,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     lang: 'ara',
                     title: corrName,
                     ...(fromBot ? { rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source } : {}),
+                    ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
             }

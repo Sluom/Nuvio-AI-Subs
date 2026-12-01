@@ -519,7 +519,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode) {
   if (rawOverride) hdrs['x-nuvio-nonote'] = '1';
   const r = await axios.get('http://127.0.0.1:' + PORT + path, {
     headers: hdrs,
-    timeout: mode === 'manual' ? 240000 : LIST_TIMEOUT_MS, validateStatus: () => true
+    timeout: batch || mode === 'manual' ? 240000 : LIST_TIMEOUT_MS, validateStatus: () => true
   });
   let data = r.data;
   if (typeof data === 'string') { try { data = JSON.parse(data); } catch (e) { data = null; } }
@@ -537,7 +537,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode) {
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
-      out.push({ ext, track, site, path: u.pathname + u.search,
+      out.push({ ext, track, site, pinned: s.pinned === true, path: u.pathname + u.search,
         source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
@@ -624,7 +624,8 @@ function trackRows(h, r) {
   const rows = [];
   for (const ext of ['srt', 'ass']) {
     const row = r.tracks.map((t, i) => ({ t, i })).filter(x => x.t.ext === ext).map(x => ({
-      text: ext.toUpperCase() + ' ' + x.t.track + (x.t.site ? ' · ' + x.t.site : ''), callback_data: 'go:' + h + ':' + x.i
+      text: ext.toUpperCase() + ' ' + x.t.track + (x.t.site ? ' · ' + x.t.site : '') + (x.t.pinned ? ' 📌' : ''),
+      callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
   }
@@ -1064,9 +1065,13 @@ function pushBatch(b) {
   return editMsg({ chat: b.chat, message_id: b.messageId }, renderBatch(b));
 }
 
-function pickBatchTrack(tracks, ext, want) {
+function pickBatchTrack(tracks, ext, want, pin) {
   const same = (tracks || []).filter(x => x.ext === ext && x.track >= 1).sort((a, b) => a.track - b.track);
   if (!same.length) return null;
+  if (pin) {
+    const match = same.find(x => x.pinned && srcpins.matches(pin, { url: x.url, _site: x.source, name: x.name }));
+    if (match) return { t: match, exact: true, pinned: true };
+  }
   const exact = same.find(x => x.track === want);
   if (exact) return { t: exact, exact: true };
   const lower = same.filter(x => x.track < want);
@@ -1096,7 +1101,7 @@ async function runBatch(b) {
           if (a > 0) { await sleepFor(b, BATCH_LIST_RETRY_MS); if (b.stopped) break; }
           const tracks = await fetchTracks('series', nx.id, b.rawOverride, true).catch(() => null);
           if (tracks) listOk = true;
-          pick = pickBatchTrack(tracks, b.ext, b.track);
+          pick = pickBatchTrack(tracks, b.ext, b.track, b.pin);
           if (pick) break;
         }
         if (b.stopped) break;
@@ -1117,7 +1122,9 @@ async function runBatch(b) {
         }
         skipRun = 0;
         path = pick.t.path;
-        if (!pick.exact) {
+        if (pick.pinned && pick.t.track !== b.track) {
+          fb = ' ⟵ ' + EXT + ' ' + pick.t.track + ' 📌';
+        } else if (!pick.exact) {
           fb = ' ⟵ ' + EXT + ' ' + pick.t.track + ' بدل ' + b.track;
           notes.push('🔁 ' + epNo + ': صححت ' + EXT + ' ' + pick.t.track + ' بدل ' + EXT + ' ' + b.track + ' (ما لقيت ' + EXT + ' ' + b.track + ')');
           console.log('[دفعة] ' + nx.id + ': ما لقيت ' + EXT + ' ' + b.track + ' ⟵ صححت ' + EXT + ' ' + pick.t.track);
@@ -1158,6 +1165,7 @@ async function startBatch({ chat, messageId, targetId, head, track, count, model
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
   }
+  const pin = track.pinned ? { site: track.source, pack: srcpins.packOf(track.url), name: track.name, strictPack: true } : null;
   let rawOverride = '';
   let firstPath = track.path;
   if (model) {
@@ -1167,12 +1175,13 @@ async function startBatch({ chat, messageId, targetId, head, track, count, model
     firstPath = swapPathConfig(track.path, rawOverride);
     if (!firstPath) {
       const tr = await fetchTracks(/^tt\d+$/.test(targetId) ? 'movie' : 'series', targetId, rawOverride, true).catch(() => null);
-      const t2 = tr && tr.find(x => x.ext === track.ext && x.track === track.track);
-      firstPath = t2 ? t2.path : '';
+      const t2 = pin ? pickBatchTrack(tr, track.ext, track.track, pin)?.t
+        : tr?.find(x => x.ext === track.ext && x.track === track.track);
+      firstPath = t2?.path || '';
     }
     if (!firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
   }
-  const b = { chat, messageId, targetId, head, ext: track.ext, track: track.track, firstPath, count, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
+  const b = { chat, messageId, targetId, head, ext: track.ext, track: track.track, pin, firstPath, count, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   activeBatch = b;
   console.log('[دفعة] بدأت: ' + targetId + ' ' + b.ext.toUpperCase() + ' ' + b.track + ' × ' + count + ' | فاصل ' + ((gapMs || batchGapMs(count)) / 60000) + ' د' + (model ? ' | موديل ' + model : ''));
   runBatch(b).catch(() => { if (activeBatch === b) activeBatch = null; });
