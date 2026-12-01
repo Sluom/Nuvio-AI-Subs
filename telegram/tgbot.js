@@ -587,6 +587,13 @@ async function onRequest(chatId, rq, count) {
         rtl('افتح أي حلقة من Nuvio مرة وحدة وبعدها ارجع ابعث الرقم.')].join('\n'));
       return;
     }
+    let allMode = '';
+    if (count === 'ALL') {
+      const plan = await allBatchPlan(rq);
+      if (plan.error) { await send(rtl(plan.error)); return; }
+      count = plan.count;
+      allMode = plan.mode;
+    }
     const wait = await send(rtl('🔎 جاري جلب التراكات لـ ' + latin(title) + '... (جودة التجهيز بالخلفية، قد ياخذ حتى دقيقة)'));
     const tracks = await fetchTracks(type, rq.targetId, undefined, !!count, count ? undefined : 'manual');
     const head = [rtl('🎬 ' + latin(title) + ' ' + latin('(' + rq.imdb + ')'))];
@@ -603,10 +610,10 @@ async function onRequest(chatId, rq, count) {
     if (tracks.missingPins?.length) head.push(rtl('⚠️ ما ظهر المصدر المثبّت لـ ' + latin(tracks.missingPins.join(' / ').toUpperCase()) + ' بعد المحاولات.'));
     if (!tracks.length) { await finish(head.concat(rtl('ما لقيت تراكات عربية لهذا العمل.')).join('\n')); return; }
     const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
-    reqs.set(h, { targetId: rq.targetId, head, tracks, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
+    reqs.set(h, { targetId: rq.targetId, head, tracks, allMode, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
     while (reqs.size > MAX_REQS) reqs.delete(reqs.keys().next().value);
     const rows = trackRows(h, reqs.get(h));
-    if (count) { reqs.get(h).lineIdx = head.length; head.push(rtl(batchLineText(count, 0))); }
+    if (count) { reqs.get(h).lineIdx = head.length; head.push(rtl(batchLineText(count, 0, allMode))); }
     await finish(head.concat(rtl(count ? BATCH_PICK_TEXT : 'اختر التراك اللي تريد تجهزه:')).join('\n'), { inline_keyboard: rows });
   } catch (e) {
     try { await send(rtl('⚠️ صار خطأ أثناء الطلب، جرّب مرة ثانية.')); } catch (e2) {}
@@ -653,7 +660,7 @@ async function onGapCallback(cq) {
   if (!r || !r.count) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
   r.gapMin = +m[2];
   await answerCb(cq, 'الفاصل: ' + r.gapMin + ' دقائق');
-  if (r.lineIdx >= 0 && r.head[r.lineIdx] !== undefined) r.head[r.lineIdx] = rtl(batchLineText(r.count, r.gapMin));
+  if (r.lineIdx >= 0 && r.head[r.lineIdx] !== undefined) r.head[r.lineIdx] = rtl(batchLineText(r.count, r.gapMin, r.allMode));
   await editMsg(cq.message, r.head.concat(rtl(BATCH_PICK_TEXT)).join('\n'), { inline_keyboard: trackRows(m[1], r) });
 }
 
@@ -689,7 +696,7 @@ async function onGoCallback(cq) {
     reqs.delete(m[1]);
     const opt = BATCH_MODELS.find(x => x.model === (r.model || ''));
     const head = r.model ? r.head.concat(rtl('🧠 الموديل: ' + latin(opt ? opt.label : r.model))) : r.head;
-    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, head, track: t, count: r.count, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
+    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, head, track: t, count: r.count, allMode: r.allMode, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
     return;
   }
   const started = await startPath(t.path, true);
@@ -705,13 +712,17 @@ async function onGoCallback(cq) {
   await editMsg(cq.message, r.head.concat(status, rtl('تقدر تضغط تراك ثاني.')).join('\n'), cq.message && cq.message.reply_markup);
 }
 
-const COUNTS = [4, 6, 8, 10, 20];
+const COUNTS = [4, 6, 8, 10, 'ALL'];
+const ABSOLUTE_BATCH_LIMIT = 50;
 const GAP_SMALL_MS = 5 * 60 * 1000;
 const GAP_BIG_MS = 10 * 60 * 1000;
 function batchGapMs(count) { return (count || 0) <= 4 ? GAP_SMALL_MS : GAP_BIG_MS; }
 const GAP_CHOICES_MIN = [5, 10];
 const gapMinOf = (count, chosen) => chosen || (batchGapMs(count) / 60000);
-const batchLineText = (count, chosen) => '📦 دفعة: ' + count + ' حلقات (حلقة كل ' + gapMinOf(count, chosen) + ' دقائق، وتتوقف بنهاية الموسم)';
+function batchLineText(count, chosen, allMode) {
+  const boundary = allMode === 'absolute' ? 'بالترقيم المطلق' : 'تتوقف بنهاية الموسم';
+  return '📦 دفعة: ' + count + ' حلقات (حلقة كل ' + gapMinOf(count, chosen) + ' دقائق، ' + boundary + ')';
+}
 const BATCH_PICK_TEXT = 'اختر التراك لبدء الدفعة (الموديل والفاصل من الأزرار تحت):';
 const READY_GAP_MS = 3000;
 const BATCH_LIST_RETRIES = 2;
@@ -741,13 +752,14 @@ async function askCount(chatId) {
 }
 
 async function onCountCallback(cq) {
-  const m = /^bn:(\d+)$/.exec(String(cq.data || ''));
-  const n = m ? +m[1] : -1;
-  if (n === 0) { pendingCount = null; await answerCb(cq, 'تم الإلغاء'); await editMsg(cq.message, rtl('تم إلغاء الدفعة.')); return; }
-  if (!COUNTS.includes(n)) { await answerCb(cq, 'خيار غير صالح'); return; }
+  const value = String(cq.data || '').slice(3);
+  const n = COUNTS.find(option => String(option) === value);
+  if (value === '0') { pendingCount = null; await answerCb(cq, 'تم الإلغاء'); await editMsg(cq.message, rtl('تم إلغاء الدفعة.')); return; }
+  if (!n) { await answerCb(cq, 'خيار غير صالح'); return; }
   pendingCount = { n, at: Date.now() };
-  await answerCb(cq, 'تمام: ' + n + ' حلقات');
-  const batchAsk = [rtl('📦 دفعة: ' + n + ' حلقات'), rtl('الآن ابعث رقم العمل مع الموسم والحلقة اللي تبدأ منها، مثل:'), latin('tt0409591:1:5')].join('\n');
+  const label = n === 'ALL' ? 'ALL — إلى نهاية الموسم، أو حتى 50 حلقة بالترقيم المطلق' : n + ' حلقات';
+  await answerCb(cq, 'تمام: ' + label);
+  const batchAsk = [rtl('📦 دفعة: ' + label), rtl('الآن ابعث رقم العمل مع الموسم والحلقة اللي تبدأ منها، مثل:'), latin('tt0409591:1:5')].join('\n');
   await editMsg(cq.message, batchAsk, undefined, codeIn(batchAsk, ['tt0409591:1:5']));
 }
 
@@ -980,6 +992,25 @@ async function getMeta(imdb) {
   }
 }
 
+async function allBatchPlan({ imdb, season, episode }) {
+  const meta = await getMeta(imdb);
+  if (!meta?.all.has(season)) return { error: '⚠️ تعذّر تحديد نهاية الموسم. جرّب مرة ثانية أو اختر دفعة بعدد محدد.' };
+  let end = meta.aired.get(season) || 0;
+  const absolute = season === 1 && episode > meta.all.get(1);
+  if (absolute) {
+    end = 0;
+    for (const s of [...meta.all.keys()].sort((a, b) => a - b)) {
+      const aired = meta.aired.get(s) || 0;
+      end += aired;
+      if (aired < meta.all.get(s)) break;
+    }
+  }
+  if (episode < 1 || episode > end) return { error: '⚠️ حلقة البداية خارج نطاق الحلقات المتوفرة.' };
+  const remaining = end - episode + 1;
+  return absolute ? { count: Math.min(remaining, ABSOLUTE_BATCH_LIMIT), mode: 'absolute' }
+    : { count: remaining, mode: 'season' };
+}
+
 async function leftInSeason(targetId) {
   const m = /^(tt\d+):(\d+):(\d+)$/.exec(String(targetId));
   if (!m) return Infinity;
@@ -1049,7 +1080,13 @@ async function epText(id) {
 
 function renderBatch(b) {
   const out = [rtl('📦 دفعة تجهيز: ' + b.count + ' حلقات'), ...b.head.slice(0, 1), rtl('📄 التراك: ' + latin(b.ext.toUpperCase() + ' ' + b.track))];
-  b.lines.forEach(l => out.push(rtl(l)));
+  let budget = 3800 - out.join('\n').length;
+  let first = b.lines.length;
+  while (first > 0 && budget >= b.lines[first - 1].length + 2) {
+    budget -= b.lines[--first].length + 2;
+  }
+  if (first > 0) out.push('…');
+  for (const line of b.lines.slice(first)) out.push(rtl(line));
   if (b.final) out.push(rtl(b.final));
   else if (b.nextAt) out.push(rtl('⏳ التالية بعد ' + Math.max(1, Math.round((b.nextAt - Date.now()) / 60000)) + ' دقيقة تقريباً (/stop للإيقاف)'));
   return out.join('\n');
@@ -1080,7 +1117,7 @@ function pickBatchTrack(tracks, ext, want, pin) {
 
 async function runBatch(b) {
   let cur = b.targetId;
-  let left = await leftInSeason(cur);
+  let left = b.allMode ? b.count - 1 : await leftInSeason(cur);
   let started = 0;
   let skipRun = 0;
   const notes = [];
@@ -1090,7 +1127,7 @@ async function runBatch(b) {
       let fb = '';
       if (started > 0) {
         const nx = await nextOf(cur, left);
-        if (nx.end) { b.final = '🏁 ' + nx.end + ' (جهزت ' + started + ' من ' + b.count + ')'; break; }
+        if (nx.end) { b.final = '🏁 ' + (b.allMode === 'absolute' ? 'انتهت الحلقات المتاحة للتجهيز ضمن نطاق الدفعة' : nx.end) + ' (جهزت ' + started + ' من ' + b.count + ')'; break; }
         await sleepFor(b, b.nextAt - Date.now());
         if (b.stopped) break;
         const EXT = b.ext.toUpperCase();
@@ -1160,7 +1197,7 @@ async function runBatch(b) {
   await batchNotice(b, ['📦 انتهت الدفعة', ...b.head.slice(0, 1), b.final.replace(/^[^ ]+ /, ''), ...(shown.length ? ['', ...shown] : [])]);
 }
 
-async function startBatch({ chat, messageId, targetId, head, track, count, model, gapMs }) {
+async function startBatch({ chat, messageId, targetId, head, track, count, allMode, model, gapMs }) {
   if (activeBatch) {
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
@@ -1181,7 +1218,7 @@ async function startBatch({ chat, messageId, targetId, head, track, count, model
     }
     if (!firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
   }
-  const b = { chat, messageId, targetId, head, ext: track.ext, track: track.track, pin, firstPath, count, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
+  const b = { chat, messageId, targetId, head, ext: track.ext, track: track.track, pin, firstPath, count, allMode, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   activeBatch = b;
   console.log('[دفعة] بدأت: ' + targetId + ' ' + b.ext.toUpperCase() + ' ' + b.track + ' × ' + count + ' | فاصل ' + ((gapMs || batchGapMs(count)) / 60000) + ' د' + (model ? ' | موديل ' + model : ''));
   runBatch(b).catch(() => { if (activeBatch === b) activeBatch = null; });
@@ -1733,7 +1770,7 @@ let stopped = false;
 
 async function loop() {
   let offset = 0, fails = 0, drained = false;
-  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/20)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
+  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/ALL)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
   while (!stopped) {
     try {
       if (!drained) {
