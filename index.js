@@ -1074,9 +1074,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     res.setHeader('Content-Type', 'application/json');
     const configParam = req.shortId ? req.shortId : (req.params.config ? encodeURIComponent(req.params.config) : '');
     const addonCfg = parseConfig(req.params.config);
-    tgbot.noteContext(req);
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const fromBot = !isPrefetch && String(req.query.bgq || '') === '1';
+    const preview = fromBot && req.query.best === '1';
+    if (!preview) tgbot.noteContext(req);
+    const priorityPins = !preview && (isPrefetch || (fromBot && req.query.manual === '1'));
     const bgQuality = isPrefetch || fromBot;
 
     let targetId = req.params.reqId.split('/')[0];
@@ -1085,10 +1087,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     const baseUrl = getBaseUrl(req);
     try {
         const wantsFresh = String(req.query.bgq || '') === '1';
-        const fromBatch = wantsFresh && !isPrefetch && String(req.query.batch || '') === '1';
+        const fromBatch = !preview && wantsFresh && !isPrefetch && String(req.query.batch || '') === '1';
         const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
-        if (!wantsFresh && !showAiAlways()) {
+        const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
+        if (!wantsFresh && !needsPinSearch && !showAiAlways()) {
             const saved = await Promise.race([db.loadList(targetId, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
             if (saved && saved.v === 1 && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
                 console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
@@ -1158,7 +1161,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 subdlKey: addonCfg.subdlKey,
                 subsourceKey: addonCfg.subsourceKey,
                 sharedOsPromise,
-                isPrefetch: bgQuality
+                isPrefetch: bgQuality, preview, priorityPins
             }).catch(err => {
                 console.error('[لوغ الفحص] خطأ أثناء جلب الترجمات العربية:', err.message);
                 return { srt: [], ass: [], correctorSrt: [] };
@@ -1273,14 +1276,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const initialCorrSrtList = (arabicSubs.correctorSrt && arabicSubs.correctorSrt.length > 0)
             ? arabicSubs.correctorSrt
             : (arabicSubs.srt || []);
-        const { pinnedSrt: corrSrtList, pinnedAss: corrAssList } = await resolvePinnedCorrectorTracks(
-            finalTargetId,
-            initialCorrSrtList,
-            arabicSubs.ass || [],
-            isPrefetch
-        );
-        persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt').catch(() => {});
-        persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass').catch(() => {});
+        const { pinnedSrt: corrSrtList, pinnedAss: corrAssList } = preview
+            ? { pinnedSrt: initialCorrSrtList, pinnedAss: arabicSubs.ass || [] }
+            : await resolvePinnedCorrectorTracks(finalTargetId, initialCorrSrtList, arabicSubs.ass || [], isPrefetch && !needsPinSearch);
+        if (!preview) {
+            persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt').catch(() => {});
+            persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass').catch(() => {});
+        }
         if (corrSrtList.length > 0) {
             const maxAraSrt = Math.min(4, corrSrtList.length);
             for (let i = 0; i < maxAraSrt; i++) {
@@ -1290,7 +1292,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrSrtList[i]), source: corrSrtList[i]._site || corrSrtList[i]._source } : {})
+                    ...(fromBot ? { rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source } : {}),
+                    ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
             }
         }
@@ -1303,7 +1306,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrAssList[i]), source: corrAssList[i]._site || corrAssList[i]._source } : {})
+                    ...(fromBot ? { rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source } : {}),
+                    ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
             }
         }
@@ -1343,7 +1347,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     .catch(() => {});
             }
         }
-        return res.json({ subtitles: transSubs });
+        const missingPins = priorityPins && fromBot
+            ? [...new Set((arabicSubs.pinMissing || []).filter(pin => pin.track === 1).map(pin => pin.kind))]
+            : [];
+        return res.json({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) });
     } catch (err) {
         console.error('[Subtitles Error] ' + targetId + ' - ' + err.message);
         return res.json({ subtitles: [] });

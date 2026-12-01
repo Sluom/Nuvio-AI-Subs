@@ -173,20 +173,23 @@ async function runNextEpisodePrefetch(info) {
                 'x-forwarded-host': host || ('127.0.0.1:' + serverPort),
                 'x-forwarded-proto': proto || 'https'
             },
-            timeout: 90000,
+            timeout: 240000,
             validateStatus: () => true
         });
 
         const subs = (r.data && Array.isArray(r.data.subtitles)) ? r.data.subtitles : [];
-        let matched = subs.find(s => {
-            if (!s || !s.url) return false;
+        const candidates = subs.flatMap(s => {
+            if (!s?.url) return [];
             try {
-                const u = new URL(s.url);
-                return u.pathname.toLowerCase().endsWith(expectedStreamPath) && u.searchParams.get('track') === String(trackNum);
+                const url = new URL(s.url);
+                if (!url.pathname.toLowerCase().endsWith(expectedStreamPath)) return [];
+                return [{ s, track: url.searchParams.get('track') }];
             } catch {
-                return false;
+                return [];
             }
         });
+        const chosen = candidates.find(c => c.s.sourcePinned === true) || candidates.find(c => c.track === String(trackNum));
+        let matched = chosen?.s;
 
         if (!matched && label.startsWith('ARA-')) {
             const want = parseInt(trackNum, 10);

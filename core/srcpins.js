@@ -31,12 +31,19 @@ function packOf(url) {
 const normName = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 const nameOfItem = x => String((x && (x.name || x.fileName || x.title || x.origName)) || '').trim();
 const siteOfItem = x => String((x && (x._site || x._source)) || '').toLowerCase();
+const sameRelease = (a, b) => a.site === b.site && (a.pack && b.pack
+  ? a.pack === b.pack
+  : !!(a.name && b.name && normName(a.name) === normName(b.name)));
 
 function matches(pin, item) {
   if (!pin || !item || !item.url) return false;
   const s = siteOfItem(item);
   if (pin.site && s && pin.site !== s) return false;
-  if (pin.pack && packOf(item.url) === pin.pack) return true;
+  const pack = packOf(item.url);
+  if (pin.pack && pack) {
+    if (pin.pack === pack) return true;
+    if (pin.strictPack) return false;
+  }
   const n = normName(nameOfItem(item));
   return !!(pin.name && n && n === normName(pin.name));
 }
@@ -80,6 +87,15 @@ function applyPins(list, pins, kind) {
   const final = [...out, ...fill];
   const placed = [...lockedItems].map(item => ({ pin: lockedBy.get(item), track: final.indexOf(item) + 1, item }));
   return { list: final, placed, missing };
+}
+
+function firstSlots(pins) {
+  return ['srt', 'ass'].flatMap(kind => {
+    const ordered = pins.filter(pin => pin.kind === kind).sort((a, b) => a.track - b.track);
+    if (!ordered.length) return [];
+    const [first, ...rest] = ordered;
+    return [{ ...first, track: 1, strictPack: true }, ...rest.filter(pin => !sameRelease(pin, first))];
+  });
 }
 
 const clean = v => {
@@ -141,7 +157,11 @@ async function add(id, pin, options = {}) {
     if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== options.expectedPin) {
       return { ok: false, reason: 'changed', current: old };
     }
-    const next = cur.filter(p => !(p.kind === kind && p.track === pin.track));
+    const next = cur.filter(p => {
+      if (p.kind !== kind) return true;
+      if (p.track === pin.track) return false;
+      return !options.moveToFirst || !sameRelease(p, pin);
+    });
     const rec = {
       kind, track: pin.track,
       site: String(pin.site || '').toLowerCase(),
@@ -193,4 +213,4 @@ function statusFor(id, k, track, item) {
   return { state: matches(pin, item) ? 'on' : 'missing', pin };
 }
 
-module.exports = { onChange, forSeries, peek, add, remove, listAll, statusFor, applyPins, matches, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
+module.exports = { onChange, forSeries, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };

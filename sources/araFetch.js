@@ -650,7 +650,7 @@ function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perIte
     return { verified, windowPromise, allPromise };
 }
 
-function lightweightPreFilter(list, siteKey) {
+function lightweightPreFilter(list, siteKey, pins = []) {
     const assList = [];
     const srtList = [];
     const seenUrls = new Set();
@@ -687,7 +687,8 @@ function lightweightPreFilter(list, siteKey) {
         }
         seenUrls.add(cleanU);
         const nameKey = normalizeNameSig(item.fileName || item.title || '');
-        if (nameKey && nameKey.length > 6 && seenNames.has(nameKey) && srtList.length >= MAX_SRT_PER_SITE) {
+        if (nameKey && nameKey.length > 6 && seenNames.has(nameKey) && srtList.length >= MAX_SRT_PER_SITE
+            && !pins.some(pin => pin.kind === 'srt' && srcpins.matches(pin, item))) {
             continue;
         }
         if (nameKey) seenNames.add(nameKey);
@@ -700,7 +701,7 @@ function lightweightPreFilter(list, siteKey) {
     };
 }
 
-function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false }) {
+function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false }) {
     const verifiedUrls = new Set();
     for (const v of verifiedZipItems) {
         if (v && v.url) verifiedUrls.add(cleanPath(v.url));
@@ -712,6 +713,21 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const srtPins = pins.filter(p => p && p.kind === 'srt');
     const assSlotSites = new Set([...currentAssSlots().sites, ...assPins.map(p => p.site).filter(Boolean)]);
     const globalSeenSrtSigs = new Set();
+    const pinnedCandidates = (kind, requests) => {
+        if (!priorityPins || !requests.length) return [];
+        const lists = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
+        const verified = verifiedZipItems.filter(x => x && !x._bad && x.format === kind);
+        const remaining = lists.flatMap(pre => pre[kind + 'List'])
+            .filter(x => x && !x._bad && !verifiedUrls.has(cleanPath(x.url)));
+        return requests.map(pin => verified.find(x => srcpins.matches(pin, x)) ||
+            remaining.find(x => srcpins.matches(pin, x))).filter(Boolean);
+    };
+    const includePinned = (list, kind, requests) => {
+        for (const item of pinnedCandidates(kind, requests)) {
+            if (!list.some(x => cleanPath(x.url) === cleanPath(item.url))) list.push(item);
+        }
+        return list;
+    };
 
     function collectSiteAss(siteKey, preAssList) {
         const verifiedOut = [];
@@ -825,7 +841,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         ...rawAllAss.filter(x => isHearingImpairedMeta(x) && x._badSpelling)
     ]);
     if (assPins.length) {
-        const res = srcpins.applyPins(allAss, assPins, 'ass');
+        const res = srcpins.applyPins(includePinned(allAss, 'ass', assPins), assPins, 'ass');
         allAss = res.list;
         pinMissing.push(...res.missing);
         if (!quietPins) logPinResult('ASS', res, quietMissing);
@@ -877,7 +893,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     if (srtSlots.length || srtPins.length) {
         let picked = srtSlots.length ? applySiteSlots(correctorSrt, srtSlots, 'SRT') : correctorSrt.slice();
         if (srtPins.length) {
-            const res = srcpins.applyPins(picked, srtPins, 'srt');
+            const res = srcpins.applyPins(includePinned(picked, 'srt', srtPins), srtPins, 'srt');
             picked = res.list;
             pinMissing.push(...res.missing);
             if (!quietPins) logPinResult('SRT', res, quietMissing);
@@ -892,6 +908,12 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         srt: readySrt,
         correctorSrt,
         pinMissing,
+        ...(priorityPins ? {
+            preferred: {
+                ass: assPins.find(pin => srcpins.matches(pin, allAss[0])),
+                srt: srtPins.find(pin => srcpins.matches(pin, correctorSrt[0]))
+            }
+        } : {}),
         counts: {
             ass: allAss.length,
             subdlSrt: subdlSrt.length,
@@ -904,12 +926,13 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     };
 }
 
-async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false }) {
+async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, pins = [] }) {
     const timeouts = isPrefetch ? BG_SOURCE_TIMEOUTS : SOURCE_TIMEOUTS;
     const sourceDefs = [
         { key: 'os_legacy', name: 'opensubtitles.org', run: () => fetchOsLegacyArabic(imdbId, season, episode, isPrefetch) },
         { key: 'os_mirror', name: 'opensubtitles', run: () => fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch) },
-        { key: 'subdl', name: 'SubDL', run: () => getSubDL({ imdbId, season, episode, apiKey: subdlKey, languages: ['AR'], includePacks: true }) },
+        { key: 'subdl', name: 'SubDL', run: () => getSubDL({ imdbId, season, episode, apiKey: subdlKey, languages: ['AR'], includePacks: true,
+            keepPack: pins.length ? item => pins.some(pin => srcpins.matches(pin, item)) : undefined }) },
         { key: 'subsource', name: 'Subsource', run: () => getSubSource({ imdbId, season, episode, apiKey: subsourceKey, language: 'arabic' }) },
         { key: 'oscom', name: 'opensubtitles.com', run: () => getOsCom({ imdbId, season, episode }) },
         { key: 'wyzie', name: 'Wyzie', run: () => getWyzieAss({ imdbId, season, episode, type, isPrefetch }) }
@@ -937,10 +960,10 @@ async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, su
     };
 }
 
-function resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey }) {
+function resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins = false }) {
     const rawKeysStr = [subdlKey || '', subsourceKey || ''].join('|');
     const keyHash = crypto.createHash('md5').update(rawKeysStr).digest('hex').slice(0, 8);
-    return [imdbId, season, episode, keyHash].join(':');
+    return [imdbId, season, episode, keyHash].join(':') + (priorityPins ? ':first' : '');
 }
 
 function logPinDiag(missing, preLists) {
@@ -956,16 +979,23 @@ function logPinDiag(missing, preLists) {
     }
 }
 
-async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false }) {
-    const cacheKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey });
+async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false }) {
+    const cacheKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins });
     const hit = resultCache.get(cacheKey);
 
-    if (!noCache && hit && Date.now() - hit.time < RESULT_TTL) {
+    if (!preview && !noCache && hit && Date.now() - hit.time < RESULT_TTL) {
         if (!isPrefetch || hit.isComplete) return hit.value;
     }
 
+    let seriesPins = [];
+    if (!preview && (type === 'series' || (season != null && episode != null))) {
+        try { seriesPins = await srcpins.forSeries(imdbId); } catch (_) {}
+    }
+    if (priorityPins) seriesPins = srcpins.firstSlots(seriesPins);
+    const pins = priorityPins ? seriesPins : [];
+
     let { osLegacyList, osMirrorList, subdlRawList, subsourceRawList, oscomRawList, wyzieRawList, timedOut } = await fetchAllSourcesOnce({
-        imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch
+        imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch, pins
     });
 
     let absUsedEp = null;
@@ -977,7 +1007,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
             const absOverride = { season: '1', episode: String(absEp) };
             absUsedEp = absEp;
             const absRes = await fetchAllSourcesOnce({
-                imdbId, season: 1, episode: absEp, type, subdlKey, subsourceKey, isPrefetch
+                imdbId, season: 1, episode: absEp, type, subdlKey, subsourceKey, isPrefetch, pins
             });
             if (absRes.timedOut) timedOut = true;
             const tagAbs = list => list.map(item => {
@@ -993,12 +1023,12 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         }
     }
 
-    const legacyPre = lightweightPreFilter(osLegacyList, 'os_legacy');
-    const osPre = lightweightPreFilter(osMirrorList, 'opensubtitles');
-    const subdlPre = lightweightPreFilter(subdlRawList, 'subdl');
-    const subsourcePre = lightweightPreFilter(subsourceRawList, 'subsource');
-    const oscomPre = lightweightPreFilter(oscomRawList, 'oscom');
-    const wyziePre = lightweightPreFilter(wyzieRawList, 'wyzie');
+    const legacyPre = lightweightPreFilter(osLegacyList, 'os_legacy', pins);
+    const osPre = lightweightPreFilter(osMirrorList, 'opensubtitles', pins);
+    const subdlPre = lightweightPreFilter(subdlRawList, 'subdl', pins);
+    const subsourcePre = lightweightPreFilter(subsourceRawList, 'subsource', pins);
+    const oscomPre = lightweightPreFilter(oscomRawList, 'oscom', pins);
+    const wyziePre = lightweightPreFilter(wyzieRawList, 'wyzie', pins);
 
     const usableCount = [legacyPre, osPre, subdlPre, subsourcePre]
         .reduce((n, p) => n + p.assList.length + p.srtList.length, 0);
@@ -1024,23 +1054,24 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         if (oscomZips[i]) zipCandidates.push(oscomZips[i]);
     }
 
+    const allPre = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
+    const priorityCandidates = pins.map(pin => allPre.flatMap(pre => pre[pin.kind + 'List'])
+        .find(item => srcpins.matches(pin, item))).filter(Boolean);
+    const candidates = [...new Set([...priorityCandidates, ...zipCandidates])];
     const epInfo = (season != null && episode != null) ? { season, episode } : null;
     const windowMs = isPrefetch ? BG_VERIFY_WINDOW_MS : FAST_VERIFY_WINDOW_MS;
     const itemTimeoutMs = isPrefetch ? BG_VERIFY_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
 
-    const job = runFastParallelCheck(zipCandidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
+    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
     await job.windowPromise;
 
     const snapshot = job.verified.slice();
-    let seriesPins = [];
-    if (type === 'series' || (season != null && episode != null)) {
-        try { seriesPins = await srcpins.forSeries(imdbId); } catch (_) { seriesPins = []; }
-    }
     const value = buildFinalArabicLists({
         legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre,
         verifiedZipItems: snapshot,
         strictDedupe: isPrefetch,
         pins: seriesPins,
+        priorityPins,
         quietMissing: retryPending
     });
     if (timedOut) value.partial = true;
@@ -1048,7 +1079,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         try { logPinDiag(value.pinMissing, [legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre]); } catch (_) {}
     }
 
-    if (!noCache) try {
+    if (!preview && !noCache) try {
         const kept = {};
         for (const x of [...value.ass, ...value.srt]) if (x && x._site) kept[x._site] = (kept[x._site] || 0) + 1;
         require('../telegram/notify').sourcesEvent({
@@ -1062,11 +1093,11 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         console.log('[subsource] جلب ' + subsourceRawList.length + ' → بعد التصفية ' + (subsourcePre.assList.length + subsourcePre.srtList.length) + ' | جاهز (' + ssReady + ')' + (isPrefetch ? ' [تحميل مسبق]' : ''));
     } catch (_) {}
 
-    if (value.ass.length > 0 || value.srt.length > 0) {
+    if (!preview && (value.ass.length > 0 || value.srt.length > 0)) {
         setResultCache(cacheKey, value, isPrefetch);
     }
 
-    if (!isPrefetch) {
+    if (!preview && !isPrefetch) {
         job.allPromise.then(() => {
             if (job.verified.length > snapshot.length) {
                 const updated = buildFinalArabicLists({
@@ -1074,6 +1105,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
                     verifiedZipItems: job.verified,
                     strictDedupe: true,
                     pins: seriesPins,
+                    priorityPins,
                     quietPins: true
                 });
                 setResultCache(cacheKey, updated, true);
@@ -1111,7 +1143,7 @@ async function retryForPins(args, first, key, t0) {
     let ok = false;
     for (let i = 0; i < PIN_RETRY_WAITS_MS.length && !ok; i++) {
         const last = i === PIN_RETRY_WAITS_MS.length - 1;
-        if (Date.now() - t0 + PIN_RETRY_WAITS_MS[i] > PIN_RETRY_BUDGET_MS) break;
+        if (!args.priorityPins && Date.now() - t0 + PIN_RETRY_WAITS_MS[i] > PIN_RETRY_BUDGET_MS) break;
         console.log('[تثبيت 🔁] ' + tag + ': المثبّت (' + names + ') ما نزل ⟵ أعيد الجلب بعد ' + (PIN_RETRY_WAITS_MS[i] / 1000) + ' ث (محاولة ' + (i + 1) + ' من ' + PIN_RETRY_WAITS_MS.length + ')');
         await pinRetrySleep(PIN_RETRY_WAITS_MS[i]);
         let v = null;
@@ -1122,8 +1154,10 @@ async function retryForPins(args, first, key, t0) {
             best = v;
             ok = true;
             console.log('[تثبيت ✅🔁] ' + tag + ': رجع المثبّت بالمحاولة ' + (i + 1));
-        } else if (readyCount(v) >= readyCount(best)) {
-            best = v;
+        } else {
+            const recoveredMore = args.priorityPins && v.pinMissing.length < best.pinMissing.length;
+            const sameMissing = !args.priorityPins || v.pinMissing.length === best.pinMissing.length;
+            if (recoveredMore || (sameMissing && readyCount(v) >= readyCount(best))) best = v;
         }
     }
     if (!ok) {
@@ -1137,7 +1171,7 @@ async function retryForPins(args, first, key, t0) {
 async function getArabicSubsForCorrection(args) {
     const t0 = Date.now();
     const key = resultKeyOf(args);
-    const canRetry = !!args.isPrefetch && !(pinRetryDone.get(key) && Date.now() - pinRetryDone.get(key) < PIN_RETRY_COOLDOWN_MS);
+    const canRetry = !args.preview && !!args.isPrefetch && !(pinRetryDone.get(key) && Date.now() - pinRetryDone.get(key) < PIN_RETRY_COOLDOWN_MS);
     const running = pinRetryInflight.get(key);
     if (running && canRetry) return running;
     const first = await getArabicSubsForCorrectionOnce({ ...args, retryPending: canRetry });

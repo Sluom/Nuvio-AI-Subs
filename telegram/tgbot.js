@@ -510,21 +510,23 @@ function parseRequest(text) {
   return m[2] ? { imdb, season: +m[2], episode: +m[3], targetId: imdb + ':' + +m[2] + ':' + +m[3] } : { imdb, targetId: imdb };
 }
 
-async function fetchTracks(type, targetId, rawOverride, batch) {
+async function fetchTracks(type, targetId, rawOverride, batch, mode) {
   const rawCfg = rawOverride || ctx.rawConfig;
   const path = (rawCfg ? '/' + encodeURIComponent(rawCfg) : '')
-    + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1' + (batch ? '&batch=1' : '');
+    + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1' + (batch ? '&batch=1' : '')
+    + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : '');
   const hdrs = { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto };
   if (rawOverride) hdrs['x-nuvio-nonote'] = '1';
   const r = await axios.get('http://127.0.0.1:' + PORT + path, {
     headers: hdrs,
-    timeout: LIST_TIMEOUT_MS, validateStatus: () => true
+    timeout: mode === 'manual' ? 240000 : LIST_TIMEOUT_MS, validateStatus: () => true
   });
   let data = r.data;
   if (typeof data === 'string') { try { data = JSON.parse(data); } catch (e) { data = null; } }
   const subs = (r.status === 200 && data && Array.isArray(data.subtitles)) ? data.subtitles : null;
   if (!subs) return null;
   const out = [];
+  if (Array.isArray(data.missingPins)) out.missingPins = data.missingPins.filter(kind => kind === 'srt' || kind === 'ass');
   for (const s of subs) {
     try {
       const u = new URL(s.url);
@@ -536,7 +538,7 @@ async function fetchTracks(type, targetId, rawOverride, batch) {
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
       out.push({ ext, track, site, path: u.pathname + u.search,
-        source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, 200),
+        source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
     } catch (e) {}
@@ -586,7 +588,7 @@ async function onRequest(chatId, rq, count) {
       return;
     }
     const wait = await send(rtl('🔎 جاري جلب التراكات لـ ' + latin(title) + '... (جودة التجهيز بالخلفية، قد ياخذ حتى دقيقة)'));
-    const tracks = await fetchTracks(type, rq.targetId, undefined, !!count);
+    const tracks = await fetchTracks(type, rq.targetId, undefined, !!count, count ? undefined : 'manual');
     const head = [rtl('🎬 ' + latin(title) + ' ' + latin('(' + rq.imdb + ')'))];
     if (isEp) {
       let ep = null;
@@ -598,6 +600,7 @@ async function onRequest(chatId, rq, count) {
       ? tg('editMessageText', { chat_id: chatId, message_id: mid, text, reply_markup: markup, disable_web_page_preview: true })
       : tg('sendMessage', { chat_id: chatId, text, reply_markup: markup, disable_web_page_preview: true });
     if (!tracks) { await finish(head.concat(rtl('⚠️ تعذر جلب قائمة التراكات، جرّب بعد شوي.')).join('\n')); return; }
+    if (tracks.missingPins?.length) head.push(rtl('⚠️ ما ظهر المصدر المثبّت لـ ' + latin(tracks.missingPins.join(' / ').toUpperCase()) + ' بعد المحاولات.'));
     if (!tracks.length) { await finish(head.concat(rtl('ما لقيت تراكات عربية لهذا العمل.')).join('\n')); return; }
     const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
     reqs.set(h, { targetId: rq.targetId, head, tracks, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
@@ -1428,7 +1431,7 @@ async function showBestTracks(session, rq, titleHint, typeHint) {
     if (!activeBest(session.token)) return;
     const msg = { chat: { id: session.chatId }, message_id: waiting.message_id };
     const rawConfig = ctx.rawConfig;
-    const listed = await fetchTracks(mediaType, rq.targetId, rawConfig);
+    const listed = await fetchTracks(mediaType, rq.targetId, rawConfig, false, 'best');
     const tracks = listed?.filter(t => Number.isInteger(t.track) && t.track >= 1 && t.track <= MAX_TRACK);
     if (!activeBest(session.token)) return;
     if (!tracks?.length) {
@@ -1485,10 +1488,12 @@ async function bestShowResults(session) {
       if (w.reason) lines.push(rtl(w.reason));
     }
     if (group.duplicates || group.failed) lines.push(rtl('نسخ مكررة: ' + group.duplicates + ' · ملفات تعذّر فحصها: ' + group.failed));
+    const pack = srcpins.packOf(w.track.url);
+    if (w.track.name) lines.push(rtl('اسم الرفع: ') + latin(w.track.name));
+    if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
     const pin = w.pin;
-    if (w.pinned) lines.push(rtl('📌 مثبّت للحلقات الجاية.'));
+    if (w.pinned) lines.push(rtl('📌 مثبّت للحلقات الجاية في الخانة الأولى.'));
     else if (pin && !session.confirm) {
-      lines.push(rtl('هوية المصدر: ') + latin(pin.pack || pin.name));
       rows.push([{ text: '📌 ثبّت ' + ext, callback_data: 'bp:' + session.token + ':' + group.ext }]);
     } else if (!pin && session.type === 'series') {
       lines.push(rtl('هوية الملف غير كافية لتثبيته للحلقات الجاية.'));
@@ -1514,9 +1519,9 @@ async function runBest(session) {
     for (const group of session.results) {
       const w = group.winner;
       if (!w || session.type !== 'series') continue;
-      const { track, url, source, name } = w.track;
+      const { url, source, name } = w.track;
       const pack = srcpins.packOf(url);
-      if (source && (pack || name)) w.pin = { kind: group.ext, track, site: source, pack, name, title: session.title };
+      if (source && (pack || name)) w.pin = { kind: group.ext, track: 1, site: source, pack, name: name.slice(0, 200), title: session.title };
     }
     session.stage = 'done';
     session.at = Date.now();
@@ -1535,13 +1540,13 @@ async function bestPin(cq, session, ext, expectedPin) {
   if (!winner?.pin || winner.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
   session.stage = 'saving';
   try {
-    const r = await srcpins.add(session.imdb, winner.pin, { expectedPin });
+    const r = await srcpins.add(session.imdb, winner.pin, { expectedPin, moveToFirst: true });
     if (r.ok) {
       session.confirm = null;
       winner.pinned = true;
       await answerCb(cq, '📌 تم تثبيت المصدر للحلقات الجاية');
     } else if (r.reason === 'changed' && r.current) {
-      if (srcpins.matches(r.current, { url: winner.track.url, _site: winner.pin.site, name: winner.pin.name })) {
+      if (srcpins.matches({ ...r.current, strictPack: true }, { url: winner.track.url, _site: winner.pin.site, name: winner.pin.name })) {
         session.confirm = null;
         winner.pinned = true;
         await answerCb(cq, '📌 المصدر مثبّت بالفعل');

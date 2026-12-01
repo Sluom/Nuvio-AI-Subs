@@ -142,7 +142,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
-async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks }) {
+async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack }) {
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -221,7 +221,9 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
       route: isRange ? 'official-range' : 'official'
     }));
   }
-  if (out.length < 2) out.push(...rangeOut.slice(0, MAX_RANGE_PACKS));
+  const normalRanges = out.length < 2 ? rangeOut.slice(0, MAX_RANGE_PACKS) : [];
+  out.push(...normalRanges);
+  if (keepPack) out.push(...rangeOut.filter(item => !normalRanges.includes(item) && keepPack(item)));
   return out;
 }
 function mapStremioList(list, route, wantedSet, fallbackLang) {
@@ -258,7 +260,7 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   const data = await getJson(`${SUBDL_MIRROR}/subtitles/${mediaType}/${targetId}.json`, 5000);
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
-async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks }) {
+async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack }) {
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');
@@ -276,7 +278,7 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   const proxyLang = wanted.includes('EN') ? 'EN' : wanted[0];
   const tag = `${imdbId}${isSeries ? ` S${season}E${episode}` : ''} [${wanted.length === 1 ? wanted[0] : 'عدة لغات'}]`;
   const routes = [
-    ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks })],
+    ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
     ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet })]
   ];
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
