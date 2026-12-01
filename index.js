@@ -1350,11 +1350,37 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     }
 });
 
+const DIALOGUE = /^(Dialogue:[^,\r\n]*,(?:[^,\r\n]*,){8})([^\r\n]*)/gim;
+const OVERRIDE_TAG = /\{[^{}]*\}/g;
+const DRAWING_MODE = /\{[^{}]*\\p0*[1-9]\d*[^{}]*\}/i;
+const ARABIC_LETTER = /(?=\p{Letter})\p{Script=Arabic}/u;
+const LATIN_LETTER = /(?=\p{Letter})\p{Script=Latin}/u;
+const FONT_ENCODING = /\{[^{}]*\\fe-?\d*[^{}]*\}/i;
+const EXPLICIT_DIRECTION = /[\u202A-\u202E\u2066-\u2069]/;
+
+// libass uses automatic paragraph direction with \fe-1. The right-to-left
+// mark sets that direction even when the first visible character is Latin.
+const RTL_ASS = '{\\fe-1}\u200F';
+function fixAssDirection(content) {
+    if (typeof content !== 'string') return content;
+    return content.replace(DIALOGUE, (event, prefix, text) => {
+        if (DRAWING_MODE.test(text) || FONT_ENCODING.test(text)) return event;
+        return prefix + text.split(/(\\[Nn])/).map((part, i) => {
+            if (i % 2) return part;
+            const visible = part.replace(OVERRIDE_TAG, '').replace(/\\h/g, ' ');
+            if (!ARABIC_LETTER.test(visible) || !LATIN_LETTER.test(visible) || EXPLICIT_DIRECTION.test(visible)) {
+                return part;
+            }
+            return RTL_ASS + part;
+        }).join('');
+    });
+}
+
 const sendSub = (res, mime, name, body) => {
     res.setHeader('Content-Type', mime);
     res.setHeader('Content-Disposition', 'inline; filename="' + name + '"');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.send(body);
+    res.send(mime.startsWith('text/x-ssa;') ? fixAssDirection(body) : body);
 };
 
 const BURST_GUARD_MS = 10000;
