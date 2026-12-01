@@ -409,4 +409,31 @@ async function deleteSrcPins(imdb) {
   }
 }
 
-module.exports = { LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+async function withSimklState(chat, work) {
+  const database = await getPrimaryDb();
+  if (!database) throw new Error('simkl storage unavailable');
+  const collection = database.collection('simkl');
+  const _id = String(chat);
+  const owner = crypto.randomUUID();
+  try {
+    await collection.updateOne({ _id }, { $setOnInsert: { state: {} } }, { upsert: true });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+  }
+  const doc = await collection.findOneAndUpdate({
+    _id, $or: [{ lease: { $exists: false } }, { lease: { $lt: new Date() } }]
+  }, { $set: { owner, lease: new Date(Date.now() + 180000) } }, { returnDocument: 'after', includeResultMetadata: false });
+  if (!doc) return false;
+  const save = async () => {
+    const result = await collection.updateOne({ _id, owner }, { $set: { state: doc.state } });
+    if (!result.matchedCount) throw new Error('simkl lease expired');
+  };
+  try {
+    await work(doc.state, save);
+    return true;
+  } finally {
+    await collection.updateOne({ _id, owner }, { $unset: { owner: '', lease: '' } });
+  }
+}
+
+module.exports = { withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
