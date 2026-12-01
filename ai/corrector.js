@@ -31,7 +31,6 @@ const HEDGE_AFTER_FAILS = 2;
 const GEMINI_PROVIDER_ROUNDS = 3;
 const GEMINI_RESCUE_ROUNDS = 3;
 
-// The model name can be changed from Render (MISTRAL_MODEL) without touching the code.
 const MISTRAL_MODEL = String(process.env.MISTRAL_MODEL || '').trim() || 'mistral-small-latest';
 const MISTRAL_CORRECTOR_CHUNK = 60;
 const MISTRAL_CORRECTOR_WORKERS = 6;
@@ -42,12 +41,9 @@ const MISTRAL_CLASSIFY_WORKERS = 3;
 const MISTRAL_PROVIDER_ROUNDS = 3;
 const MISTRAL_RESCUE_ROUNDS = 3;
 const MISTRAL_MAX_COMPLETION_TOKENS = 8192;
-// Mistral Small supports reasoning_effort; other models may reject it, so it is sent only for Small
-// (MISTRAL_REASONING_EFFORT can override: "none", "high", or empty to send nothing).
 const MISTRAL_REASONING_EFFORT = process.env.MISTRAL_REASONING_EFFORT !== undefined
   ? String(process.env.MISTRAL_REASONING_EFFORT).trim().toLowerCase()
   : (/^mistral-small/i.test(MISTRAL_MODEL) ? 'none' : '');
-// Free plan: 1 request/second, 500K tokens/minute (kept below the limits).
 const MISTRAL_TOKENS_PER_MINUTE = 400000;
 const MISTRAL_REQUESTS_PER_MINUTE = 50;
 const MISTRAL_MIN_GAP_MS = 1100;
@@ -584,9 +580,7 @@ ${JSON.stringify(items)}`;
       }
       let map = parseIdTranslations(r.text);
       if (!map || map.size < items.length) {
-        // Inner quotation marks that were not escaped make the JSON invalid: recover those lines leniently.
         const found = lenientIdTexts(r.text);
-        // Re-use the normal parser on valid JSON built from the recovered lines, so cleaning stays identical.
         const lenient = found && parseIdTranslations(JSON.stringify([...found].map(([id, text]) => ({ id, text }))));
         if (lenient && (!map || lenient.size > map.size)) map = lenient;
       }
@@ -1014,7 +1008,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       }
     });
     if (changed.length) db.saveMap('line', lineCacheKey, changed);
-    // Keep reversible series preferences out of the reusable line cache.
     outTexts = outTexts.map((t, i) => applyNameExclusions(cues[i].text, t, blocked));
     
     if (Date.now() - tNames > 20000) console.log(`\u200F[مرحلة الأسماء ⏱ بطيئة] ${secsOf(Date.now() - tNames)} ثانية (انتظار القاموس ${secsOf(tBookWait)} + تصنيف ${secsOf(tCls)} + تطبيق وحفظ) | ${namesLoadedFromCache ? 'قاموس من الكاش' : 'قاموس جديد'}`);
