@@ -306,7 +306,9 @@ async function pinStatus(ev, slot) {
       const tag = require('../ai/corrector').TRACKS_TAG || '';
       doc = await ev.loadDoc('corr_pins_' + ev.targetId + tag);
       const it = doc && Array.isArray(doc[kind]) ? doc[kind][Number(ev.trackNum) - 1] : null;
-      if (it && it.url && pins.packOf(it.url) === pins.packOf(ev.url)) {
+      const pack = pins.packOf(ev.url);
+      if (it?.url && (it.url === ev.url || (pack && pins.packOf(it.url) === pack
+          && new URL(it.url).hostname === new URL(ev.url).hostname))) {
         item.name = it.name;
         item._site = it._site || it._source;
         item._retry = !!it._pinRetry;
@@ -316,7 +318,7 @@ async function pinStatus(ev, slot) {
   const st = pins.statusFor(ev.targetId, kind, ev.trackNum, item);
   if (st.state === 'on' && item._retry) st.retry = true;
   if (st.state === 'missing' && st.pin && doc && Array.isArray(doc[kind])) {
-    const idx = doc[kind].findIndex(x => x && x.url && pins.matches(st.pin, { url: x.url, name: x.name, _site: x._site || x._source }));
+    const idx = doc[kind].findIndex(x => x && x.url && pins.matches({ ...st.pin, strictPack: true }, { url: x.url, name: x.name, _site: x._site || x._source }));
     if (idx >= 0) return { state: 'moved', pin: st.pin, at: idx + 1 };
   }
   return st;
@@ -462,9 +464,8 @@ async function report(ev) {
     if (Buffer.byteLength(dl) <= 64) {
       const rows = [[{ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }]];
       if (pinSt.state === 'none' || pinSt.state === 'on') {
-        const tail = pinSlot + ':' + ev.trackNum + ':' + ev.targetId;
-        const cb = (pinSt.state === 'on' ? 'pu:' : 'pn:') + tail;
-        if (Buffer.byteLength(cb) <= 64) rows.push([{ text: pinSt.state === 'on' ? '📌 مثبّت ✓ (اضغط للإلغاء)' + (pinSt.retry ? ' 🔄' : '') : '📌 ثبّت هذا المصدر', callback_data: cb }]);
+        const button = require('./tgpin').noticeButton(slot, ev.trackNum, ev.targetId, pinSt.pin, pinSt.retry);
+        if (Buffer.byteLength(button.callback_data) <= 64) rows.push([button]);
       }
       markup = { inline_keyboard: rows };
     }

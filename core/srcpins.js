@@ -1,4 +1,5 @@
 'use strict';
+const crypto = require('crypto');
 const db = require('./db');
 
 const MAX_PINS_PER_SERIES = 8;
@@ -34,6 +35,12 @@ const siteOfItem = x => String((x && (x._site || x._source)) || '').toLowerCase(
 const sameRelease = (a, b) => a.site === b.site && (a.pack && b.pack
   ? a.pack === b.pack
   : !!(a.name && b.name && normName(a.name) === normName(b.name)));
+
+function tokenOf(pin) {
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([pin.kind, pin.track, pin.site, pin.pack, pin.name, pin.at, pin.revision]))
+    .digest('hex').slice(0, 16);
+}
 
 function matches(pin, item) {
   if (!pin || !item || !item.url) return false;
@@ -157,6 +164,14 @@ async function add(id, pin, options = {}) {
     if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== options.expectedPin) {
       return { ok: false, reason: 'changed', current: old };
     }
+    if (!options.moveToFirst) {
+      const identity = { ...pin, site: String(pin.site || '').toLowerCase(), name: String(pin.name || '').slice(0, 200) };
+      const existing = cur.find(p => p.kind === kind && sameRelease(p, identity));
+      if (existing) {
+        mem.set(imdb, { at: Date.now(), pins: cur });
+        return { ok: true, already: true, pin: existing };
+      }
+    }
     const next = cur.filter(p => {
       if (p.kind !== kind) return true;
       if (p.track === pin.track) return false;
@@ -168,7 +183,8 @@ async function add(id, pin, options = {}) {
       pack: String(pin.pack || ''),
       name: String(pin.name || '').slice(0, 200),
       title: String(pin.title || '').slice(0, 80),
-      at: new Date().toISOString()
+      at: new Date().toISOString(),
+      revision: crypto.randomBytes(8).toString('hex')
     };
     if (!rec.pack && !rec.name) return { ok: false, reason: 'noid' };
     next.push(rec);
@@ -179,7 +195,7 @@ async function add(id, pin, options = {}) {
   });
 }
 
-async function remove(id, k, track) {
+async function remove(id, k, track, expectedToken) {
   const imdb = imdbOf(id);
   const kind = kindOf(k);
   if (!imdb || !kind) return { ok: false, reason: 'bad' };
@@ -187,7 +203,7 @@ async function remove(id, k, track) {
     const cur = await readFresh(imdb);
     if (cur === null) return { ok: false, reason: 'db' };
     const gone = cur.find(p => p.kind === kind && p.track === track) || null;
-    if (!gone) return { ok: true, removed: null };
+    if (!gone || tokenOf(gone) !== expectedToken) return { ok: false, reason: 'changed' };
     const ok = await save(imdb, cur.filter(p => p !== gone));
     return ok ? { ok: true, removed: gone } : { ok: false, reason: 'db' };
   });
@@ -208,9 +224,14 @@ async function listAll() {
 
 function statusFor(id, k, track, item) {
   const kind = kindOf(k);
-  const pin = peek(id).find(p => p.kind === kind && p.track === Number(track));
-  if (!pin) return { state: 'none', pin: null };
-  return { state: matches(pin, item) ? 'on' : 'missing', pin };
+  const candidates = peek(id).filter(p => p.kind === kind);
+  if (candidates.length && !siteOfItem(item)) return { state: 'off', pin: null };
+  const pin = candidates.find(p => p.track === Number(track));
+  const match = p => matches({ ...p, strictPack: true }, item);
+  if (pin && match(pin)) return { state: 'on', pin };
+  const moved = candidates.find(p => p.site && match(p));
+  if (moved) return { state: 'on', pin: moved };
+  return pin ? { state: 'missing', pin } : { state: 'none', pin: null };
 }
 
-module.exports = { onChange, forSeries, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
+module.exports = { onChange, forSeries, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };

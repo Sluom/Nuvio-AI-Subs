@@ -20,7 +20,16 @@ function init(h) { H = h || {}; }
 
 const kindName = k => (k === 'ass' ? 'ASS' : 'SRT');
 const slotOf = k => (k === 'ass' ? 'a' : 's');
-const idPart = p => String(p.pack || p.name || '').trim();
+const deleteData = (imdb, pin, from) =>
+  ['pd', imdb, slotOf(pin.kind), pin.track, from, srcpins.tokenOf(pin)].join(':');
+
+function noticeButton(slot, track, targetId, pin, retry) {
+  const tail = [slot, track, targetId];
+  return pin
+    ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''),
+        callback_data: ['pu', ...tail, pin.track, srcpins.tokenOf(pin)].join(':') }
+    : { text: '📌 ثبّت هذا المصدر', callback_data: ['pn', ...tail].join(':') };
+}
 
 function pinCmd(text) {
   const m = /^\/pins?(?:@\w+)?\s*$/i.exec(String(text || '').trim());
@@ -52,7 +61,7 @@ function listView(rows) {
     lines.push(rtl('   ' + latin(kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
     if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
     const short = String(x.pin.title || x.imdb).slice(0, 14);
-    buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', callback_data: 'pd:' + x.imdb + ':' + slotOf(x.pin.kind) + ':' + x.pin.track + ':l' });
+    buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', callback_data: deleteData(x.imdb, x.pin, 'l') });
   });
   if (flat.length > shown.length) lines.push('', rtl('+' + (flat.length - shown.length) + ' تثبيت آخر ما انعرض'));
   const kb = [];
@@ -74,24 +83,12 @@ async function onPinCmd(chatId) {
   }
 }
 
-function swapPinRow(msg, slot, track, targetId, on) {
-  const kb = msg && msg.reply_markup && Array.isArray(msg.reply_markup.inline_keyboard) ? msg.reply_markup.inline_keyboard : null;
-  if (!kb) return null;
-  const tail = slot + ':' + track + ':' + targetId;
-  return kb.map(row => row.map(b => {
-    const d = String(b.callback_data || '');
-    if (d === 'pn:' + tail || d === 'pu:' + tail) {
-      return on
-        ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)', callback_data: 'pu:' + tail }
-        : { text: '📌 ثبّت هذا المصدر', callback_data: 'pn:' + tail };
-    }
-    return b;
-  }));
-}
-
-async function setRow(cq, slot, track, targetId, on) {
-  const next = swapPinRow(cq.message, slot, track, targetId, on);
-  if (!next || !cq.message || !cq.message.chat) return;
+async function setRow(cq, slot, track, targetId, pin) {
+  const kb = cq.message?.reply_markup?.inline_keyboard;
+  if (!Array.isArray(kb) || !cq.message.chat) return;
+  const button = noticeButton(slot, track, targetId, pin);
+  if (Buffer.byteLength(button.callback_data) > 64) return;
+  const next = kb.map(row => row.map(item => item.callback_data === cq.data ? button : item));
   await H.tg('editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: next } }).catch(() => {});
 }
 
@@ -99,7 +96,8 @@ const FAIL_TEXT = {
   db: 'قاعدة البيانات ما ردّت، جرّب مرة ثانية',
   full: 'وصلت الحد الأعلى للتثبيتات لهذا المسلسل (' + srcpins.MAX_PINS_PER_SERIES + ')',
   noid: 'ما قدرت أحدد هوية هذا المصدر',
-  bad: 'طلب غير صالح'
+  bad: 'طلب غير صالح',
+  changed: 'التثبيت اتغيّر أو هذا الزر قديم. افتح /pin حتى تشوف التثبيتات الحالية.'
 };
 
 async function onPin(cq, m) {
@@ -123,9 +121,14 @@ async function onPin(cq, m) {
   };
   const res = await srcpins.add(imdb, pin);
   if (!res.ok) { await H.answerCb(cq, FAIL_TEXT[res.reason] || 'تعذر التثبيت'); return; }
+  if (res.already) {
+    await H.answerCb(cq, '📌 هذا المصدر مثبّت بالفعل');
+    await setRow(cq, slot, track, targetId, res.pin);
+    return;
+  }
   console.log('[تثبيت 📌] ' + imdb + ' ' + kindName(kind) + ' تراك ' + track + ' ⟵ ' + pin.site + ' ' + (pin.pack || pin.name));
   await H.answerCb(cq, '📌 تم التثبيت');
-  await setRow(cq, slot, track, targetId, true);
+  await setRow(cq, slot, track, targetId, res.pin);
   const chatId = cq.message && cq.message.chat && cq.message.chat.id;
   const lines = [rtl('📌 تم تثبيت المصدر'), ...pinLines(res.pin, imdb, true)];
   if (res.replaced) lines.push(rtl('🔄 استبدل تثبيت سابق: ' + latin(res.replaced.site + (res.replaced.pack ? ' ' + res.replaced.pack : ''))));
@@ -134,20 +137,18 @@ async function onPin(cq, m) {
     chat_id: chatId,
     text: lines.join('\n'),
     disable_web_page_preview: true,
-    reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', callback_data: 'pd:' + imdb + ':' + slot + ':' + track + ':c' }]] }
+    reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', callback_data: deleteData(imdb, res.pin, 'c') }]] }
   }).catch(() => {});
 }
 
 async function onUnpinFromNotice(cq, m) {
-  const slot = m[1];
-  const track = +m[2];
-  const targetId = m[3];
+  const [, slot, shownTrack, targetId, savedTrack, token] = m;
   const imdb = srcpins.imdbOf(targetId);
-  const res = await srcpins.remove(imdb, slot, track);
+  const res = await srcpins.remove(imdb, slot, Number(savedTrack), token);
   if (!res.ok) { await H.answerCb(cq, FAIL_TEXT[res.reason] || 'تعذر الإلغاء'); return; }
-  console.log('[تثبيت 🗑] ' + imdb + ' ' + kindName(srcpins.kindOf(slot)) + ' تراك ' + track + ' أُلغي');
-  await H.answerCb(cq, res.removed ? '🗑 أُلغي التثبيت — رجع الترتيب العادي' : 'ما كان مثبّت');
-  await setRow(cq, slot, track, targetId, false);
+  console.log('[تثبيت 🗑] ' + imdb + ' ' + kindName(srcpins.kindOf(slot)) + ' تراك ' + savedTrack + ' أُلغي');
+  await H.answerCb(cq, '🗑 أُلغي التثبيت — رجع الترتيب العادي');
+  await setRow(cq, slot, shownTrack, targetId, null);
 }
 
 async function onDelete(cq, m) {
@@ -155,11 +156,11 @@ async function onDelete(cq, m) {
   const slot = m[2];
   const track = +m[3];
   const from = m[4];
-  const res = await srcpins.remove(imdb, slot, track);
+  const res = await srcpins.remove(imdb, slot, track, m[5]);
   if (!res.ok) { await H.answerCb(cq, FAIL_TEXT[res.reason] || 'تعذر الإلغاء'); return; }
   console.log('[تثبيت 🗑] ' + imdb + ' ' + kindName(srcpins.kindOf(slot)) + ' تراك ' + track + ' أُلغي');
-  const who = res.removed ? (res.removed.title || imdb) : imdb;
-  await H.answerCb(cq, res.removed ? '🗑 أُلغي تثبيت ' + who + ' — رجع الترتيب العادي' : 'ما كان مثبّت');
+  const who = res.removed.title || imdb;
+  await H.answerCb(cq, '🗑 أُلغي تثبيت ' + who + ' — رجع الترتيب العادي');
   const msg = cq.message;
   if (!msg || !msg.chat) return;
   if (from === 'l') {
@@ -168,7 +169,7 @@ async function onDelete(cq, m) {
     const v = listView(rows);
     await H.tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: v.text, disable_web_page_preview: true, ...(v.markup ? { reply_markup: v.markup } : {}) }).catch(() => {});
   } else {
-    const lines = [rtl('🗑 أُلغي التثبيت'), ...(res.removed ? pinLines(res.removed, imdb, true) : []), '', rtl('الحلقات الجاية ترجع للخانات العادية.')];
+    const lines = [rtl('🗑 أُلغي التثبيت'), ...pinLines(res.removed, imdb, true), '', rtl('الحلقات الجاية ترجع للخانات العادية.')];
     await H.tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: lines.join('\n'), disable_web_page_preview: true }).catch(() => {});
   }
 }
@@ -178,14 +179,15 @@ async function onPinCallback(cq) {
   try {
     let m = /^pn:([sa]):(\d+):(.+)$/.exec(data);
     if (m) return await onPin(cq, m);
-    m = /^pu:([sa]):(\d+):(.+)$/.exec(data);
+    m = /^pu:([sa]):(\d+):(tt\d+:\d+:\d+):([1-4]):([0-9a-f]{16})$/.exec(data);
     if (m) return await onUnpinFromNotice(cq, m);
-    m = /^pd:(tt\d+):([sa]):(\d+):([lc])$/.exec(data);
+    m = /^pd:(tt\d+):([sa]):([1-4]):([lc]):([0-9a-f]{16})$/.exec(data);
     if (m) return await onDelete(cq, m);
+    if (/^p[ud]:/.test(data)) await H.answerCb(cq, FAIL_TEXT.changed);
   } catch (e) {
     H.logErr('خطأ بأزرار التثبيت', e);
     await H.answerCb(cq, 'تعذر تنفيذ الطلب، جرّب مرة ثانية');
   }
 }
 
-module.exports = { init, pinCmd, onPinCmd, onPinCallback, listView };
+module.exports = { init, pinCmd, onPinCmd, onPinCallback, listView, noticeButton };
