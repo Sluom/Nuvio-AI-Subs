@@ -2,6 +2,7 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const db = require('../core/db');
+const srcpins = require('../core/srcpins');
 const { CORRECTOR_REV, TRACKS_TAG, isMistralModel, geminiModelFor } = require('../ai/corrector');
 let notify = null;
 try { notify = require('./notify'); } catch (e) { notify = null; }
@@ -530,7 +531,14 @@ async function fetchTracks(type, targetId, rawOverride, batch) {
       const pm = /\/stream-ara\.(srt|ass)$/i.exec(u.pathname);
       if (!pm) continue;
       const site = (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '';
-      out.push({ ext: pm[1].toLowerCase(), track: +(u.searchParams.get('track') || 0) || 0, site, path: u.pathname + u.search });
+      const ext = pm[1].toLowerCase();
+      const track = Number(u.searchParams.get('track'));
+      const targetId = u.searchParams.get('id');
+      const id = parseRequest(targetId);
+      out.push({ ext, track, site, path: u.pathname + u.search,
+        source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, 200),
+        url: u.searchParams.get('url'), targetId: id?.targetId,
+        epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
     } catch (e) {}
   }
   out.sort((a, b) => (a.ext === b.ext ? a.track - b.track : a.ext === 'srt' ? -1 : 1));
@@ -1368,6 +1376,215 @@ async function onSlotsCmd(chatId, arg, key = 'ass_slots') {
   await sendSettings(chatId);
 }
 
+const BEST_TTL_MS = 30 * 60 * 1000;
+let bestSession = null;
+
+async function askBest(chatId) {
+  if (bestSession?.stage === 'running' || bestSession?.stage === 'saving') {
+    await tg('sendMessage', { chat_id: chatId, text: rtl('⏳ فحص /best شغّال هسّه، راح تظهر النتيجة بنفس رسالته.') });
+    return;
+  }
+  bestSession = { token: crypto.randomBytes(8).toString('hex'), chatId, at: Date.now(), stage: 'input' };
+  await tg('sendMessage', { chat_id: chatId, text: [
+    rtl('🔎 اكتب اسم العمل أو معرّف IMDb.'),
+    rtl('للمسلسل أفحص أول حلقة تلقائياً. لحلقة ثانية اكتب مثل: ') + latin('tt0988824 1 8')
+  ].join('\n') });
+}
+
+function activeBest(token) {
+  return bestSession && bestSession.token === token && Date.now() - bestSession.at < BEST_TTL_MS ? bestSession : null;
+}
+
+async function showBestTracks(session, rq, titleHint, typeHint) {
+  session.stage = 'loading';
+  try {
+    const send = text => tg('sendMessage', { chat_id: session.chatId, text: rtl(text) });
+    if (!ctx) await loadCtx();
+    if (!activeBest(session.token)) return;
+    if (!ctx) {
+      await send('ما عندي إعدادات Nuvio بالذاكرة. افتح أي حلقة من Nuvio مرة وحدة، ثم أعد /best.');
+      session.stage = 'input';
+      return;
+    }
+    const type = rq.episode != null ? 'series' : typeHint;
+    let title = titleHint;
+    let mediaType = type;
+    if (!title && notify?.titleOf) {
+      if (type) title = await withTimeout(notify.titleOf(rq.targetId, type), 8000);
+      else {
+        const [series, movie] = await Promise.all(['series', 'movie'].map(kind => withTimeout(notify.titleOf(rq.imdb, kind), 8000)));
+        title = series || movie;
+        mediaType = series ? 'series' : (movie ? 'movie' : null);
+      }
+    }
+    if (!activeBest(session.token)) return;
+    if (!title && !mediaType) {
+      await send('ما قدرت أتأكد من نوع العمل. ابعث اسم العمل أو اكتب رقم الموسم والحلقة إذا كان مسلسلاً.');
+      session.stage = 'input';
+      return;
+    }
+    if (mediaType === 'series' && rq.episode == null) rq = { ...rq, season: 1, episode: 1, targetId: rq.imdb + ':1:1' };
+    const waiting = await send('⏳ جاري جلب تراكات ' + (title || rq.imdb) + ' حسب إعداداتك…');
+    if (!activeBest(session.token)) return;
+    const msg = { chat: { id: session.chatId }, message_id: waiting.message_id };
+    const rawConfig = ctx.rawConfig;
+    const listed = await fetchTracks(mediaType, rq.targetId, rawConfig);
+    const tracks = listed?.filter(t => Number.isInteger(t.track) && t.track >= 1 && t.track <= MAX_TRACK);
+    if (!activeBest(session.token)) return;
+    if (!tracks?.length) {
+      await editMsg(msg, rtl(tracks ? 'ما لقيت تراكات عربية متاحة لهذي الحلقة.' : 'تعذّر جلب قائمة التراكات.'));
+      session.stage = 'input';
+      return;
+    }
+    let config = {};
+    try { config = JSON.parse(rawConfig); }
+    catch (e) { try { config = JSON.parse(decodeURIComponent(rawConfig)); } catch (err) {} }
+    const head = [rtl('🎬 ' + latin((title || rq.imdb) + ' (' + rq.imdb + ')'))];
+    if (mediaType === 'series') head.push(rtl('📺 الموسم ' + rq.season + ' الحلقة ' + rq.episode));
+    const targetParts = (tracks[0].targetId || rq.targetId).split(':');
+    const epInfo = targetParts.length > 2 ? { season: +targetParts[1], episode: +targetParts[2] } : null;
+    Object.assign(session, { msg, head, title: title || '', type: mediaType, imdb: rq.imdb, targetId: tracks[0].targetId || rq.targetId,
+      tracks, config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
+    const rows = [];
+    for (const ext of ['srt', 'ass']) {
+      const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + t.site, callback_data: 'bi:' + session.token }));
+      for (let i = 0; i < labels.length; i += 2) rows.push(labels.slice(i, i + 2));
+    }
+    rows.push([{ text: '🔍 ابحث عن الأفضل', callback_data: 'br:' + session.token }]);
+    await editMsg(msg, head.concat(rtl('التراكات المتاحة حسب إعداداتك. اضغط «ابحث عن الأفضل» للمقارنة.')).join('\n'), { inline_keyboard: rows });
+  } catch (e) {
+    session.stage = 'input';
+    logErr('تعذر جلب تراكات /best', e);
+    if (activeBest(session.token)) await tg('sendMessage', { chat_id: session.chatId, text: rtl('⚠️ تعذّر جلب تراكات /best. جرّب مرة ثانية.') }).catch(() => {});
+  }
+}
+
+async function onBestTitle(cq, token, item) {
+  const session = activeBest(token);
+  if (!session || session.stage !== 'input') return answerCb(cq, 'القائمة قديمة، ابعث /best من جديد');
+  session.stage = 'loading';
+  await answerCb(cq, 'جاري جلب قائمة التراكات…');
+  void showBestTracks(session, { imdb: item.id, targetId: item.id }, item.name, item.type);
+}
+
+async function bestShowResults(session) {
+  const lines = [...session.head, ''];
+  const rows = [];
+  for (const group of session.results) {
+    const ext = group.ext.toUpperCase();
+    const w = group.winner;
+    if (!w) {
+      const reason = !group.originals ? 'ما متوفر' : !group.compared ? 'تعذّر قراءة الملفات العربية' : 'تعذّر تقييم الملفات؛ ماكو ترشيح مؤكّد';
+      lines.push(rtl(ext + ' · ' + reason), '');
+      continue;
+    }
+    const label = group.compared > 1 ? (group.failed ? 'أفضل ' + ext + ' من الملفات اللي انقرت' : 'أفضل ' + ext) : 'المتاح ' + ext;
+    lines.push(rtl(label + ' · تراك ' + w.track.track + ' · ' + latin(w.track.site)));
+    if (w.score != null) {
+      lines.push(rtl('النتيجة ' + w.score + '/100 · ' + (w.reference ? 'مع مرجع ' + latin(w.reference) : 'دون تقييم دقة المعنى')));
+      if (w.reason) lines.push(rtl(w.reason));
+    }
+    if (group.duplicates || group.failed) lines.push(rtl('نسخ مكررة: ' + group.duplicates + ' · ملفات تعذّر فحصها: ' + group.failed));
+    const pin = w.pin;
+    if (w.pinned) lines.push(rtl('📌 مثبّت للحلقات الجاية.'));
+    else if (pin && !session.confirm) {
+      lines.push(rtl('هوية المصدر: ') + latin(pin.pack || pin.name));
+      rows.push([{ text: '📌 ثبّت ' + ext, callback_data: 'bp:' + session.token + ':' + group.ext }]);
+    } else if (!pin && session.type === 'series') {
+      lines.push(rtl('هوية الملف غير كافية لتثبيته للحلقات الجاية.'));
+    }
+    lines.push('');
+  }
+  if (session.type === 'movie') lines.push(rtl('التثبيت للمسلسلات. تگدر تختار التراك المرشّح للفيلم من المشغّل.'));
+  if (session.confirm) {
+    const { ext, current, token } = session.confirm;
+    lines.push(rtl('⚠️ خانة ' + ext.toUpperCase() + ' بيها تثبيت سابق: ') + latin(current.site + ' · ' + (current.pack || current.name)),
+      rtl('تريد تستبدله بالمصدر الفائز للحلقات الجاية؟'));
+    rows.push([{ text: 'استبدل التثبيت', callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
+  }
+  await editMsg(session.msg, lines.join('\n').trimEnd(), { inline_keyboard: rows });
+}
+
+async function runBest(session) {
+  const progress = text => editMsg(session.msg, session.head.concat(rtl(text)).join('\n'), { inline_keyboard: [] });
+  try {
+    await progress('⏳ أنزّل ملفات الترجمة الأصلية للفحص…');
+    session.results = await search.evaluateBestTracks(session, progress);
+    if (!activeBest(session.token)) return;
+    for (const group of session.results) {
+      const w = group.winner;
+      if (!w || session.type !== 'series') continue;
+      const { track, url, source, name } = w.track;
+      const pack = srcpins.packOf(url);
+      if (source && (pack || name)) w.pin = { kind: group.ext, track, site: source, pack, name, title: session.title };
+    }
+    session.stage = 'done';
+    session.at = Date.now();
+    await bestShowResults(session);
+  } catch (e) {
+    session.stage = 'done';
+    logErr('تعذر فحص /best', e);
+    await progress('⚠️ تعذّر إكمال المقارنة. ابعث /best حتى تعيد المحاولة.');
+  } finally {
+    delete session.config;
+  }
+}
+
+async function bestPin(cq, session, ext, expectedPin) {
+  const winner = session.results.find(group => group.ext === ext)?.winner;
+  if (!winner?.pin || winner.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
+  session.stage = 'saving';
+  try {
+    const r = await srcpins.add(session.imdb, winner.pin, { expectedPin });
+    if (r.ok) {
+      session.confirm = null;
+      winner.pinned = true;
+      await answerCb(cq, '📌 تم تثبيت المصدر للحلقات الجاية');
+    } else if (r.reason === 'changed' && r.current) {
+      if (srcpins.matches(r.current, { url: winner.track.url, _site: winner.pin.site, name: winner.pin.name })) {
+        session.confirm = null;
+        winner.pinned = true;
+        await answerCb(cq, '📌 المصدر مثبّت بالفعل');
+      } else {
+        session.confirm = { ext, current: { ...r.current }, expectedPin: JSON.stringify(r.current), token: crypto.randomBytes(6).toString('hex') };
+        await answerCb(cq, 'تأكد من التثبيت السابق قبل استبداله');
+      }
+    } else {
+      session.confirm = null;
+      await answerCb(cq, r.reason === 'changed' ? 'التثبيت السابق اتغيّر. اضغط تثبيت من جديد.' : 'تعذّر التثبيت، جرّب مرة ثانية');
+    }
+    await bestShowResults(session);
+  } finally {
+    session.stage = 'done';
+  }
+}
+
+async function onBestCallback(cq) {
+  const [op, token, arg] = String(cq.data || '').split(':');
+  const session = activeBest(token);
+  if (!session || session.chatId !== cq.message.chat.id || session.msg?.message_id !== cq.message.message_id) {
+    return answerCb(cq, 'القائمة قديمة، ابعث /best من جديد');
+  }
+  if (op === 'bi' && session.stage === 'ready') return answerCb(cq, 'اضغط «ابحث عن الأفضل» حتى أقارن كل التراكات');
+  if (op === 'br' && session.stage === 'ready') {
+    session.stage = 'running';
+    session.at = Date.now();
+    await answerCb(cq, 'بدأ الفحص');
+    void runBest(session);
+    return;
+  }
+  if (session.stage === 'running') return answerCb(cq, '⏳ الفحص شغّال');
+  if (session.stage !== 'done') return answerCb(cq, 'الخيار غير متاح حالياً');
+  if (op === 'bp' && !session.confirm) return bestPin(cq, session, arg, null);
+  if ((op === 'bc' || op === 'bnx') && session.confirm?.token === arg) {
+    if (op === 'bc') return bestPin(cq, session, session.confirm.ext, session.confirm.expectedPin);
+    session.confirm = null;
+    await answerCb(cq, 'أُلغي الاستبدال');
+    return bestShowResults(session);
+  }
+  return answerCb(cq, 'الزر قديم، استخدم الأزرار الحالية');
+}
+
 let searchBusy = false;
 let lastSearch = Promise.resolve();
 
@@ -1387,6 +1604,7 @@ async function handleUpdate(u) {
     const chatId = msg && msg.chat && msg.chat.id;
     if (chatId == null || String(chatId) !== TG_CHAT) return;
     const data = String((cq && cq.data) || '');
+    if (cq && /^(?:br|bi|bp|bc|bnx):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);
@@ -1407,6 +1625,8 @@ async function handleUpdate(u) {
     if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
     if (cq) return await answerCb(cq, 'خيار غير صالح');
     const text = String((u.message && u.message.text) || '').trim();
+    if (/^\/best(?:@\w+)?$/i.test(text)) return await askBest(chatId);
+    if (bestSession?.stage === 'input' && text.startsWith('/')) bestSession = null;
     const mm = u.message;
     const isImg = !!(mm && ((Array.isArray(mm.photo) && mm.photo.length) || (mm.document && IMAGE_MIMES.test(String(mm.document.mime_type || '')))));
     if (isImg) {
@@ -1430,6 +1650,16 @@ async function handleUpdate(u) {
     const nmc = /^\/names(?:@\w+)?(?:\s+(.*))?$/i.exec(text);
     if (nmc) { await onNamesCmd(chatId, nmc[1] || ''); return; }
     const rq = parseRequest(text);
+    const best = bestSession && activeBest(bestSession.token);
+    if (best?.stage === 'input' && best.chatId === chatId && text && !text.startsWith('/')) {
+      if (rq) {
+        best.stage = 'loading';
+        void showBestTracks(best, rq);
+      } else if (!startSearch(() => onFind(chatId, text, { best: best.token }))) {
+        await tg('sendMessage', { chat_id: chatId, text: rtl(SEARCH_BUSY_TEXT) });
+      }
+      return;
+    }
     if (rq && pendingClear && pendingClear.chatId === chatId) {
       try {
         await showClearPrompt(chatId, rq.targetId, pendingClear.messageId);
@@ -1455,7 +1685,7 @@ async function handleUpdate(u) {
     else if (isPurgeCmd(text)) await askPurge(chatId);
     else if (isStopCmd(text)) await stopBatch(chatId);
     else if (isClearCmd(text)) await sendAskClear(chatId);
-    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة كملفات'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
+    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('/best قارن التراكات ورشّح الأفضل'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة كملفات'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
     else if (isPlainSearchText(text)) { if (!startSearch(() => onFind(chatId, text))) await tg('sendMessage', { chat_id: chatId, text: rtl(SEARCH_BUSY_TEXT) }).catch(() => {}); }
   } catch (e) {
     logErr('خطأ بمعالجة أمر', e);
@@ -1467,7 +1697,7 @@ let stopped = false;
 
 async function loop() {
   let offset = 0, fails = 0, drained = false;
-  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/20)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
+  tg('setMyCommands', { commands: [{ command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/20)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
   while (!stopped) {
     try {
       if (!drained) {
@@ -1507,7 +1737,7 @@ function start() {
 
 function stop() { stopped = true; }
 
-search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount });
+search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount, onBestTitle });
 getter.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf });
 pinner.init({ tg, withTimeout, logErr, answerCb });
 loadCtx().catch(() => {});

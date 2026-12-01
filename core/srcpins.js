@@ -130,7 +130,7 @@ async function save(imdb, pins) {
   return true;
 }
 
-async function add(id, pin) {
+async function add(id, pin, options = {}) {
   const imdb = imdbOf(id);
   const kind = kindOf(pin && pin.kind);
   if (!imdb || !kind || !(pin.track >= 1 && pin.track <= 4)) return { ok: false, reason: 'bad' };
@@ -138,6 +138,9 @@ async function add(id, pin) {
     const cur = await readFresh(imdb);
     if (cur === null) return { ok: false, reason: 'db' };
     const old = cur.find(p => p.kind === kind && p.track === pin.track) || null;
+    if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== options.expectedPin) {
+      return { ok: false, reason: 'changed', current: old };
+    }
     const next = cur.filter(p => !(p.kind === kind && p.track === pin.track));
     const rec = {
       kind, track: pin.track,

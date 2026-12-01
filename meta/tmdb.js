@@ -114,7 +114,15 @@ async function getTmdbCast(stremioId, userKey = null) {
     return { ok: false, reason: `TMDB فشل: ${msg}`, cast: [], promptBlock: '' };
   }
 }
-module.exports = { getTmdbCast, parseStremioId };
+async function getOriginalLanguage(imdbId, type, userKey) {
+  if (!userKey) return '';
+  try {
+    const result = await tmdbGet('/find/' + imdbId, { external_source: 'imdb_id' }, userKey);
+    const matches = type === 'series' ? result.tv_results : result.movie_results;
+    return String(matches && matches[0] && matches[0].original_language || '').toLowerCase();
+  } catch (e) { return ''; }
+}
+module.exports = { getTmdbCast, parseStremioId, getOriginalLanguage };
 if (require.main === module) {
   (async () => {
     const id = process.argv[2];

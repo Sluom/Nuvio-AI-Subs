@@ -1290,7 +1290,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrSrtList[i]) } : {})
+                    ...(fromBot ? { rel: nameOf(corrSrtList[i]), source: corrSrtList[i]._site || corrSrtList[i]._source } : {})
                 });
             }
         }
@@ -1303,7 +1303,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrAssList[i]) } : {})
+                    ...(fromBot ? { rel: nameOf(corrAssList[i]), source: corrAssList[i]._site || corrAssList[i]._source } : {})
                 });
             }
         }
