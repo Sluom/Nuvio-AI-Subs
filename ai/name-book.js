@@ -3,8 +3,9 @@ const AR = '\\u0621-\\u065F\\u0670-\\u06D3';
 const TOKEN_RE = new RegExp('[' + AR + ']+', 'g');
 const INNER_OK = new RegExp('^[' + AR + ' ]+$');
 const AR_ONLY = new RegExp('^[' + AR + ' ]+$');
-const SPAN_RE = /"([^"\n]*)"|\(([^()\n]*)\)/g;
+const SPAN_RE = /"([^"\n]*)"|\(([^()\n]*(?:\n(?![ \t]*[-–—])[^()\n]*)*)\)/g;
 const GAP_OK = /^[ \t\uE002\uE003]*[ \t][ \t\uE002\uE003]*$/;
+const LINE_GAP = /^[ \t\uE002\uE003]*\n[ \t\uE002\uE003]*$/;
 const MARK_RE = /[\uE002\uE003]/g;
 const TAG_RE = /\{[^}]*\}|<[^>]*>/g;
 const PH_RE = /\uE000(\d+)\uE001/g;
@@ -436,15 +437,18 @@ function makeBook(map) {
       let hit = null;
       if (!inRange(prot, toks[i].a)) {
         for (let n = Math.min(3, toks.length - i); n >= 1 && !hit; n--) {
-          let ok = true;
+          let ok = true, crossesLine = false;
           for (let j = i + 1; j < i + n; j++) {
-            if (!GAP_OK.test(s.slice(toks[j - 1].b, toks[j].a)) || inRange(prot, toks[j].a)) { ok = false; break; }
+            const gap = s.slice(toks[j - 1].b, toks[j].a);
+            if (LINE_GAP.test(gap.replace(PH_RE, ''))) crossesLine = true;
+            else if (!GAP_OK.test(gap)) { ok = false; break; }
+            if (inRange(prot, toks[j].a)) { ok = false; break; }
           }
           if (!ok) continue;
           if (n === 1 && FUNC_RAW.has(rawNorm(toks[i].t))) continue;
           const marked = inRange(unw, toks[i].a);
           const r = lookupKeys(toks.slice(i, i + n).map(x => x.k), marked);
-          if (!r) continue;
+          if (!r || (crossesLine && !(r.e.pinned && r.e.kind === 'entity'))) continue;
           const prev = toks[i - 1];
           const next = toks[i + n];
           const prevAdj = !!prev && GAP_OK.test(s.slice(prev.b, toks[i].a));
@@ -463,8 +467,20 @@ function makeBook(map) {
   }
   function prepare(text) {
     const { masked, tags } = maskTags(text);
-    const s = masked.replace(SPAN_RE, (all, q, p) => {
+    const spans = masked.includes('\n') ? [...masked.matchAll(SPAN_RE)] : [];
+    const splitPins = spans.length
+      ? findMatches(masked.replace(/[()"]/g, '\uE002')).filter(m =>
+          m.e.pinned && masked.slice(m.a, m.b).includes('\n') &&
+          spans.every(span => {
+            const start = span.index + 1, end = start + span[0].length - 2;
+            return end <= m.a || start >= m.b || (start >= m.a && end <= m.b);
+          }))
+      : [];
+    const s = masked.replace(SPAN_RE, (all, q, p, pos) => {
       const raw = q != null ? q : p;
+      if (splitPins.some(m => pos + 1 >= m.a && pos + all.length - 1 <= m.b)) {
+        return '\uE002' + raw + '\uE003';
+      }
       const tm = raw.match(/^(.*?)\s*([!؟?.…،,؛]+)$/);
       const inner = tm ? tm[1] : raw;
       const tail = tm ? tm[2] : '';
@@ -587,6 +603,44 @@ function nameMarkSpans(text) {
   return { visible, words, pairs, offsets };
 }
 
+function keepSplitEntity(original, corrected, book) {
+  if (!book || !original.includes('(') || !corrected.includes('\n')) return corrected;
+  const source = nameMarkSpans(original.replace(/\\+[Nn]/g, '\n'));
+  const titles = source.pairs.filter(p => {
+    if (p.left !== '(' || p.last === p.first || p.last - p.first > 2) return false;
+    const words = source.words.slice(p.first, p.last + 1);
+    const phrase = source.visible.slice(words[0].start, words.at(-1).end);
+    if (!phrase.includes('\n') || !/^[\p{Script=Arabic}\p{M}\s]+$/u.test(phrase)) return false;
+    return words.some(w => {
+      const entry = book.lookup(w.raw);
+      return entry?.pinned && entry.kind === 'entity';
+    });
+  });
+  if (!titles.length) return corrected;
+  const out = nameMarkSpans(corrected);
+  if (out.words.length !== source.words.length) return corrected;
+  const edits = new Map();
+  for (const { first, last } of titles) {
+    if (source.words.slice(first, last + 1).some((w, i) => w.key !== out.words[first + i].key)) continue;
+    const marks = out.pairs.filter(p => p.first <= last && p.last >= first);
+    if (marks.some(p => p.first < first || p.last > last)) continue;
+    if (marks.length === 1 && marks[0].left === '(' && marks[0].first === first && marks[0].last === last) continue;
+    const start = out.words[first].start, end = out.words[last].end;
+    if (!/^[\p{Script=Arabic}\p{M}\s()"“”]+$/u.test(out.visible.slice(start, end))) continue;
+    for (const p of marks) {
+      edits.set(p.open, '');
+      edits.set(p.close, '');
+    }
+    const a = out.offsets[start], b = out.offsets[end - 1];
+    edits.set(a, '(' + corrected[a]);
+    edits.set(b, corrected[b] + ')');
+  }
+  for (const [at, value] of [...edits].sort((a, b) => b[0] - a[0])) {
+    corrected = corrected.slice(0, at) + value + corrected.slice(at + 1);
+  }
+  return corrected;
+}
+
 const isBain = key => /^(?:[وف][بلك]?|[بلك])?بين$/u.test(key);
 function applyNameExclusions(original, corrected, blocked) {
   const maybeBain = /ب[\u064B-\u065F\u0670\u0640]*[يى][\u064B-\u065F\u0670\u0640]*ن/u.test(corrected.replace(TAG_RE, ''));
@@ -682,6 +736,6 @@ function applyPins(book, pins) {
   return book;
 }
 module.exports = {
-  applyPins, applyNameExclusions, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
+  applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames
 };

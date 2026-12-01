@@ -9,7 +9,7 @@ const { createMistralProvider, authorized, estimateTokens, lenientIdTexts } = re
 const db = require('../core/db');
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 const { fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT } = require('./corrector-marks');
-const { buildNameBook, applyNameBook, makeBook, describeBook, mergeSeriesNames, applyPins, applyNameExclusions, bookKey } = require('./name-book');
+const { buildNameBook, applyNameBook, makeBook, describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, bookKey } = require('./name-book');
 
 function shortModel(m) {
   const s = String(m || '').replace(/^models\//, '').trim();
@@ -393,7 +393,10 @@ function repairParens(text) {
   return repairParensPlain(masked).replace(/\uE000/g, () => (k < held.length ? held[k++] : ''));
 }
 function repairParensPlain(text) {
-  const lines = text.split('\n');
+  const lines = text.replace(
+    /\(\(?([\p{Script=Arabic}\p{M}\uE000]+(?:[ \t]+[\p{Script=Arabic}\p{M}\uE000]+)?)\)([ \t\uE000]*\n[ \t\uE000]*[\p{Script=Arabic}\p{M}\uE000]+(?:[ \t]+[\p{Script=Arabic}\p{M}\uE000]+)?\))/gu,
+    '($1$2'
+  ).split('\n');
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^(\s*[-–—]?\s*)\)\s*/);
     if (m) {
@@ -401,7 +404,28 @@ function repairParensPlain(text) {
       if (i > 0 && parenInfo(lines[i - 1]).strayOpen.length > 0) lines[i - 1] = appendClosing(lines[i - 1]);
     }
   }
-  return lines.map(fixLineParens).join('\n');
+  if (lines.length === 1) return fixLineParens(lines[0]);
+  const open = [];
+  const paired = lines.map(() => new Set());
+  for (const [i, line] of lines.entries()) {
+    if (/^[\s\uE000]*[-–—]/.test(line)) open.length = 0;
+    const { strayClose, strayOpen } = parenInfo(line);
+    for (const pos of strayClose) {
+      if (!open.length) break;
+      const prev = open.pop();
+      paired[prev.line].add(prev.pos);
+      paired[i].add(pos);
+    }
+    for (const pos of strayOpen) open.push({ line: i, pos });
+  }
+  return lines.map((line, i) => {
+    let out = '', start = 0;
+    for (const pos of [...paired[i]].sort((a, b) => a - b)) {
+      out += fixLineParens(line.slice(start, pos)) + line[pos];
+      start = pos + 1;
+    }
+    return out + fixLineParens(line.slice(start));
+  }).join('\n');
 }
 function fixSplitQuotes(text) {
   const lines = text.split('\n');
@@ -785,7 +809,12 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   
   cues.forEach((c, i) => {
     if (!needsCorrection(c.text)) { results[i] = c.text; return; }
-    if (cache.has(i)) { results[i] = cache.get(i); fromCache++; return; }
+    if (cache.has(i)) {
+      const saved = cache.get(i);
+      results[i] = typeof saved === 'string' && saved.includes('\n') && saved.includes('(') ? repairParens(saved) : saved;
+      fromCache++;
+      return;
+    }
     const prepared = prepareForModel(c.text);
     sentText.set(i, prepared);
     const item = { id: i, text: prepared };
@@ -998,11 +1027,11 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       outTexts = applyNameBook(propagateNames(finalTexts, eligible, kinds, book), eligible, book);
     }
     
-    outTexts = outTexts.map((t, i) => (eligible[i] ? wrapMaddaNames(cues[i].text, t) : t));
+    outTexts = outTexts.map((t, i) => (eligible[i] ? keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t), book) : t));
 
     const changed = [];
     outTexts.forEach((t, i) => {
-      if (namesComplete && t !== finalTexts[i] && cache.has(i)) {
+      if (namesComplete && cache.has(i) && t !== cache.get(i)) {
         cache.set(i, t);
         changed.push([i, t]);
       }
