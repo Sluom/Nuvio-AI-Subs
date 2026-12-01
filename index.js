@@ -1352,6 +1352,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
 
 const DIALOGUE = /^(Dialogue:[^,\r\n]*,(?:[^,\r\n]*,){8})([^\r\n]*)/gim;
 const OVERRIDE_TAG = /\{[^{}]*\}/g;
+const ASS_GROUPED_NUMBER = /\{[^{}]*\}|(?<!\p{Nd})[1-9][0-9]{0,2}(?: [0-9]{3})+(?!\p{Nd})/gu;
 const DRAWING_MODE = /\{[^{}]*\\p0*[1-9]\d*[^{}]*\}/i;
 const ARABIC_LETTER = /(?=\p{Letter})\p{Script=Arabic}/u;
 const LATIN_LETTER = /(?=\p{Letter})\p{Script=Latin}/u;
@@ -1368,10 +1369,12 @@ function fixAssDirection(content) {
         return prefix + text.split(/(\\[Nn])/).map((part, i) => {
             if (i % 2) return part;
             const visible = part.replace(OVERRIDE_TAG, '').replace(/\\h/g, ' ');
-            if (!ARABIC_LETTER.test(visible) || !LATIN_LETTER.test(visible) || EXPLICIT_DIRECTION.test(visible)) {
-                return part;
-            }
-            return RTL_ASS + part;
+            if (!ARABIC_LETTER.test(visible)) return part;
+            // Keep space-separated thousands together without changing ASS tags.
+            const grouped = part.replace(ASS_GROUPED_NUMBER, match =>
+                match.startsWith('{') ? match : match.replace(/ /g, '\u00A0'));
+            if (!LATIN_LETTER.test(visible) || EXPLICIT_DIRECTION.test(visible)) return grouped;
+            return RTL_ASS + grouped;
         }).join('');
     });
 }
