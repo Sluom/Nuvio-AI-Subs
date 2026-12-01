@@ -743,20 +743,23 @@ function downloadShared(url, run) {
   if (dlCache.size > 30) dlCache.delete(dlCache.keys().next().value);
   return entry.promise;
 }
+function subtitleZipEntries(buffer) {
+  const zip = new AdmZip(buffer, { decoder: {
+    ...zipUtils.decoder,
+    decode(data) {
+      if (data.length > 1024) throw new Error('اسم ملف ZIP أطول من الحد');
+      const name = data.toString('utf8');
+      if (name.split('/').length > 32) throw new Error('تداخل مجلدات ZIP أكبر من الحد');
+      return name;
+    }
+  } });
+  if (zip.getEntryCount() > MAX_ARCHIVE_ENTRIES) throw new Error('عدد ملفات ZIP أكبر من الحد');
+  return zip.getEntries().filter(e => !e.isDirectory && /\.(srt|ass|ssa)$/i.test(e.entryName));
+}
 function unpackSubtitle(buffer, epInfo) {
   if (buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b) buffer = zlib.gunzipSync(buffer, { maxOutputLength: MAX_SUBTITLE_BYTES });
   if (buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
-    const zip = new AdmZip(buffer, { decoder: {
-      ...zipUtils.decoder,
-      decode(data) {
-        if (data.length > 1024) throw new Error('اسم ملف ZIP أطول من الحد');
-        const name = data.toString('utf8');
-        if (name.split('/').length > 32) throw new Error('تداخل مجلدات ZIP أكبر من الحد');
-        return name;
-      }
-    } });
-    if (zip.getEntryCount() > MAX_ARCHIVE_ENTRIES) throw new Error('عدد ملفات ZIP أكبر من الحد');
-    const cands = zip.getEntries().filter(e => !e.isDirectory && /\.(srt|ass|ssa)$/i.test(e.entryName));
+    const cands = subtitleZipEntries(buffer);
     if (cands.length === 0) {
       throw new Error('ملف الـ ZIP لا يحتوي على أي ملف ترجمة صالح (srt/ass/ssa)');
     }
@@ -773,17 +776,13 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '') {
-  const decodedUrl = subtitleUrl(subUrl).href;
-  const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
-  const hit = subTextCache.get(memKey);
-  if (hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
+async function subtitlePayload(decodedUrl, subsourceKey) {
   const ssKey = String(subsourceKey || '').trim();
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
   const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
-  const payload = await downloadShared(decodedUrl, async () => {
+  return downloadShared(decodedUrl, async () => {
     let res = null;
     let lastErr = null;
     for (let i = 0; i < agents.length; i++) {
@@ -807,6 +806,17 @@ async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcL
     if (!res) throw lastErr;
     return res;
   });
+}
+async function subtitleEntryNames(url, key) {
+  const bytes = await subtitlePayload(subtitleUrl(url).href, key);
+  return bytes[0] === 0x50 && bytes[1] === 0x4b ? subtitleZipEntries(bytes).map(e => e.entryName) : [];
+}
+async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '') {
+  const decodedUrl = subtitleUrl(subUrl).href;
+  const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
+  const hit = subTextCache.get(memKey);
+  if (hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
+  const payload = await subtitlePayload(decodedUrl, subsourceKey);
   const buffer = unpackSubtitle(payload, epInfo);
   const text = (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   subTextCache.set(memKey, { time: Date.now(), text });
@@ -1090,7 +1100,7 @@ module.exports = {
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-    needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub,
+    needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames,
     extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };

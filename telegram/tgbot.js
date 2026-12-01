@@ -1429,7 +1429,7 @@ const BEST_TTL_MS = 30 * 60 * 1000;
 let bestSession = null;
 
 async function askBest(chatId) {
-  if (bestSession?.stage === 'running' || bestSession?.stage === 'saving') {
+  if (['running', 'saving', 'scanning'].includes(activeBest(bestSession?.token)?.stage)) {
     await tg('sendMessage', { chat_id: chatId, text: rtl('⏳ فحص /best شغّال هسّه، راح تظهر النتيجة بنفس رسالته.') });
     return;
   }
@@ -1493,7 +1493,9 @@ async function showBestTracks(session, rq, titleHint, typeHint) {
     const targetParts = (tracks[0].targetId || rq.targetId).split(':');
     const epInfo = targetParts.length > 2 ? { season: +targetParts[1], episode: +targetParts[2] } : null;
     Object.assign(session, { msg, head, title: title || '', type: mediaType, imdb: rq.imdb, targetId: tracks[0].targetId || rq.targetId,
-      tracks, config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
+      tracks, requested: { season: rq.season, episode: rq.episode },
+      coverageKeys: { subdlKey: config?.subdlKey, subsourceKey: config?.subsourceKey },
+      config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
     const rows = [];
     for (const ext of ['srt', 'ass']) {
       const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + t.site, callback_data: 'bi:' + session.token }));
@@ -1560,6 +1562,9 @@ async function bestShowResults(session) {
     rows.push(nav);
     lines.push(rtl('صفحة ' + (session.page + 1) + ' من ' + pages.length));
   }
+  if (!session.confirm && session.type === 'series' && coverageChoices(session).length) {
+    rows.push([{ text: '🔎 افحص المواسم', callback_data: 'bsm:' + session.token }]);
+  }
   if (session.type === 'movie') lines.push(rtl('التثبيت للمسلسلات. تگدر تختار التراك المرشّح للفيلم من المشغّل.'));
   if (session.confirm) {
     const { id, current, token } = session.confirm;
@@ -1568,6 +1573,65 @@ async function bestShowResults(session) {
     rows.push([{ text: 'استبدل التثبيت', callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
   }
   await editMsg(session.msg, lines.join('\n').trimEnd(), { inline_keyboard: rows });
+}
+
+const coverageLabels = {
+  pack: '📦 نفس الحزمة', owner: '👤 نفس الرافع، حزمة ثانية',
+  similar: '🟡 اسم إصدار مشابه، الهوية غير مؤكدة', none: '⚪ ما ظهر تطابق', unknown: '❔ تعذّر التحقق'
+};
+
+function coverageChoices(session) {
+  return session.results.flatMap(g => g.entries.filter(r => !r.failed && r.track.url && r.track.source));
+}
+
+async function chooseCoverage(session) {
+  session.stage = 'coverageMenu';
+  const rows = coverageChoices(session).map(r => [{
+    text: r.track.ext.toUpperCase() + ' ' + r.track.track + ' · ' + r.track.site + (r.score != null ? ' · ' + r.score + '/100' : ''),
+    callback_data: 'bsr:' + session.token + ':' + r.id
+  }]);
+  rows.push([{ text: '↩️ رجوع للنتائج', callback_data: 'bsb:' + session.token }]);
+  await editMsg(session.msg, session.head.slice(0, 1).concat(rtl('أي تراك تريد أفحص توفّره بأول حلقة من كل موسم؟')).join('\n'), { inline_keyboard: rows });
+}
+
+async function showCoverage(session, page = 0) {
+  const { result, seasons } = session.report;
+  const label = result.track.ext.toUpperCase() + ' ' + result.track.track;
+  const lines = [session.head[0], rtl('📄 ' + latin(label + ' · ' + result.track.site)), rtl('اسم الرفع: ') + latin(result.track.name || '—'), ''];
+  const buttons = [];
+  if (seasons) {
+    const size = 30;
+    const pages = Math.ceil(seasons.length / size);
+    if (page < 0 || page >= pages) page = 0;
+    for (const r of seasons.slice(page * size, (page + 1) * size)) lines.push(rtl('الموسم ' + r.season + ' · الحلقة 1 — ' + coverageLabels[r.status]));
+    const confirmed = seasons.filter(r => r.status === 'owner' || r.status === 'pack').length;
+    lines.push('', rtl('تأكّد التطابق بأول حلقة من ' + confirmed + ' من ' + seasons.length + ' مواسم.'));
+    const nav = [];
+    if (page > 0) nav.push({ text: 'السابق', callback_data: 'bsv:' + session.token + ':' + (page - 1) });
+    if (page + 1 < pages) nav.push({ text: 'التالي', callback_data: 'bsv:' + session.token + ':' + (page + 1) });
+    if (nav.length) buttons.push(nav);
+  } else lines.push(rtl('تعذّر جلب قائمة المواسم. تگدر تعيد الفحص.'));
+  if (result.pin && !result.pinned) buttons.push([{ text: '📌 ثبّت حزمة ' + label + ' المختارة', callback_data: 'bsp:' + session.token + ':' + result.id }]);
+  buttons.push([{ text: '🔎 افحص تراك ثاني', callback_data: 'bsm:' + session.token }], [{ text: '↩️ رجوع للنتائج', callback_data: 'bsb:' + session.token }]);
+  await editMsg(session.msg, lines.join('\n'), { inline_keyboard: buttons });
+}
+
+async function runCoverage(session, result) {
+  const active = () => {
+    if (activeBest(session.token) !== session || session.stage !== 'scanning') return false;
+    session.at = Date.now();
+    return true;
+  };
+  let seasons;
+  try {
+    await editMsg(session.msg, session.head.slice(0, 1).concat(rtl('⏳ أفحص أول حلقة من كل موسم…')).join('\n'), { inline_keyboard: [] });
+    seasons = await search.scanBestSeasons(session, result, active);
+  } catch { seasons = null; }
+  if (!active()) return;
+  session.report = { result, seasons };
+  session.stage = 'coverageResult';
+  session.at = Date.now();
+  await showCoverage(session);
 }
 
 async function runBest(session) {
@@ -1642,6 +1706,29 @@ async function onBestCallback(cq) {
     return;
   }
   if (session.stage === 'running') return answerCb(cq, '⏳ الفحص شغّال');
+  if (op === 'bsm' && !session.confirm && session.type === 'series' && ['done', 'coverageResult'].includes(session.stage)) {
+    await answerCb(cq);
+    return chooseCoverage(session);
+  }
+  if (op === 'bsb' && ['coverageMenu', 'coverageResult'].includes(session.stage)) {
+    session.stage = 'done';
+    await answerCb(cq);
+    return bestShowResults(session);
+  }
+  if (op === 'bsr' && session.stage === 'coverageMenu') {
+    const result = coverageChoices(session).find(r => r.id === arg);
+    if (!result) return answerCb(cq, 'هذا الخيار غير متاح');
+    session.stage = 'scanning';
+    session.at = Date.now();
+    await answerCb(cq, 'بدأ فحص المواسم');
+    void runCoverage(session, result).catch(e => logErr('فحص المواسم', e));
+    return;
+  }
+  if (op === 'bsv' && session.stage === 'coverageResult' && /^\d+$/.test(arg)) {
+    await answerCb(cq);
+    return showCoverage(session, Number(arg));
+  }
+  if (op === 'bsp' && session.stage === 'coverageResult' && session.report.result.id === arg) return bestPin(cq, session, arg, null);
   if (session.stage !== 'done') return answerCb(cq, 'الخيار غير متاح حالياً');
   if (op === 'bv' && !session.confirm && /^\d{1,2}$/.test(arg) && Number(arg) < session.pages) {
     session.page = Number(arg);
@@ -1677,7 +1764,7 @@ async function handleUpdate(u) {
     const chatId = msg && msg.chat && msg.chat.id;
     if (chatId == null || String(chatId) !== TG_CHAT) return;
     const data = String((cq && cq.data) || '');
-    if (cq && /^(?:br|bi|bp|bc|bnx|bv):/.test(data)) return await onBestCallback(cq);
+    if (cq && /^(?:br|bi|bp|bc|bnx|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);

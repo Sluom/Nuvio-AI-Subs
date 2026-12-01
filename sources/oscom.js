@@ -97,9 +97,10 @@ function compareRank(x, y) {
     return 0;
 }
 let warnedNoCreds = false;
-async function getOsCom({ imdbId, season, episode }) {
+async function getOsCom({ imdbId, season, episode, coverage }) {
     const { apiKey, username, password } = getCreds();
     if (!apiKey || !username || !password) {
+        if (coverage) throw new Error('OpenSubtitles credentials unavailable');
         if (!warnedNoCreds) {
             warnedNoCreds = true;
             console.log('[جلب عربي - opensubtitles.com] غير مفعّل: ناقص مفتاح OS.com أو اسم المستخدم أو كلمة المرور في صفحة الإعداد.');
@@ -122,6 +123,7 @@ async function getOsCom({ imdbId, season, episode }) {
             validateStatus: () => true
         });
         if (res.status !== 200) {
+            if (coverage) throw new Error('OpenSubtitles lookup unavailable');
             const msg = res.data && (res.data.message || res.data.error);
             console.log('[جلب عربي - opensubtitles.com] بحث HTTP ' + res.status + (msg ? ' - ' + msg : ''));
             return [];
@@ -144,6 +146,7 @@ async function getOsCom({ imdbId, season, episode }) {
                     url: 'https://' + DEFAULT_HOST + '/oscom/file/' + fileId,
                     format: isAss ? 'ass' : 'srt',
                     fileName: name || ('OS_Com_Ara_' + fileId),
+                    ...(coverage ? { uploader: a.uploader } : {}),
                     _source: 'opensubtitles.com',
                     _site: 'oscom',
                     _osFileId: fileId,
@@ -154,6 +157,7 @@ async function getOsCom({ imdbId, season, episode }) {
         out._raw = rows.length;
         return out;
     } catch (e) {
+        if (coverage) throw e;
         console.log('[جلب عربي - opensubtitles.com] خطأ: ' + e.message);
         return [];
     }

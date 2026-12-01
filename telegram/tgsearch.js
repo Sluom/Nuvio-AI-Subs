@@ -1111,7 +1111,129 @@ async function evaluateBestTracks({ tracks, type, imdb, targetId, config }, prog
   }));
 }
 
+const { packOf } = require('../core/srcpins');
+
+function coverageAccount(value) {
+  const id = value?.uploader_id ?? value?.userId ?? value?.user_id ?? value?.id;
+  if (Number(id) > 0 && /^\d+$/.test(String(id))) return 'id:' + id;
+  const name = typeof value === 'string' ? value : value?.username || value?.userName || value?.nickname;
+  const key = typeof name === 'string' ? name.normalize('NFKC').trim().toLowerCase() : '';
+  return key && !/^(?:anonymous|unknown|guest|n\/a|system|admin upload|subscene|subdl|subsource|-)$/.test(key) ? 'user:' + key : '';
+}
+
+function coverageRelease(name) {
+  return String(name || '').normalize('NFKC').toLowerCase()
+    .replace(/(?:\bs|(?<=_)[s])\d{1,3}(?:[ ._-]*e\d{1,4})?|\bseason[ ._-]*\d+/gi, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function coverageFileMatches(path, ext, season, scoped) {
+  if (!String(path).toLowerCase().endsWith('.' + ext) && !(ext === 'ass' && /\.ssa$/i.test(path))) return false;
+  const pair = path.match(/(?:^|[^a-z0-9])(?:s(\d{1,3})[ ._-]*e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=[^0-9]|$)/i);
+  if (pair) return +(pair[1] || pair[3]) === season && +(pair[2] || pair[4]) === 1;
+  const dir = path.match(/(?:^|[^a-z0-9])(?:season|s)[ ._-]*(\d{1,3})(?!\d)/i);
+  if (!(dir ? +dir[1] === season : scoped)) return false;
+  return /(?:^|[\\/._ -])(?:ep(?:isode)?|e)[ ._-]*0*1(?=[._ -]|$)|(?:^|[\\/])0*1\.(?:ass|ssa|srt)$/i.test(path);
+}
+
+async function scanBestSeasons(session, result, active) {
+  const track = result.track, site = track.source, ext = track.ext;
+  const meta = await getMeta(session.imdb);
+  if (!meta?.all.size) throw new Error('missing seasons');
+  const keys = session.coverageKeys;
+  const src = require('../sources/araFetch');
+  const pages = new Map(), archives = new Map(), accounts = new Map();
+  let detailsAvailable = true;
+  function catalog(season, episode) {
+    const args = { imdbId: session.imdb, season, episode, isSeries: true, coverage: true };
+    const k = season + ':' + episode;
+    if (!pages.has(k)) pages.set(k, (async () => {
+      switch (site) {
+        case 'subdl':
+          if (!keys.subdlKey) throw new Error('missing key');
+          return require('../sources/subdl').fetchOfficial({ ...args, key: keys.subdlKey, wanted: ['AR'], includePacks: true });
+        case 'subsource':
+          if (!keys.subsourceKey) throw new Error('missing key');
+          return require('../sources/subsource').fetchApi({ ...args, key: keys.subsourceKey, language: 'arabic' });
+        case 'oscom': return require('../sources/oscom').getOsCom(args);
+        case 'os_legacy': return src.fetchOsLegacyArabic(session.imdb, season, episode, true, true);
+        case 'opensubtitles': return src.fetchOsMirrorArabic(session.imdb, season, episode, 'series', true, true);
+        case 'wyzie': return require('../sources/wyzie').getWyzieAss({ ...args, type: 'series', isPrefetch: true });
+        default: throw new Error('unsupported');
+      }
+    })());
+    return pages.get(k);
+  }
+  function files(url) {
+    if (!archives.has(url)) archives.set(url, shared.subtitleEntryNames(url, keys.subsourceKey).catch(() => null));
+    return archives.get(url);
+  }
+  const zippedSite = site === 'subdl' || site === 'subsource';
+  const pack = packOf(track.url);
+  const same = row => row.url === track.url || site !== 'wyzie' && !!pack && packOf(row.url) === pack;
+  const start = session.requested;
+  const original = await catalog(start.season, start.episode).catch(() => []);
+  const identity = original.find(same);
+  async function uploader(item) {
+    const known = coverageAccount(item?.uploader);
+    if (known || site !== 'subsource' || !item) return known;
+    const id = packOf(item.url);
+    if (!detailsAvailable) return '';
+    if (!accounts.has(id)) accounts.set(id, require('../sources/subsource').coverageUploader(id, keys.subsourceKey)
+      .then(coverageAccount).catch(error => {
+        if ([401, 403, 429].includes(error.response?.status)) detailsAvailable = false;
+        return '';
+      }));
+    return accounts.get(id);
+  }
+  const owner = await uploader(identity || track);
+  const selectedFiles = zippedSite ? await files(track.url) : [];
+  const release = coverageRelease(track.name);
+  const rows = [];
+  for (const season of [...meta.all.keys()].sort((a,b) => a-b)) {
+    if (!active()) return null;
+    let status = 'none';
+    if ((season === start.season && start.episode === 1) || selectedFiles?.some(p => coverageFileMatches(p, ext, season, false))) {
+      status = 'pack';
+    } else {
+      try {
+        const list = await catalog(season, 1);
+
+        for (const item of list) {
+          const exact = same(item);
+          if (!active()) return null;
+          const account = owner && !exact ? await uploader(item) : '';
+          const author = owner && account === owner;
+          const similar = release.length >= 6 && release === coverageRelease(item.fileName);
+          if (!exact && !author && !similar) {
+            if ((!owner || !account) && status === 'none') status = 'unknown';
+            continue;
+          }
+          let formatOK = item.format === ext;
+          if (zippedSite) {
+            const entries = await files(item.url);
+            if (!entries) { if (status === 'none') status = 'unknown'; continue; }
+            if (entries.length) {
+              formatOK = entries.some(p => coverageFileMatches(p, ext, season, item.coverageSeason === season));
+            } else {
+              formatOK = coverageFileMatches(item.fileName, ext, season, item.coverageSeason === season);
+            }
+            if (!formatOK && (exact || author) && status === 'none') status = 'unknown';
+          }
+          if (!formatOK) continue;
+          if (exact) { status = 'pack'; break; }
+          if (author) status = 'owner';
+          else if (status !== 'owner') status = 'similar';
+        }
+      } catch { status = 'unknown'; }
+    }
+    rows.push({ season, status });
+  }
+  return rows;
+}
+
 module.exports = {
+  scanBestSeasons,
   init, getPendingEp, setPendingEp, finds, latinDigits, clamp, maskKey, groundingBlockedMin,
   onFindCallback, onSmartCallback, IMAGE_MIMES, onImage, serpKeyCmd, onSerpKeyCmd, actorCmd, onActor,
   parseFind, parseEpisode, onFind, isPlainSearchText, parseQuery, cinemetaSearch, mergeResults,

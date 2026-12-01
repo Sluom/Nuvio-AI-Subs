@@ -63,7 +63,7 @@ function makeSub({ url, name, language, hi, route }) {
     _route: route
   };
 }
-async function getAllSubtitles(movieId, headers, language) {
+async function getAllSubtitles(movieId, headers, language, coverage) {
   const all = [];
   const seenIds = new Set();
   for (let page = 1; page <= 5; page++) {
@@ -73,7 +73,7 @@ async function getAllSubtitles(movieId, headers, language) {
         params: { movieId, language, page, limit: 100 }, headers, timeout: 10000
       });
     } catch (e) {
-      if (page > 1) break;
+      if (page > 1) { if (coverage) throw e; break; }
       res = await axios.get(`${SUBSOURCE_BASE}/subtitles`, {
         params: { movieId }, headers, timeout: 10000
       });
@@ -90,7 +90,7 @@ async function getAllSubtitles(movieId, headers, language) {
   }
   return all;
 }
-async function fetchApi({ key, imdbId, season, episode, isSeries, language }) {
+async function fetchApi({ key, imdbId, season, episode, isSeries, language, coverage }) {
   const headers = { 'X-API-Key': key, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' };
   const search = await axios.get(`${SUBSOURCE_BASE}/movies/search`, {
     params: { imdb: imdbId, searchType: 'imdb' }, headers, timeout: 8000
@@ -101,10 +101,11 @@ async function fetchApi({ key, imdbId, season, episode, isSeries, language }) {
   if (isSeries) {
     const bySeason = movies.find(m => m && m.season != null && Number(m.season) === Number(season));
     if (bySeason) movie = bySeason;
+    else if (coverage && movie.season != null) return [];
   }
   const movieId = movie.movieId ?? movie.id;
   if (movieId == null) throw new Error(`لقيت العمل لكن بدون movieId (الحقول: ${Object.keys(movie).join(',')})`);
-  const rawList = await getAllSubtitles(movieId, headers, language);
+  const rawList = await getAllSubtitles(movieId, headers, language, coverage);
   const pfx = (LANGS[language] || {}).prefix || String(language).slice(0, 2);
   const langList = rawList.filter(x => String(x.language || '').toLowerCase().startsWith(pfx));
   const out = [];
@@ -114,13 +115,26 @@ async function fetchApi({ key, imdbId, season, episode, isSeries, language }) {
     const name = x.releaseInfo || x.release_info || x.name || x.releaseName || `Subsource_${id}`;
     const nameStr = Array.isArray(name) ? name.join(' ') : String(name);
     if (isSeries && !subsourceEpisodeOk(nameStr, season, episode)) continue;
-    out.push(makeSub({
+    const item = makeSub({
       url: `${SUBSOURCE_BASE}/subtitles/${id}/download`,
       name: nameStr, language, hi: isHi(x, nameStr), route: 'api'
-    }));
-    if (out.length >= MAX_RESULTS) break;
+    });
+    if (coverage) {
+      item.uploader = x.uploader || x.uploadedBy || x.author;
+      item.coverageSeason = Number(movie.season);
+    }
+    out.push(item);
+    if (!coverage && out.length >= MAX_RESULTS) break;
   }
   return out;
+}
+async function coverageUploader(id, key) {
+  if (!/^\d+$/.test(id) || !key) return null;
+  const { data } = await axios.get(SUBSOURCE_BASE + '/subtitles/' + id, {
+    headers: { 'X-API-Key': key, Accept: 'application/json' }, timeout: 5000, maxRedirects: 0
+  });
+  const info = data?.data || data;
+  return info?.uploader || info?.uploadedBy || info?.author;
 }
 function stremConfig(key, language) {
   return Buffer.from(`${key}/${language}/hiInclude/type:0/`).toString('base64');
@@ -182,4 +196,4 @@ async function getSubSource({ imdbId, season, episode, apiKey, language = 'arabi
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || (+looksSrt(a) - +looksSrt(b)));
   return unique;
 }
-module.exports = { getSubSource, normalizeSubsourceUrl };
+module.exports = { coverageUploader, fetchApi, getSubSource, normalizeSubsourceUrl };

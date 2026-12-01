@@ -194,7 +194,7 @@ function isArabicRow(r) {
     return /^ar/i.test(String(r.language || '')) || /arabic/i.test(String(r.display || ''));
 }
 
-function toItems(rows) {
+function toItems(rows, limit = MAX_RESULTS) {
     const arabic = (Array.isArray(rows) ? rows : [])
         .filter(r => r && typeof r.url === 'string' && /^https:\/\//i.test(r.url) && isArabicRow(r) && r.ai !== true);
     const rank = (a, b) =>
@@ -217,7 +217,7 @@ function toItems(rows) {
             _wyzieSource: r.source ? String(r.source) : ''
         };
     };
-    const out = [...assRows.slice(0, MAX_RESULTS).map(mk('ass')), ...srtRows.slice(0, MAX_RESULTS).map(mk('srt'))];
+    const out = [...assRows.slice(0, limit).map(mk('ass')), ...srtRows.slice(0, limit).map(mk('srt'))];
     out._raw = assRows.length;
     out._rawSrt = srtRows.length;
     return out;
@@ -227,7 +227,7 @@ function buildQuery(params) {
     return new URLSearchParams(params).toString().replace(/%2C/gi, ',');
 }
 
-async function searchWyzie({ imdbId, season, episode, isSeries, isPrefetch, tag }) {
+async function searchWyzie({ imdbId, season, episode, isSeries, isPrefetch, tag, coverage }) {
     if (!takeBudget()) return null;
     const params = { id: imdbId, language: 'ar', format: 'ass,ssa,srt', source: SOURCE, key: apiKey };
     if (isSeries) {
@@ -247,7 +247,7 @@ async function searchWyzie({ imdbId, season, episode, isSeries, isPrefetch, tag 
     }
     noteBilling(res);
     const st = res.status;
-    if (st === 200 && Array.isArray(res.data)) return toItems(res.data);
+    if (st === 200 && Array.isArray(res.data)) return toItems(res.data, coverage ? res.data.length : MAX_RESULTS);
     if (st === 404) return Object.assign([], { _raw: 0 });
     const msg = res.data && typeof res.data === 'object' ? String(res.data.message || res.data.details || '').slice(0, 80) : '';
     if (st === 401 || st === 403) {
@@ -266,7 +266,13 @@ async function searchWyzie({ imdbId, season, episode, isSeries, isPrefetch, tag 
     return null;
 }
 
-async function getWyzieAss({ imdbId, season, episode, type, isPrefetch = false } = {}) {
+async function getWyzieAss({ imdbId, season, episode, type, isPrefetch = false, coverage = false } = {}) {
+    if (coverage) {
+        if (!apiKey || isPaused()) throw new Error('Wyzie unavailable');
+        const rows = await searchWyzie({ imdbId, season, episode, isSeries: true, isPrefetch, tag: imdbId, coverage });
+        if (!rows) throw new Error('Wyzie lookup unavailable');
+        return rows;
+    }
     if (!apiKey) {
         logOnce('wyzie-nokey', '[Wyzie] غير مفعّل: ما في مفتاح Wyzie بصفحة الإعداد.', 24 * 3600 * 1000);
         return [];

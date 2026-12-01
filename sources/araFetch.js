@@ -8,7 +8,7 @@ const { hasEgyptianSpelling } = require('../ai/arabic-spelling');
 const settings = require('../core/settings');
 const srcpins = require('../core/srcpins');
 
-module.exports = { getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
+module.exports = { fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
 
 const cleanPath = p => String(p || '').split('?')[0];
 
@@ -374,7 +374,7 @@ function sortByConsistentTemplate(list) {
         .map(x => x.item);
 }
 
-async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) {
+async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false, coverage = false) {
     if (!imdbId || !imdbId.startsWith('tt')) return [];
     const numericId = imdbId.replace(/^tt0*/, '');
     const hasSE = season != null && episode != null;
@@ -392,6 +392,7 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) 
                 validateStatus: () => true
             });
             if (!response || response.status < 200 || response.status >= 300) {
+                if (coverage) throw new Error('provider lookup unavailable');
                 console.log('[جلب عربي - opensubtitles.org (' + label + ')' + phase + '] HTTP ' + (response ? response.status : 'بدون رد'));
                 const failed = [];
                 if (response && (response.status === 401 || response.status === 403)) failed._blocked = true;
@@ -401,9 +402,11 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) 
             if (typeof json === 'string') {
                 try { json = JSON.parse(json); } catch { json = []; }
             }
+            if (coverage && !Array.isArray(json)) throw new Error('invalid provider response');
             const arr = Array.isArray(json) ? json : [];
             return arr;
         } catch (err) {
+            if (coverage) throw err;
             console.log('[جلب عربي - opensubtitles.org (' + label + ')' + phase + '] خطأ طلب: ' + err.message);
             return [];
         }
@@ -442,7 +445,7 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) 
 
     try {
         let data = await fetchLegacyData(primaryUrl);
-        if (hasSE && !data._blocked && !data.some(r => legacyFormat(r) === 'ass')) {
+        if (!coverage && hasSE && !data._blocked && !data.some(r => legacyFormat(r) === 'ass')) {
             const fallbackUrl = 'https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-ara';
             const fallbackData = await fetchLegacyData(fallbackUrl, ' - بحث ثاني', data._idx || 0);
             const epNum = parseInt(episode, 10);
@@ -463,6 +466,7 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) 
                 fileName: fName,
                 hearingImpaired: isHi,
                 _isSdh: isHi,
+                uploader: e.UserNickName,
                 _source: 'os_legacy',
                 _site: 'os_legacy',
                 _osFileId: String(e.IDSubtitleFile || extractOsFileId(link) || ''),
@@ -472,13 +476,14 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false) 
         out._raw = data.length;
         return out;
     } catch (e) {
+        if (coverage) throw e;
         const why = e.code || (e.cause && (e.cause.code || e.cause.message)) || '';
         console.log('[جلب عربي - opensubtitles.org] خطأ: ' + e.message + (why ? ' | السبب: ' + why : ''));
         return [];
     }
 }
 
-async function fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch = false) {
+async function fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch = false, coverage = false) {
     if (!imdbId || !imdbId.startsWith('tt')) return [];
     const isSeries = type === 'series' || type === 'anime' || !!season;
     const mediaType = isSeries ? 'series' : 'movie';
@@ -512,6 +517,7 @@ async function fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch = f
             });
         return mirrorOut;
     } catch (e) {
+        if (coverage) throw e;
         console.log('[جلب عربي - opensubtitles] فشل: ' + e.message);
         return [];
     }

@@ -142,10 +142,11 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
-async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack }) {
+async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage }) {
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
+    ...(coverage ? { comment: '1' } : {}),
     subs_per_page: '30'
   };
   if (isSeries) {
@@ -183,9 +184,13 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
   if (normalRes.status === 'rejected' && hiRes.status === 'rejected') throw normalRes.reason;
   if (bothMissing(res)) console.log(`[SubDL] ${imdbId}: رد غير متوقع: ${normalRes.value.error}`);
   const take = r => {
-    if (r.status !== 'fulfilled') return [];
+    if (r.status !== 'fulfilled') {
+      if (coverage) throw r.reason;
+      return [];
+    }
     const d = r.value;
     if (!d.status || !Array.isArray(d.subtitles)) {
+      if (coverage && !isNotFound(d)) throw new Error('SubDL unavailable');
       if (!isNotFound(d)) console.log(`[SubDL] رد غير متوقع: ${d.error || 'بدون تفاصيل'}`);
       return [];
     }
@@ -212,15 +217,21 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     const langCode = detectLang(s.language) || detectLang(s.lang);
     if (!langCode || !wantedSet.has(langCode)) continue;
     const path = cleanPath(s.url);
-    (isRange ? rangeOut : out).push(makeSub({
+    const item = makeSub({
       url: absUrl(path),
       name: s.release_name || s.name,
       langCode,
       hi: hiPaths.has(path) || looksHearingImpaired(s, langCode),
       format: guessFormat(s, path),
       route: isRange ? 'official-range' : 'official'
-    }));
+    });
+    if (coverage) {
+      item.uploader = s.author || s.uploader;
+      item.coverageSeason = Number(s.season);
+    }
+    (isRange ? rangeOut : out).push(item);
   }
+  if (coverage) return out.concat(rangeOut);
   const normalRanges = out.length < 2 ? rangeOut.slice(0, MAX_RANGE_PACKS) : [];
   out.push(...normalRanges);
   if (keepPack) out.push(...rangeOut.filter(item => !normalRanges.includes(item) && keepPack(item)));
@@ -298,4 +309,4 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || ((b.lang === 'eng') - (a.lang === 'eng')));
   return unique;
 }
-module.exports = { getSubDL, SUBDL_LANGS, FOREIGN_LANGS };
+module.exports = { fetchOfficial, getSubDL, SUBDL_LANGS, FOREIGN_LANGS };
