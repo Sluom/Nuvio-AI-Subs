@@ -1084,24 +1084,30 @@ async function evaluateBestTracks({ tracks, type, imdb, targetId, config }, prog
     } catch (e) { return null; }
   }));
   const groups = ['srt', 'ass'].map(ext => {
-    const seen = new Set();
-    const originals = tracks.filter(track => track.ext === ext).length;
-    const available = files.filter(file => file && file.track.ext === ext);
-    const unique = available.filter(file => {
+    const copies = new Map();
+    const failed = [];
+    tracks.forEach((track, i) => {
+      if (track.ext !== ext) return;
+      const file = files[i];
+      if (!file) { failed.push({ track, failed: true }); return; }
       const signature = bestSignature(file.profile);
-      if (seen.has(signature)) return false;
-      seen.add(signature);
-      return true;
+      if (copies.has(signature)) copies.get(signature).push(file);
+      else copies.set(signature, [file]);
     });
-    return { ext, originals, failed: originals - available.length, duplicates: available.length - unique.length, unique };
+    return { ext, failed, copies: [...copies.values()] };
   });
-  const compare = groups.some(g => g.unique.length >= 2);
+  const compare = groups.some(g => g.copies.length >= 2);
   await progress(compare ? '📝 أحلّل سهولة القراءة وأقارن مشاهد من التراكات المتاحة…' : '📝 أتحقق من الملفات المتاحة…');
   const references = compare ? await bestReference(type, imdb, targetId, config).catch(() => null) || [] : [];
-  return Promise.all(groups.map(async ({ ext, originals, failed, duplicates, unique }) => {
+  return Promise.all(groups.map(async ({ ext, failed, copies }) => {
+    const unique = copies.map(files => files[0]);
     const ranked = unique.length >= 2 ? await bestJudge(unique, references, ext, deadline) : null;
-    const winner = ranked ? ranked[0] : (unique.length === 1 ? { track: unique[0].track } : null);
-    return { ext, originals, failed, duplicates, compared: unique.length, winner };
+    const variants = new Map(copies.map(([first, ...duplicates]) => [first.track, duplicates]));
+    const evaluated = ranked || unique.map(({ track }) => ({ track }));
+    const entries = evaluated.flatMap(result => [
+      result, ...variants.get(result.track).map(({ track }) => ({ ...result, track, duplicateOf: result.track.track }))
+    ]);
+    return { ext, compared: unique.length, entries: [...entries, ...failed] };
   }));
 }
 

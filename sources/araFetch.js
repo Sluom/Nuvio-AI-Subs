@@ -73,12 +73,12 @@ const currentSrtSlots = () => currentSlotsFor('srt_slots', 'SRT');
 
 function applyAssSlots(list, slots) { return applySiteSlots(list, slots || currentAssSlots().slots, 'ASS'); }
 
-function applySiteSlots(list, slots, label) {
+function applySiteSlots(list, slots, label, signature) {
     if (!slots.length || !Array.isArray(list) || !list.length) return list;
     slots = slots.slice();
     while (slots.length < CORRECTOR_MAX) slots.push('any');
     const pool = list.slice();
-    const sigOf = x => (x && x._sig && !/^wyzie:/.test(String(x._sig))) ? String(x._site) + '|' + String(x._sig) : '';
+    const sigOf = signature || (x => (x && x._sig && !/^wyzie:/.test(String(x._sig))) ? String(x._site) + '|' + String(x._sig) : '');
     const used = new Set();
     const skipped = {};
     const dups = new Set();
@@ -94,10 +94,41 @@ function applySiteSlots(list, slots, label) {
         return null;
     };
     const chosen = new Array(slots.length).fill(null);
-    slots.forEach((site, i) => {
-        if (site === 'any') return;
-        chosen[i] = takeFrom(x => x._site === site);
-    });
+    if (signature) {
+        const owners = new Map();
+        const choices = slots.map(site => site === 'any' ? [] : pool.filter(item => item._site === site));
+        const place = (i, visited) => {
+            const free = choices[i].find(item => !visited.has(sigOf(item)) && !owners.has(sigOf(item)));
+            if (free) {
+                owners.set(sigOf(free), i);
+                chosen[i] = free;
+                return true;
+            }
+            // Free a shared translation if the earlier slot has another release from its own site.
+            for (const item of choices[i]) {
+                const key = sigOf(item);
+                if (visited.has(key)) continue;
+                visited.add(key);
+                if (place(owners.get(key), visited)) {
+                    owners.set(key, i);
+                    chosen[i] = item;
+                    return true;
+                }
+            }
+            return false;
+        };
+        choices.forEach((items, i) => { if (items.length) place(i, new Set()); });
+        for (const item of chosen) {
+            if (!item) continue;
+            used.add(sigOf(item));
+            pool.splice(pool.indexOf(item), 1);
+        }
+    } else {
+        slots.forEach((site, i) => {
+            if (site === 'any') return;
+            chosen[i] = takeFrom(x => x._site === site);
+        });
+    }
     const out = [];
     for (let i = 0; i < slots.length; i++) {
         if (chosen[i]) out.push(chosen[i]);
@@ -711,6 +742,12 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const pinMissing = [];
     const assPins = pins.filter(p => p && p.kind === 'ass');
     const srtPins = pins.filter(p => p && p.kind === 'srt');
+    const srtSlots = currentSrtSlots().slots;
+    const srtSignature = item => {
+        if (item._verified && item._sig) return 'text:' + item._sig;
+        const name = normalizeNameSig(item.fileName || item.title || '');
+        return name.length > 8 ? 'name:' + name : 'url:' + cleanPath(item.url);
+    };
     const assSlotSites = new Set([...currentAssSlots().sites, ...assPins.map(p => p.site).filter(Boolean)]);
     const globalSeenSrtSigs = new Set();
     const pinnedCandidates = (kind, requests) => {
@@ -765,14 +802,16 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     }
 
     const bestBySig = new Map();
+    const srtGroupKey = item => srtSlots.length ? item._site + '|' + item._sig : item._sig;
     for (const siteKey of ['subdl', 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
         const arr = sortByConsistentTemplate(
             verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad)
         );
         for (const v of arr) {
             if (!v._sig) continue;
-            const cur = bestBySig.get(v._sig);
-            if (!cur || (v._punct || 0) > (cur._punct || 0)) bestBySig.set(v._sig, v);
+            const key = srtGroupKey(v);
+            const cur = bestBySig.get(key);
+            if (!cur || (v._punct || 0) > (cur._punct || 0)) bestBySig.set(key, v);
         }
     }
 
@@ -789,15 +828,15 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
 
         for (const v0 of siteVerifiedSrt) {
             if (verifiedOut.length >= MAX_SRT_PER_SITE) break;
-            const v = (v0._sig && bestBySig.get(v0._sig)) || v0;
+            const v = (v0._sig && bestBySig.get(srtGroupKey(v0))) || v0;
             const uKey = cleanPath(v.url);
             const sKey = v._sig || uKey;
             const osId = v._osFileId || '';
             if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || (osId && seenOsIds.has(osId))) continue;
-            if (v._sig && globalSeenSrtSigs.has(v._sig)) continue;
+            if (!srtSlots.length && v._sig && globalSeenSrtSigs.has(v._sig)) continue;
             seenCleanUrls.add(uKey);
             seenSigs.add(sKey);
-            if (v._sig) globalSeenSrtSigs.add(v._sig);
+            if (!srtSlots.length && v._sig) globalSeenSrtSigs.add(v._sig);
             if (osId) seenOsIds.add(osId);
             verifiedOut.push(v);
         }
@@ -854,14 +893,26 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const oscomSrt = collectSiteSrt('oscom', oscomPre.srtList);
     const wyzieSrt = collectSiteSrt('wyzie', wyziePre.srtList || []);
     const readyCap = l => l.slice(0, READY_SRT_PER_SITE);
-    const readySrt = [...readyCap(subdlSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
+    let readySrt = [...readyCap(subdlSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
+    if (srtSlots.length) {
+        const rank = site => {
+            const index = srtSlots.indexOf(site);
+            return index < 0 ? srtSlots.length : index;
+        };
+        const seen = new Set();
+        readySrt = readySrt.sort((a, b) => rank(a._site) - rank(b._site)).filter(item => {
+            const sig = srtSignature(item);
+            if (seen.has(sig)) return false;
+            seen.add(sig);
+            return true;
+        });
+    }
 
     const seenCorr = new Set();
     const seenCorrSigs = new Set();
     const seenCorrNames = new Set();
     const correctorSrt = [];
-    const srtSlots = currentSrtSlots().slots;
-    const poolLimit = (srtSlots.length || srtPins.length) ? 40 : CORRECTOR_MAX;
+    const poolLimit = srtSlots.length ? Infinity : srtPins.length ? 40 : CORRECTOR_MAX;
     const pickInto = pool => {
         for (const allowSdh of [false, true]) {
             for (const allowBad of [false, true]) {
@@ -873,14 +924,16 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
                         const isBad = !!c._badSpelling;
                         if (isBad !== allowBad) continue;
                         const u = cleanPath(c.url);
-                        const sig = c._sig || u;
+                        const scope = srtSlots.length ? c._site + '|' : '';
+                        const sig = scope + (c._sig || u);
                         const nameSig = normalizeNameSig(c.fileName || c.title || '');
+                        const nameKey = scope + nameSig;
                         if (c._bad || seenCorr.has(u) || seenCorrSigs.has(sig)) continue;
-                        if (!c._verified && nameSig && nameSig.length > 8 && seenCorrNames.has(nameSig)) continue;
+                        if (!c._verified && nameSig && nameSig.length > 8 && seenCorrNames.has(nameKey)) continue;
                         if (!!c._verified !== pass) continue;
                         seenCorr.add(u);
                         seenCorrSigs.add(sig);
-                        if (nameSig && nameSig.length > 8) seenCorrNames.add(nameSig);
+                        if (nameSig && nameSig.length > 8) seenCorrNames.add(nameKey);
                         correctorSrt.push(c);
                     }
                 }
@@ -891,7 +944,21 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     pickInto([...subdlSrt.filter(c => !isStremLink(c)), ...subsourceSrt, ...subdlSrt.filter(isStremLink)]);
     if (correctorSrt.length < poolLimit) pickInto([...osSrt, ...legacySrt, ...oscomSrt, ...wyzieSrt]);
     if (srtSlots.length || srtPins.length) {
-        let picked = srtSlots.length ? applySiteSlots(correctorSrt, srtSlots, 'SRT') : correctorSrt.slice();
+        let picked = correctorSrt.slice();
+        if (srtSlots.length) {
+            const pinned = srtPins.map(pin => picked.find(item => srcpins.matches(pin, item)) ||
+                pinnedCandidates('srt', [pin])[0]).filter(Boolean);
+            const reserved = new Set(pinned.map(srtSignature));
+            // Keep copies from different sites until the configured slots choose a representative.
+            picked = applySiteSlots(picked.filter(item => !reserved.has(srtSignature(item))), srtSlots, 'SRT', srtSignature);
+            const seen = new Set();
+            picked = [...pinned, ...picked].filter(item => {
+                const sig = srtSignature(item);
+                if (seen.has(sig) && !pinned.includes(item)) return false;
+                seen.add(sig);
+                return true;
+            });
+        }
         if (srtPins.length) {
             const res = srcpins.applyPins(includePinned(picked, 'srt', srtPins), srtPins, 'srt');
             picked = res.list;

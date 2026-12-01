@@ -1480,40 +1480,54 @@ async function onBestTitle(cq, token, item) {
 }
 
 async function bestShowResults(session) {
-  const lines = [...session.head, ''];
-  const rows = [];
+  const pages = [{ lines: [...session.head, ''], rows: [] }];
+  let page = pages[0];
+  const append = (lines, rows = []) => {
+    if (page.lines.join('\n').length + lines.join('\n').length > 3650) {
+      page = { lines: [...session.head, ''], rows: [] };
+      pages.push(page);
+    }
+    page.lines.push(...lines);
+    page.rows.push(...rows);
+  };
   for (const group of session.results) {
     const ext = group.ext.toUpperCase();
-    const w = group.winner;
-    if (!w) {
-      const reason = !group.originals ? 'ما متوفر' : !group.compared ? 'تعذّر قراءة الملفات العربية' : 'تعذّر تقييم الملفات؛ ماكو ترشيح مؤكّد';
-      lines.push(rtl(ext + ' · ' + reason), '');
-      continue;
+    if (!group.entries.length) { append([rtl(ext + ' · ما متوفر'), '']); continue; }
+    for (const [index, result] of group.entries.entries()) {
+      const lines = index === 0 ? [rtl(ext + ' — نتائج الفحص')] : [];
+      const rows = [];
+      const { track, score, reason, reference, duplicateOf, failed } = result;
+      const rating = failed ? 'تعذّر فحصه' : score != null ? score + '/100' : group.compared === 1 ? 'المتاح' : 'بدون درجة';
+      lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(track.site) + ' · ' + latin(rating) + (result.pinned ? ' 📌' : '')));
+      if (score != null && !duplicateOf) lines.push(rtl(reference ? 'مع مرجع ' + latin(reference) : 'دون تقييم دقة المعنى'));
+      if (duplicateOf) lines.push(rtl('مطابق لمحتوى تراك ' + duplicateOf));
+      if (track.name) lines.push(rtl('اسم الرفع: ') + latin(track.name));
+      const pack = srcpins.packOf(track.url);
+      if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
+      if (reason && !duplicateOf) lines.push(rtl(reason.slice(0, 100)));
+      if (!failed && !result.pin && session.type === 'series') lines.push(rtl('هوية المصدر غير كافية للتثبيت.'));
+      if (result.pin && !result.pinned && !session.confirm) {
+        rows.push([{ text: '📌 ثبّت ' + ext + ' ' + track.track, callback_data: 'bp:' + session.token + ':' + result.id }]);
+      }
+      append([...lines, ''], rows);
     }
-    const label = group.compared > 1 ? (group.failed ? 'أفضل ' + ext + ' من الملفات اللي انقرت' : 'أفضل ' + ext) : 'المتاح ' + ext;
-    lines.push(rtl(label + ' · تراك ' + w.track.track + ' · ' + latin(w.track.site)));
-    if (w.score != null) {
-      lines.push(rtl('النتيجة ' + w.score + '/100 · ' + (w.reference ? 'مع مرجع ' + latin(w.reference) : 'دون تقييم دقة المعنى')));
-      if (w.reason) lines.push(rtl(w.reason));
-    }
-    if (group.duplicates || group.failed) lines.push(rtl('نسخ مكررة: ' + group.duplicates + ' · ملفات تعذّر فحصها: ' + group.failed));
-    const pack = srcpins.packOf(w.track.url);
-    if (w.track.name) lines.push(rtl('اسم الرفع: ') + latin(w.track.name));
-    if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
-    const pin = w.pin;
-    if (w.pinned) lines.push(rtl('📌 مثبّت للحلقات الجاية في الخانة الأولى.'));
-    else if (pin && !session.confirm) {
-      rows.push([{ text: '📌 ثبّت ' + ext, callback_data: 'bp:' + session.token + ':' + group.ext }]);
-    } else if (!pin && session.type === 'series') {
-      lines.push(rtl('هوية الملف غير كافية لتثبيته للحلقات الجاية.'));
-    }
-    lines.push('');
+  }
+  session.pages = pages.length;
+  session.page = Math.min(session.page || 0, pages.length - 1);
+  const { lines, rows } = pages[session.page];
+  if (pages.length > 1 && !session.confirm) {
+    const nav = [];
+    const button = (text, index) => ({ text, callback_data: 'bv:' + session.token + ':' + index });
+    if (session.page > 0) nav.push(button('السابق', session.page - 1));
+    if (session.page + 1 < pages.length) nav.push(button('التالي', session.page + 1));
+    rows.push(nav);
+    lines.push(rtl('صفحة ' + (session.page + 1) + ' من ' + pages.length));
   }
   if (session.type === 'movie') lines.push(rtl('التثبيت للمسلسلات. تگدر تختار التراك المرشّح للفيلم من المشغّل.'));
   if (session.confirm) {
-    const { ext, current, token } = session.confirm;
-    lines.push(rtl('⚠️ خانة ' + ext.toUpperCase() + ' بيها تثبيت سابق: ') + latin(current.site + ' · ' + (current.pack || current.name)),
-      rtl('تريد تستبدله بالمصدر الفائز للحلقات الجاية؟'));
+    const { id, current, token } = session.confirm;
+    lines.push(rtl('⚠️ راح تستبدل التثبيت السابق ' + latin(current.site + ' · ' + (current.pack || current.name)) +
+      ' بالتراك ' + latin(id.toUpperCase()) + '.'));
     rows.push([{ text: 'استبدل التثبيت', callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
   }
   await editMsg(session.msg, lines.join('\n').trimEnd(), { inline_keyboard: rows });
@@ -1526,11 +1540,13 @@ async function runBest(session) {
     session.results = await search.evaluateBestTracks(session, progress);
     if (!activeBest(session.token)) return;
     for (const group of session.results) {
-      const w = group.winner;
-      if (!w || session.type !== 'series') continue;
-      const { url, source, name } = w.track;
-      const pack = srcpins.packOf(url);
-      if (source && (pack || name)) w.pin = { kind: group.ext, track: 1, site: source, pack, name: name.slice(0, 200), title: session.title };
+      for (const result of group.entries) {
+        const { url, source, name, track } = result.track;
+        result.id = group.ext + '-' + track;
+        if (result.failed || session.type !== 'series') continue;
+        const pack = srcpins.packOf(url);
+        if (source && (pack || name)) result.pin = { kind: group.ext, track: 1, site: source, pack, name: name.slice(0, 200), title: session.title };
+      }
     }
     session.stage = 'done';
     session.at = Date.now();
@@ -1544,23 +1560,24 @@ async function runBest(session) {
   }
 }
 
-async function bestPin(cq, session, ext, expectedPin) {
-  const winner = session.results.find(group => group.ext === ext)?.winner;
-  if (!winner?.pin || winner.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
+async function bestPin(cq, session, id, expectedPin) {
+  const group = session.results.find(group => id?.startsWith(group.ext + '-'));
+  const selected = group?.entries.find(result => result.id === id);
+  if (!selected?.pin || selected.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
   session.stage = 'saving';
   try {
-    const r = await srcpins.add(session.imdb, winner.pin, { expectedPin, moveToFirst: true });
+    const r = await srcpins.add(session.imdb, selected.pin, { expectedPin, moveToFirst: true });
     if (r.ok) {
       session.confirm = null;
-      winner.pinned = true;
+      for (const result of group.entries) result.pinned = result === selected;
       await answerCb(cq, '📌 تم تثبيت المصدر للحلقات الجاية');
     } else if (r.reason === 'changed' && r.current) {
-      if (srcpins.matches({ ...r.current, strictPack: true }, { url: winner.track.url, _site: winner.pin.site, name: winner.pin.name })) {
+      if (srcpins.matches({ ...r.current, strictPack: true }, { url: selected.track.url, _site: selected.pin.site, name: selected.pin.name })) {
         session.confirm = null;
-        winner.pinned = true;
+        for (const result of group.entries) result.pinned = result === selected;
         await answerCb(cq, '📌 المصدر مثبّت بالفعل');
       } else {
-        session.confirm = { ext, current: { ...r.current }, expectedPin: JSON.stringify(r.current), token: crypto.randomBytes(6).toString('hex') };
+        session.confirm = { id, current: { ...r.current }, expectedPin: JSON.stringify(r.current), token: crypto.randomBytes(6).toString('hex') };
         await answerCb(cq, 'تأكد من التثبيت السابق قبل استبداله');
       }
     } else {
@@ -1589,9 +1606,14 @@ async function onBestCallback(cq) {
   }
   if (session.stage === 'running') return answerCb(cq, '⏳ الفحص شغّال');
   if (session.stage !== 'done') return answerCb(cq, 'الخيار غير متاح حالياً');
+  if (op === 'bv' && !session.confirm && /^\d{1,2}$/.test(arg) && Number(arg) < session.pages) {
+    session.page = Number(arg);
+    await answerCb(cq);
+    return bestShowResults(session);
+  }
   if (op === 'bp' && !session.confirm) return bestPin(cq, session, arg, null);
   if ((op === 'bc' || op === 'bnx') && session.confirm?.token === arg) {
-    if (op === 'bc') return bestPin(cq, session, session.confirm.ext, session.confirm.expectedPin);
+    if (op === 'bc') return bestPin(cq, session, session.confirm.id, session.confirm.expectedPin);
     session.confirm = null;
     await answerCb(cq, 'أُلغي الاستبدال');
     return bestShowResults(session);
@@ -1618,7 +1640,7 @@ async function handleUpdate(u) {
     const chatId = msg && msg.chat && msg.chat.id;
     if (chatId == null || String(chatId) !== TG_CHAT) return;
     const data = String((cq && cq.data) || '');
-    if (cq && /^(?:br|bi|bp|bc|bnx):/.test(data)) return await onBestCallback(cq);
+    if (cq && /^(?:br|bi|bp|bc|bnx|bv):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);
