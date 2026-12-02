@@ -292,12 +292,50 @@ async function savePins(sid, value) {
   }
 }
 
+async function setNameEdit(sid, expected, value, undo, previousId) {
+  const d = await getPrimaryDb();
+  if (!d) return false;
+  const filter = { _id: String(sid), value: expected };
+  if (previousId) filter['nameUndo.id'] = previousId;
+  const update = { $set: { value, updatedAt: new Date() } };
+  if (undo) update.$set.nameUndo = undo;
+  else update.$unset = { nameUndo: '' };
+  try {
+    const result = await d.collection('pins').updateOne(filter, update, { upsert: expected === null && !previousId });
+    return !!(result.matchedCount || result.upsertedCount);
+  } catch (e) {
+    if (e.code === 11000) return false;
+    throw e;
+  }
+}
+
+async function writeNameTrack(key, before, after, edit, undoId) {
+  const d = await getPrimaryDb();
+  if (!d) throw new Error('Database unavailable');
+  const filter = { _id: docId('job', key), 'value.content': before };
+  const update = { $set: { 'value.content': after, updatedAt: new Date() } };
+  if (edit) update.$set.nameEdit = edit;
+  else {
+    filter['nameEdit.id'] = undoId;
+    update.$unset = { nameEdit: '' };
+  }
+  const result = await d.collection('docs').updateOne(filter, update);
+  return result.matchedCount > 0;
+}
+
+async function* nameEditedTracks(id) {
+  const d = await getPrimaryDb();
+  if (!d) throw new Error('Database unavailable');
+  yield* d.collection('docs').find({ ns: 'job', 'nameEdit.id': id },
+    { projection: { 'value.content': 1, nameEdit: 1 } });
+}
+
 async function loadPins(sid) {
   const d = await getPrimaryDb();
   if (!d) return { ok: false, value: null };
   try {
     const doc = await d.collection('pins').findOne({ _id: String(sid) });
-    return { ok: true, value: doc ? doc.value : null };
+    return { ok: true, value: doc ? doc.value : null, undo: doc?.nameUndo };
   } catch (e) {
     console.log(`[MongoDB] فشلت قراءة الأسماء المثبّتة: ${e.message}`);
     return { ok: false, value: null };
@@ -455,4 +493,4 @@ async function withSimklState(chat, work) {
   }
 }
 
-module.exports = { withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+module.exports = { setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };

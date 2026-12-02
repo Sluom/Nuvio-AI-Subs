@@ -811,6 +811,7 @@ async function listAutoNames(sid, pinned) {
 const namesKeyboard = sid => ({ inline_keyboard: [
   [{ text: '➕ اسم شخص', callback_data: 'nm:p:' + sid }, { text: '➕ مكان / منظمة', callback_data: 'nm:c:' + sid }],
   [{ text: '🗑 شيل التنصيص والأقواس', callback_data: 'nm:d:' + sid }, { text: '↩ رجّع كلمة للتلقائي', callback_data: 'nm:a:' + sid }],
+  [{ text: '↩️ تراجع عن آخر تطبيق', callback_data: 'nf:undo:' + sid }],
   [{ text: '🔄 غيّر المسلسل', callback_data: 'nm:s:' + sid }]
 ] });
 
@@ -847,7 +848,7 @@ async function namesViewText(sid, head) {
   }
   lines.push('');
   lines.push(rtl('اختَر الإجراء وابعث الكلمة (ينطبق على التراكات اللي تنصحّح بعدها).'));
-  lines.push(rtl('أو اكتب أمرك مباشرة وأطبّقه حتى على المصحّح المخزّن، مثل: شيل التنصيص من كلمة الرابع'));
+  lines.push(rtl('اكتب أمرك باللهجة أو بالفصحى حتى يطبق على المخزّن والحلقات الجاية. مثال:\n• امسح التنصيص من الرابع (أو شيل، احذف، أزل)\n• نصّص تشوجي، أو ضع تشوجي بين تنصيص\n• خلي تقويس لكلمة كونوها، أو استبدل تنصيص كلمة كونوها بتقويسها\n• غيّر قرية الورق لكونوها، أو استبدل قرية الورق بكونوها\nزر التراجع يرجّع آخر أمر نصّي لهذا المسلسل.'));
   return { text: lines.join('\n'), pins };
 }
 

@@ -22,7 +22,7 @@ const AR_PHRASE = /^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,5}$/;
 const TOKEN_RE = /[ء-ٰٟ-ۓ]+/g;
 const MARK_CHARS = /["“”„«»()]/;
 const STRIP_MARKS = /["“”„«»()]/g;
-const STRONG = /(شيل|امسح|احذف|ازل|تنصيص|نصص|اقواس)/;
+const STRONG = /(شيل|امسح|احذف|ازل|تنصيص|اقتباس|نصص|تقويس|قوس|اقواس)/;
 const WEAK = /(بدل|غير|رجع|ضع|حط|خلي|اجعل)/;
 
 const hintNorm = s => String(s).replace(/[ً-ٰٟـ]/g, '').replace(/[أإآ]/g, 'ا');
@@ -65,16 +65,23 @@ const W = '[\\u0621-\\u064A\\u0671-\\u06D3]+';
 const WORD = '(' + W + '(?:\\s+' + W + '){0,2}?)';
 const PHRASE = '(' + W + '(?:\\s+' + W + '){0,4}?)';
 const VERB = '(?:شيل|امسح|احذف|[اأإ]زل|[اأإ]لغ[يى]?)';
-const MARK = '(?:ال)?(?:تنصيص|[اأإ]قواس)(?:\\s+و\\s*(?:ال)?(?:تنصيص|[اأإ]قواس))?';
+const MARK = '(?:ال)?(?:تنصيص|تقويس|اقتباس|[اأإ]قواس)(?:\\s+و\\s*(?:ال)?(?:تنصيص|[اأإ]قواس))?';
 const KW = '(?:(?:كلمه|كلمة|اسم)\\s*)?';
 const PUT = '(?:\\s+(?:و\\s*)?(?:ضع|[اأإ]ضع|حط|[اأإ]حط|وضع)\\s+(تنصيص|[اأإ]قواس)(?:\\s+مكانها|\\s+مكانه)?)?';
+const STYLE = '(التنصيص|تنصيص|الاقتباس|اقتباس|تقويس|التقويس|[اأإ]قواس|قوسين|علامت[يا] اقتباس|علامات تنصيص)';
+const styleOp = style => /تنصيص|اقتباس/.test(style) ? 'person' : 'place';
 const RX = [
+  { re: new RegExp('^(?:استبدل|بدل|غير|حول)\\s+' + STYLE + '\\s+' + KW + WORD + '\\s+(?:ب|ل|[إا]لى\\s+)(?:ال)?(تقويس|تنصيص|اقتباس|[اأإ]قواس)(?:ها|ه)?$'), make: m => ({ op: styleOp(m[3]), word: m[2] }) },
+  { re: new RegExp('^(?:خلي|خل|اجعل|ضع|حط|ضيف|أضف)\\s+' + STYLE + '\\s+(?:(?:على|حول|لكلمة|لكلمه|ل)\\s*)?' + KW + WORD + '$'), make: m => ({ op: styleOp(m[1]), word: m[2] }) },
+  { re: new RegExp('^(?:ضع|خلي|خل|حط|اجعل)\\s+' + KW + WORD + '\\s+(?:بين\\s+)?' + STYLE + '$'), make: m => ({ op: styleOp(m[2]), word: m[1] }) },
+  { re: new RegExp('^(?:قوس|قوّس)\\s+' + KW + WORD + '$'), make: m => ({ op: 'place', word: m[1] }) },
   { re: new RegExp('^' + VERB + '\\s+' + MARK + '\\s+(?:من|عن|ل)?\\s*' + KW + WORD + PUT + '$'), make: m => ({ op: m[2] ? (/^تنصيص/.test(m[2]) ? 'person' : 'place') : 'nomark', word: m[1] }) },
   { re: new RegExp('^' + VERB + '\\s+' + KW + WORD + '\\s+(?:من|عن)\\s+' + MARK + '$'), make: m => ({ op: 'nomark', word: m[1] }) },
   { re: new RegExp('^نصص\\s+' + KW + WORD + '$'), make: m => ({ op: 'person', word: m[1] }) },
   { re: new RegExp('^[اأإ]قواس\\s+' + KW + WORD + '$'), make: m => ({ op: 'place', word: m[1] }) },
   { re: new RegExp('^(?:خلي|خل|اجعل|ضع|حط)\\s+' + KW + WORD + '\\s+(?:بين\\s+)?(تنصيص|[اأإ]قواس|مكان|منظم[هة]|(?:اسم\\s+)?شخص)$'), make: m => ({ op: /^(?:تنصيص|شخص|اسم)/.test(m[2]) ? 'person' : 'place', word: m[1] }) },
   { re: new RegExp('^(?:بدل|استبدل|غير)\\s+(?:(?:كلمه|كلمة|عباره|عبارة|جمله|جملة|الجمله|الجملة)\\s+)?' + PHRASE + '\\s+(?:[اإ]لى|الي|ب|=>|->|←|⟵)\\s+' + PHRASE + '$'), make: m => ({ op: 'replace', word: m[1], to: m[2] }) },
+  { re: new RegExp('^(?:بدل|استبدل|غير|حول)\\s+' + KW + PHRASE + '\\s+(?:ب|ل)(?:كلم[ةه]\\s+)?' + PHRASE + '$'), make: m => ({ op: 'replace', word: m[1], to: m[2] }) },
   { re: new RegExp('^(?:رجع|[اأإ]رجع)\\s+' + KW + WORD + '\\s+(?:ل|ال|لل|[اإ]لى)?\\s*(?:ال)?تلقائي$'), make: m => ({ op: 'auto', word: m[1] }) }
 ];
 
@@ -118,7 +125,8 @@ async function parseWithGemini(text) {
 
 async function parseOps(text) {
   let ops = validateOps(parseRegex(text));
-  if (ops.length) return ops;
+  if (ops.length && ops.length === text.trim().split(/\n+/).length) return ops;
+  ops = [];
   try {
     const g = await parseWithGemini(text);
     if (g) ops = validateOps(g);
@@ -135,12 +143,18 @@ function mapCues(content, fn) {
   const eol = src.includes('\r\n') ? '\r\n' : '\n';
   const lines = src.split(/\r?\n/);
   let changed = 0;
+  const occurrences = new Map();
+  function visit(text, header) {
+    const occurrence = occurrences.get(header) || 0;
+    occurrences.set(header, occurrence + 1);
+    return fn(text, header + '#' + occurrence);
+  }
   if (isAss(src)) {
     for (let i = 0; i < lines.length; i++) {
       const m = DIALOGUE.exec(lines[i]);
       if (!m || DRAWING.test(m[2])) continue;
       const before = m[2].replace(/\\N/g, '\n');
-      const after = fn(before);
+      const after = visit(before, m[1]);
       if (after !== before) {
         lines[i] = m[1] + after.replace(/\n/g, '\\N');
         changed++;
@@ -154,7 +168,7 @@ function mapCues(content, fn) {
       if (j === i + 1) continue;
       const block = lines.slice(i + 1, j);
       const before = block.join('\n');
-      const after = fn(before);
+      const after = visit(before, lines[i]);
       if (after !== before) {
         const next = after.split('\n');
         lines.splice(i + 1, block.length, ...next);
@@ -248,7 +262,7 @@ async function listStored(sid) {
   return { items: all.filter(x => found.has(x.key)) };
 }
 
-async function processStored(items, compiled, write) {
+async function processStored(items, compiled, editId) {
   const total = compiled.map(() => 0);
   const res = { lines: 0, tracks: 0, eps: new Set(), failed: 0, perOp: total };
   let next = 0;
@@ -256,20 +270,22 @@ async function processStored(items, compiled, write) {
     while (next < items.length) {
       const it = items[next++];
       const doc = await H.withTimeout(db.loadDoc('job', it.key), STEP_TIMEOUT_MS);
-      if (!doc || typeof doc.content !== 'string') continue;
+      if (!doc || typeof doc.content !== 'string') { res.failed++; continue; }
       const local = compiled.map(() => 0);
-      const out = mapCues(doc.content, text => {
+      const changes = [];
+      const out = mapCues(doc.content, (text, cue) => {
         let t = text;
         compiled.forEach((c, idx) => {
           if (!c.fn) return;
           const n = c.fn(t);
           if (n !== t) { local[idx]++; t = n; }
         });
+        if (editId && t !== text) changes.push({ cue, before: text, after: t });
         return t;
       });
       if (!out.changed) continue;
-      if (write) {
-        const ok = await H.withTimeout(db.saveDoc('job', it.key, Object.assign({}, doc, { content: out.content })), STEP_TIMEOUT_MS);
+      if (editId) {
+        const ok = await db.writeNameTrack(it.key, doc.content, out.content, { id: editId, key: it.key, changes });
         if (!ok) { res.failed++; continue; }
         H.dropMem(it.key);
       }
@@ -279,7 +295,8 @@ async function processStored(items, compiled, write) {
       local.forEach((n, idx) => { total[idx] += n; });
     }
   };
-  await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, items.length) }, worker));
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(SCAN_CONCURRENCY, items.length) }, worker));
+  for (const w of workers) if (w.status === 'rejected') throw w.reason;
   return res;
 }
 
@@ -324,10 +341,12 @@ const send = (chatId, text, markup) => H.tg('sendMessage', Object.assign({ chat_
 
 const HELP_TEXT = [
   'ما فهمت الأمر. جرّب مثلاً:',
-  'شيل التنصيص من كلمة الرابع',
+  'شيل أو امسح أو احذف التنصيص من كلمة الرابع',
   'امسح الأقواس من كلمة ميبوكو وضع تنصيص مكانها',
   'نصص كلمة تشوجي',
-  'بدّل ايها الداعر الى ايها القذر'
+  'ضع تشوجي بين تنصيص، أو خلي تقويس لكلمة كونوها',
+  'استبدل تنصيص كلمة كونوها بتقويسها',
+  'بدّل قرية الورق إلى كونوها، أو غيّر كونوها لقرية الورق'
 ];
 
 function cardText(title, sid, ops, scan) {
@@ -348,6 +367,7 @@ function cardText(title, sid, ops, scan) {
     lines.push(H.rtl('📊 المجموع: ' + scan.lines + ' سطر بـ ' + scan.tracks + ' تراك (' + scan.eps.size + ' حلقة).'));
     lines.push(H.rtl('وتنحفظ القاعدة أيضاً للحلقات الجاية.'));
   }
+  if (scan?.failed) lines.push(H.rtl('⚠️ تعذرت قراءة ' + scan.failed + ' تراك أثناء الفحص.'));
   return lines.join('\n');
 }
 
@@ -358,10 +378,10 @@ async function onText(chatId, text) {
   if (!raw || raw.startsWith('/') || raw.length > 500 || !/[ء-ي]/.test(raw)) return false;
   const hn = hintNorm(raw);
   const strong = STRONG.test(hn);
-  if (!strong && !WEAK.test(hn)) return false;
+
   const ops = await parseOps(raw);
   if (!ops.length) {
-    if (!strong) return false;
+    if (!strong && !WEAK.test(hn)) return false;
     await send(chatId, HELP_TEXT.map((l, i) => (i ? H.rtl('• ' + l) : H.rtl(l))).join('\n'));
     return true;
   }
@@ -378,7 +398,7 @@ async function onText(chatId, text) {
     scan = stored.error ? { error: stored.error } : await processStored(stored.items, compileOps(ops), false);
   }
   const token = newToken();
-  pending.set(token, { chatId, sid, ops, at: Date.now(), busy: false });
+  pending.set(token, { chatId, sid, ops, applyStored: !!scan.lines, at: Date.now(), busy: false });
   const yesText = scan.error || !scan.lines ? '✅ احفظ للحلقات الجاية' : '✅ طبّق';
   const markup = { inline_keyboard: [[{ text: yesText, callback_data: 'nf:y:' + token }, { text: '❌ إلغاء', callback_data: 'nf:n:' + token }]] };
   const body = scan.onlyAuto ? cardText(title, sid, ops, null).replace(H.rtl('🔎 أفحص التراكات المصححة المخزنة…'), H.rtl('يطبق على التصحيحات الجاية.')) : cardText(title, sid, ops, scan);
@@ -390,7 +410,77 @@ async function onText(chatId, text) {
   return true;
 }
 
+const editing = new Set();
+const pinGroups = ['p', 'c', 'blocked', 'r'];
+const pinKey = entry => bookKey(Array.isArray(entry) ? entry[0] : entry);
+
+function restoreRules(current, undo) {
+  const restored = { ...current };
+  let skipped = 0;
+  for (const { word, op } of undo.ops) {
+    const groups = op === 'replace' ? ['r'] : ['p', 'c', 'blocked'];
+    const matches = entry => pinKey(entry) === bookKey(word);
+    const entries = (state, group) => (state[group] || []).filter(matches);
+    if (groups.every(g => JSON.stringify(entries(restored, g)) === JSON.stringify(entries(undo.before, g)))) continue;
+    if (groups.some(g => JSON.stringify(entries(restored, g)) !== JSON.stringify(entries(undo.after, g)))) {
+      skipped++;
+      continue;
+    }
+    for (const g of groups) {
+      const previous = undo.before[g] || [];
+      const kept = (restored[g] || []).filter(entry => !matches(entry));
+      for (const entry of entries(undo.before, g)) {
+        const following = previous.slice(previous.indexOf(entry) + 1).find(e => kept.some(k => pinKey(k) === pinKey(e)));
+        const index = following ? kept.findIndex(k => pinKey(k) === pinKey(following)) : kept.length;
+        kept.splice(index, 0, entry);
+      }
+      restored[g] = kept;
+    }
+  }
+  return { restored, skipped };
+}
+
+async function undoNames(cq, sid, id) {
+  const state = await db.loadPins(sid);
+  if (!state.ok) return H.answerCb(cq, 'تعذرت قراءة قاعدة البيانات');
+  if (!state.undo || (id && state.undo.id !== id)) return H.answerCb(cq, 'ماكو تطبيق متاح للتراجع بهذا الزر');
+  const undo = state.undo;
+  if (!id) {
+    await H.answerCb(cq);
+    return send(cq.message.chat.id, 'ترجع آخر تطبيق؟\n' + undo.ops.map(describeOp).join('\n'),
+      { inline_keyboard: [[{ text: '↩️ أكّد التراجع', callback_data: 'nf:restore:' + sid + ':' + undo.id }]] });
+  }
+  if (editing.has(sid)) return H.answerCb(cq, 'جاري تنفيذ أمر لهذا المسلسل');
+  editing.add(sid);
+  try {
+    await H.answerCb(cq, 'جاري التراجع');
+    let count = 0, skipped = 0;
+    for await (const doc of db.nameEditedTracks(id)) {
+      const { key, changes } = doc.nameEdit;
+      const cues = new Map(changes.map(c => [c.cue, c]));
+      const out = mapCues(doc.value.content, (text, cue) => {
+        const change = cues.get(cue);
+        return change && text === change.after ? change.before : text;
+      });
+      if (!await db.writeNameTrack(key, doc.value.content, out.content, null, id)) throw new Error('Concurrent track edit');
+      H.dropMem(key);
+      count += out.changed;
+      skipped += changes.length - out.changed;
+    }
+    const { restored, skipped: rules } = restoreRules(state.value, undo);
+    if (!await db.setNameEdit(sid, state.value, restored, null, id)) throw new Error('Concurrent rule edit');
+    await H.editMsg(cq.message, '↩️ تم التراجع. رجّعت ' + count + ' مقطع.' +
+      (skipped ? ' تجاوزت ' + skipped + ' مقطع تغيّر بعد التطبيق.' : '') +
+      (rules ? ' احتفظت بالتعديلات الأحدث على القواعد.' : ''));
+  } catch (e) {
+    H.logErr('تراجع الأسماء', e);
+    await send(cq.message.chat.id, 'تعذّر إكمال التراجع. اضغط زر التراجع مرة ثانية حتى أكمل.');
+  } finally { editing.delete(sid); }
+}
+
 async function onCallback(cq) {
+  const rollback = /^nf:(?:undo|restore):(tt\d+|kitsu:\d+)(?::([a-f0-9]{16}))?$/.exec(cq.data || '');
+  if (rollback) return undoNames(cq, rollback[1], rollback[2]);
   const m = /^nf:([yn]):([0-9a-f]{8})$/.exec(String(cq.data || ''));
   if (!m) { await H.answerCb(cq, 'خيار غير صالح'); return; }
   const p = pending.get(m[2]);
@@ -400,6 +490,7 @@ async function onCallback(cq) {
     await H.editMsg(cq.message, H.rtl('انتهت المهلة. اكتب الأمر من جديد.'));
     return;
   }
+  if (editing.has(p.sid)) return H.answerCb(cq, 'جاري تنفيذ أمر لهذا المسلسل');
   if (m[1] === 'n') {
     pending.delete(m[2]);
     await H.answerCb(cq, 'تم الإلغاء');
@@ -408,11 +499,14 @@ async function onCallback(cq) {
   }
   if (p.busy) { await H.answerCb(cq, 'جاري التنفيذ…'); return; }
   p.busy = true;
-  await H.answerCb(cq, 'جاري التطبيق…');
-  await H.editMsg(cq.message, H.rtl('⏳ جاري التطبيق…'));
+  editing.add(p.sid);
   try {
-    const pins = await H.loadNamePins(p.sid);
-    if (!pins.ok) {
+    await H.answerCb(cq, 'جاري التطبيق…');
+    await H.editMsg(cq.message, H.rtl('⏳ جاري التطبيق…'));
+    const state = await db.loadPins(p.sid);
+    const before = Object.fromEntries(pinGroups.map(g => [g, state.value?.[g] || []]));
+    const pins = { ...before };
+    if (!state.ok) {
       await H.editMsg(cq.message, H.rtl('⚠️ ما قدرت أقرأ الأسماء المثبّتة (قاعدة البيانات ما ردّت)، اكتب الأمر من جديد.'));
       pending.delete(m[2]);
       return;
@@ -422,7 +516,8 @@ async function onCallback(cq) {
       pending.delete(m[2]);
       return;
     }
-    const saved = await db.savePins(p.sid, { p: pins.p, c: pins.c, blocked: pins.blocked, r: pins.r });
+    const editId = crypto.randomBytes(8).toString('hex');
+    const saved = await db.setNameEdit(p.sid, state.value, pins, { id: editId, before, after: pins, ops: p.ops });
     if (!saved) {
       await H.editMsg(cq.message, H.rtl('تعذّر حفظ القاعدة، جرّب مرة ثانية.'));
       pending.delete(m[2]);
@@ -431,11 +526,12 @@ async function onCallback(cq) {
     let res = null;
     let note;
     if (p.ops.every(o => o.op === 'auto')) note = '✅ رجعت للتلقائي — يطبق على التصحيحات الجاية.';
+    else if (!p.applyStored) note = '✅ حفظت القاعدة للحلقات الجاية.';
     else {
       const stored = await listStored(p.sid);
       if (stored.error) note = '✅ حفظت القاعدة للحلقات الجاية، بس تعذر فحص المخزن الآن (' + (stored.error === 'meta' ? 'قائمة الحلقات' : 'قاعدة البيانات') + ').';
       else {
-        res = await processStored(stored.items, compileOps(p.ops), true);
+        res = await processStored(stored.items, compileOps(p.ops), editId);
         note = '✅ طُبّق: ' + res.lines + ' سطر بـ ' + res.tracks + ' تراك (' + res.eps.size + ' حلقة) والقاعدة محفوظة للحلقات الجاية.';
         if (res.failed) note += ' ⚠️ فشل حفظ ' + res.failed + ' تراك، أعد الأمر.';
         if (res.tracks) note += '\nيظهر بالتطبيق بعد ما تطلع من الحلقة وترجع.';
@@ -448,7 +544,7 @@ async function onCallback(cq) {
     H.logErr('تطبيق أوامر الأسماء', e);
     pending.delete(m[2]);
     await H.editMsg(cq.message, H.rtl('⚠️ صار خطأ أثناء التطبيق. اكتب الأمر من جديد.'));
-  }
+  } finally { editing.delete(p.sid); }
 }
 
 module.exports = {

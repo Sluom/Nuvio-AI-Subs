@@ -10,16 +10,18 @@ const escapeChar = ch => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const wordPattern = w => [...w].map(ch => (LETTER_CLASS[ch] || escapeChar(ch)) + DIAC).join('');
 const clean = s => String(s == null ? '' : s).replace(DIAC_STRIP, '').replace(/\s+/g, ' ').trim();
 
+const wordGap = '(?:[ \\t]+|[ \\t\\u200e\\u200f]*(?:\\r?\\n|\\\\[Nn])[ \\t\\u200e\\u200f]*)';
+
 function compileRule(from, to) {
   const f = clean(from);
   const t = clean(to);
   if (!f || !t) return null;
-  const body = f.split(' ').map(wordPattern).join('[ \\t]+');
+  const body = f.split(' ').map(wordPattern).join(wordGap);
   const left = '(?<![' + AR + '])';
   const right = '(?![' + AR + '])';
   const patterns = [{ re: new RegExp(left + '([وف]?[بكل]?)' + body + right, 'gu'), fn: (m, pre) => pre + t }];
   if (f.startsWith('ال') && f.length > 4) {
-    const rest = f.slice(2).split(' ').map(wordPattern).join('[ \\t]+');
+    const rest = f.slice(2).split(' ').map(wordPattern).join(wordGap);
     const lamLam = t.startsWith('ال') && t.length > 4 ? 'لل' + t.slice(2) : 'ل' + t;
     patterns.push({ re: new RegExp(left + '([وف]?)لل' + rest + right, 'gu'), fn: (m, pre) => pre + lamLam });
   }
