@@ -654,21 +654,21 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000) {
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES) {
   let url = subtitleUrl(rawUrl);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
     const response = await axios.get(url.href, {
       headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
-      proxy: false, maxRedirects: 0, maxContentLength: MAX_DOWNLOAD_BYTES,
+      proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
       httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
       validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
     });
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
-      if (bytes.length > MAX_DOWNLOAD_BYTES) throw new Error('ملف التنزيل أكبر من الحد');
+      if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
       const encoding = String(response.headers?.['content-encoding'] || 'identity').trim().toLowerCase();
-      const options = { maxOutputLength: MAX_SUBTITLE_BYTES };
+      const options = { maxOutputLength: Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
       if (encoding === 'identity') return bytes;
       if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.gunzipSync(bytes, options);
       if (encoding === 'deflate') return zlib.inflateSync(bytes, options);
@@ -1096,7 +1096,7 @@ module.exports = {
   parseIdTranslations,
   translateItemsWithRecovery,
   shared: {
-    subtitleUrl, downloadSubtitleFile, unpackSubtitle,
+    subtitleUrl, downloadSubtitleFile, unpackSubtitle, subtitleZipEntries, boundedZipEntry, zipEpisodeOf,
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,

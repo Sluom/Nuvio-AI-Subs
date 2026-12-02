@@ -23,7 +23,11 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const NOOP = '-';
 
 let H = {};
-function init(h) { H = h || {}; }
+const pack = require('./tgpack');
+function init(h) {
+  H = h || {};
+  pack.init({ ...H, trackKey, sendDoc, slugTitle });
+}
 
 const gets = new Map();
 
@@ -133,6 +137,7 @@ async function onGetCmd(chatId, arg) {
   try {
     const rq = arg ? H.parseRequest(arg) : null;
     if (!rq) {
+      if (arg && !/^tt\d/i.test(arg)) return pack.start(chatId, arg);
       let ex = '/get tt33043892 2 1';
       if (!arg) {
         try {
@@ -141,9 +146,10 @@ async function onGetCmd(chatId, arg) {
           if (lq) ex = '/get ' + lq.imdb + (lq.season ? ' ' + lq.season + ' ' + lq.episode : '');
         } catch (e) {}
       }
-      await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'));
+      await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'), { inline_keyboard: [[{ text: '📦 تحميل بكج مسلسل', callback_data: 'pk:start' }]] });
       return;
     }
+    if (!rq.season && await H.getMeta(rq.imdb)) return pack.start(chatId, rq.imdb);
     const isEp = !!rq.season;
     const type = isEp ? 'series' : 'movie';
     const title = notify && notify.titleOf ? await notify.titleOf(rq.targetId, type) : null;
@@ -190,7 +196,7 @@ async function sendDoc(chatId, name, buf, caption) {
   fd.append('chat_id', String(chatId));
   fd.append('document', new Blob([buf], { type: 'application/octet-stream' }), name);
   if (caption) fd.append('caption', String(caption).slice(0, 1000));
-  const r = await fetch(API + TG_TOKEN + '/sendDocument', { method: 'POST', body: fd, signal: AbortSignal.timeout(30000) });
+  const r = await fetch(API + TG_TOKEN + '/sendDocument', { method: 'POST', body: fd, signal: AbortSignal.timeout(buf.length > MAX_FILE_BYTES ? 120000 : 30000) });
   if (!r.ok) {
     let d = '';
     try { d = (await r.json()).description || ''; } catch (e) {}
@@ -308,4 +314,4 @@ async function onDlCallback(cq) {
   }
 }
 
-module.exports = { init, getCmd, onGetCmd, onGetCallback, onDlCallback, classify, keyboardOf, slugTitle, fileNameOf, gets };
+module.exports = { pack, init, getCmd, onGetCmd, onGetCallback, onDlCallback, classify, keyboardOf, slugTitle, fileNameOf, gets };

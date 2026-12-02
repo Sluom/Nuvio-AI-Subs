@@ -991,7 +991,7 @@ async function getMeta(imdb) {
       const t = v.released ? Date.parse(v.released) : NaN;
       if ((isNaN(t) || t <= now) && e > (aired.get(s) || 0)) aired.set(s, e);
     }
-    const v = all.size ? { all, aired } : null;
+    const v = all.size ? { all, aired, title: res.data.meta.name } : null;
     if (v) metaCache.set(imdb, { v, at: Date.now() });
     return v;
   } catch (e) {
@@ -1789,6 +1789,7 @@ async function handleUpdate(u) {
     }
     if (cq && /^(?:br|bi|bp|bc|bnx|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
+    if (cq && /^pk:/.test(data)) return await getter.pack.callback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);
     if (cq && /^p[nud]:/.test(data)) return await pinner.onPinCallback(cq);
@@ -1809,6 +1810,8 @@ async function handleUpdate(u) {
     if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
     if (cq) return await answerCb(cq, 'خيار غير صالح');
     const text = String((u.message && u.message.text) || '').trim();
+    if (text.startsWith('/')) getter.pack.cancelInput(chatId);
+    else if (text && await getter.pack.input(chatId, text)) return;
     if (/^\/best(?:@\w+)?$/i.test(text)) return await askBest(chatId);
     if (bestSession?.stage === 'input' && text.startsWith('/')) bestSession = null;
     if (/^\/simkl(?:@\w+)?$/i.test(text)) return simkl.command();
@@ -1871,7 +1874,7 @@ async function handleUpdate(u) {
     else if (isPurgeCmd(text)) await askPurge(chatId);
     else if (isStopCmd(text)) await stopBatch(chatId);
     else if (isClearCmd(text)) await sendAskClear(chatId);
-    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('/best قارن التراكات ورشّح الأفضل'), rtl('/simkl ربط متابعة الحلقات والأفلام'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة كملفات'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
+    else if (isStartCmd(text)) await tg('sendMessage', { chat_id: chatId, text: [rtl('أهلاً 👋 الأوامر المتاحة:'), rtl('/find ابحث عن فلم أو مسلسل'), rtl('/best قارن التراكات ورشّح الأفضل'), rtl('/simkl ربط متابعة الحلقات والأفلام'), rtl('🖼 ابعث صورة (بوستر أو لقطة) أعرف شنو العمل'), rtl('/actor أعمال ممثل'), rtl('/get حمّل ترجمات حلقة أو بكج مسلسل'), rtl('/pin التثبيتات الحالية (مصدر ثابت لكل مسلسل)'), rtl('/serpkey مفتاح SerpApi (Lens)'), rtl('/settings الإعدادات'), rtl('/clear امسح ترجمة حلقة'), rtl('/batch جهّز دفعة حلقات'), rtl('/order امسح ترتيب تراكات حلقة'), rtl('/stop أوقف الدفعة الشغالة')].join('\n') });
     else if (isPlainSearchText(text)) { if (!startSearch(() => onFind(chatId, text))) await tg('sendMessage', { chat_id: chatId, text: rtl(SEARCH_BUSY_TEXT) }).catch(() => {}); }
   } catch (e) {
     logErr('خطأ بمعالجة أمر', e);
@@ -1883,7 +1886,7 @@ let stopped = false;
 
 async function loop() {
   let offset = 0, fails = 0, drained = false;
-  tg('setMyCommands', { commands: [{ command: 'simkl', description: 'ربط متابعة الحلقات والأفلام' }, { command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/ALL)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة كملفات' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
+  tg('setMyCommands', { commands: [{ command: 'simkl', description: 'ربط متابعة الحلقات والأفلام' }, { command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/ALL)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'get', description: 'حمّل ترجمات حلقة أو بكج مسلسل' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
   while (!stopped) {
     try {
       if (!drained) {
@@ -1925,7 +1928,7 @@ function start() {
 function stop() { stopped = true; simkl.stop(); }
 
 search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount, onBestTitle });
-getter.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf });
+getter.init({ getMeta, cinemetaSearch, tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf });
 pinner.init({ tg, withTimeout, logErr, answerCb });
 namesFix.init({ tg, withTimeout, logErr, answerCb, editMsg, rtl, latin, getNamesCur: () => namesCur, loadNamePins, sendNamesView, getMeta, trackKey, dropMem: key => { for (const fn of memDrops) { try { fn(key); } catch (e) {} } }, searchGemini: search.searchGemini, extractJson: search.extractJson, titleOf: sid => (notify && notify.titleOf ? notify.titleOf(sid, 'series') : null), LABELS, MAX_TRACK });
 loadCtx().catch(() => {});

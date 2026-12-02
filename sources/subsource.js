@@ -90,22 +90,28 @@ async function getAllSubtitles(movieId, headers, language, coverage) {
   }
   return all;
 }
-async function fetchApi({ key, imdbId, season, episode, isSeries, language, coverage }) {
+async function fetchApi({ key, imdbId, season, episode, isSeries, language, coverage, packSearch, packCache }) {
   const headers = { 'X-API-Key': key, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' };
-  const search = await axios.get(`${SUBSOURCE_BASE}/movies/search`, {
+  const loadSearch = () => axios.get(`${SUBSOURCE_BASE}/movies/search`, {
     params: { imdb: imdbId, searchType: 'imdb' }, headers, timeout: 8000
   });
+  const search = await (packCache ? (packCache.search ||= loadSearch()) : loadSearch());
   const movies = pickList(search.data);
   if (!movies.length) return [];
   let movie = movies[0];
   if (isSeries) {
     const bySeason = movies.find(m => m && m.season != null && Number(m.season) === Number(season));
-    if (bySeason) movie = bySeason;
+    if (packSearch && season == null) {
+      movie = movies.find(m => !(Number(m?.season) > 0));
+      if (!movie) return [];
+    } else if (bySeason) movie = bySeason;
     else if (coverage && movie.season != null) return [];
   }
   const movieId = movie.movieId ?? movie.id;
   if (movieId == null) throw new Error(`لقيت العمل لكن بدون movieId (الحقول: ${Object.keys(movie).join(',')})`);
-  const rawList = await getAllSubtitles(movieId, headers, language, coverage);
+  const loadSubs = () => getAllSubtitles(movieId, headers, language, coverage);
+  if (packCache && !packCache.lists.has(movieId)) packCache.lists.set(movieId, loadSubs());
+  const rawList = await (packCache ? packCache.lists.get(movieId) : loadSubs());
   const pfx = (LANGS[language] || {}).prefix || String(language).slice(0, 2);
   const langList = rawList.filter(x => String(x.language || '').toLowerCase().startsWith(pfx));
   const out = [];
@@ -114,7 +120,7 @@ async function fetchApi({ key, imdbId, season, episode, isSeries, language, cove
     if (id == null) continue;
     const name = x.releaseInfo || x.release_info || x.name || x.releaseName || `Subsource_${id}`;
     const nameStr = Array.isArray(name) ? name.join(' ') : String(name);
-    if (isSeries && !subsourceEpisodeOk(nameStr, season, episode)) continue;
+    if (!packSearch && isSeries && !subsourceEpisodeOk(nameStr, season, episode)) continue;
     const item = makeSub({
       url: `${SUBSOURCE_BASE}/subtitles/${id}/download`,
       name: nameStr, language, hi: isHi(x, nameStr), route: 'api'

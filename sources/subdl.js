@@ -142,24 +142,36 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
-async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage }) {
+async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
     ...(coverage ? { comment: '1' } : {}),
     subs_per_page: '30'
   };
-  if (isSeries) {
+  if (isSeries && season != null) {
     baseParams.season_number = String(season);
-    baseParams.episode_number = String(episode);
+    if (!packSearch) baseParams.episode_number = String(episode);
     baseParams.season = String(season);
-    baseParams.episode = String(episode);
+    if (!packSearch) baseParams.episode = String(episode);
+  }
+  async function query(params) {
+    const first = await subdlRequest(key, params);
+    if (!packSearch || !Array.isArray(first.subtitles)) return first;
+    const subtitles = [...first.subtitles];
+    for (let page = 2; page <= Number(first.total_pages); page++) {
+      const next = await subdlRequest(key, { ...params, page: String(page) });
+      if (!next.status || !Array.isArray(next.subtitles)) throw new Error('SubDL page unavailable');
+      if (!next.subtitles.length) break;
+      subtitles.push(...next.subtitles);
+    }
+    return { ...first, subtitles };
   }
   const runBoth = idParams => Promise.allSettled([
-    subdlRequest(key, { ...idParams, ...baseParams }),
-    subdlRequest(key, { ...idParams, ...baseParams, hi: '1' })
+    query({ ...idParams, ...baseParams }),
+    packSearch ? Promise.resolve({ status: true, subtitles: [] }) : subdlRequest(key, { ...idParams, ...baseParams, hi: '1' })
   ]);
-  const bothMissing = r => r[0].status === 'fulfilled' && r[1].status === 'fulfilled' && isNotFound(r[0].value) && isNotFound(r[1].value);
+  const bothMissing = r => r[0].status === 'fulfilled' && isNotFound(r[0].value) && (packSearch || (r[1].status === 'fulfilled' && isNotFound(r[1].value)));
   const cached = idCache.get(imdbId);
   const tmdbFirst = !!(cached && cached.tmdbId && cached.until > Date.now());
   let res = await runBoth(tmdbFirst ? { tmdb_id: cached.tmdbId } : { imdb_id: imdbId });
@@ -208,12 +220,13 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     let isRange = false;
     if (s.full_season) {
       if (!includePacks) continue;
-      if (isSeries && s.season != null && Number(s.season) !== Number(season)) continue;
-    } else if (isSeries && s.episode != null && Number(s.episode) !== epNum) {
+      if (isSeries && season != null && s.season != null && Number(s.season) !== Number(season) && !(packSearch && !Number(s.season))) continue;
+    } else if (!packSearch && isSeries && s.episode != null && Number(s.episode) !== epNum) {
       const ef = Number(s.episode_from), ee = Number(s.episode_end);
       if (!(includePacks && ef > 0 && ee > ef && ee <= 5000 && epNum >= ef && epNum <= ee)) continue;
       isRange = true;
     }
+    if (packSearch && !s.full_season && s.episode > 0 && !(Number(s.episode_end) > Number(s.episode_from))) continue;
     const langCode = detectLang(s.language) || detectLang(s.lang);
     if (!langCode || !wantedSet.has(langCode)) continue;
     const path = cleanPath(s.url);
