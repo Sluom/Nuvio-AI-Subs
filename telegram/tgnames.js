@@ -246,10 +246,12 @@ function episodeIdsOf(sid, meta) {
 }
 
 async function listStored(sid) {
+  const library = require('../core/external');
+  const privateItems = (await library.list({series:sid,'value.lang':'ara'})).map(t => ({id:t.target,key:'external:'+t._id,external:t._id}));
   let meta = null;
   if (!/^kitsu:\d+$/.test(sid)) {
     meta = await H.getMeta(sid);
-    if (!meta) return { error: 'meta' };
+    if (!meta) return privateItems.length ? {items:privateItems} : { error: 'meta' };
   }
   const all = [];
   for (const id of episodeIdsOf(sid, meta)) {
@@ -259,7 +261,7 @@ async function listStored(sid) {
   }
   const found = await H.withTimeout(db.existingDocKeys('job', all.map(x => x.key)), SCAN_TIMEOUT_MS);
   if (!found) return { error: 'db' };
-  return { items: all.filter(x => found.has(x.key)) };
+  return { items: privateItems.concat(all.filter(x => found.has(x.key))) };
 }
 
 async function processStored(items, compiled, editId) {
@@ -269,7 +271,7 @@ async function processStored(items, compiled, editId) {
   const worker = async () => {
     while (next < items.length) {
       const it = items[next++];
-      const doc = await H.withTimeout(db.loadDoc('job', it.key), STEP_TIMEOUT_MS);
+      const doc = await H.withTimeout(it.external ? require('../core/external').get(it.external).then(t => t?.value) : db.loadDoc('job', it.key), STEP_TIMEOUT_MS);
       if (!doc || typeof doc.content !== 'string') { res.failed++; continue; }
       const local = compiled.map(() => 0);
       const changes = [];

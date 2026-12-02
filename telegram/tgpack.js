@@ -130,7 +130,7 @@ async function scope(s, season) {
   s.wanted = s.episodes.filter(ep => !season || season === ep.season);
   s.label = s.title + ' · ' + (season ? 'الموسم ' + season : 'كل المسلسل');
   await menu(s, s.label + '\nاختَر الترجمات', [
-    [button('📁 مصحّحة عندي', () => corrected(s))],
+    [button('📁 مصحّحة عندي وترجماتي الخاصة', () => corrected(s))],
     [button('📦 جاهزة من المواقع', () => catalog(s, false))]
   ]);
 }
@@ -148,7 +148,14 @@ async function stored(s) {
   }
   const found = await db.existingDocKeys('job', candidates.flatMap(x => x.keys));
   if (!found) throw new Error('Database unavailable');
-  return candidates.map(x => ({ ...x, key: x.keys.find(k => found.has(k)) })).filter(x => x.key);
+  const library = require('../core/external');
+  const tracks = await library.list({series:s.imdb});
+  const privateItems = tracks.flatMap(t => {
+    const ep = s.episodes.find(e => t.target === [s.imdb,e.season,e.episode].join(':')) ||
+      s.episodes.find(e => t.target === [s.imdb,1,e.abs].join(':'));
+    return ep && s.wanted.some(e => e.abs === ep.abs) ? [{ep,ext:t.value.ext,external:t._id}] : [];
+  });
+  return privateItems.concat(candidates.map(x => ({ ...x, key: x.keys.find(k => found.has(k)) })).filter(x => x.key));
 }
 
 async function corrected(s) {
@@ -273,9 +280,9 @@ async function prepare(s, includeStored, packs) {
   }
   if (includeStored) {
     for (const item of s.stored) {
-      const doc = await db.loadDoc('job',item.key);
+      const doc = item.external ? (await require('../core/external').get(item.external))?.value : await db.loadDoc('job',item.key);
       if (!doc?.content) { failed++; continue; }
-      await add(item.ep, 'corrected.track' + item.n + '.' + item.ext, Buffer.from(doc.content));
+      await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(doc.content));
       fromDb.add(item.ep.abs);
     }
   }
@@ -332,8 +339,8 @@ async function deliver(s) {
     await H.sendDoc(s.chat, s.slug + scopeName + part + '.zip', await fs.readFile(s.parts[i]), s.label + part);
     s.nextPart++;
   }
-  await menu(s,'✅ تم إرسال البكج · ' + s.label);
   await discard(s);
+  await menu(s,'✅ تم إرسال البكج · ' + s.label);
 }
 
 module.exports = { init, start, input, callback, cancelInput };

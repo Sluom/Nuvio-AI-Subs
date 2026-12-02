@@ -608,7 +608,7 @@ const subtitleHosts = new Set([
   ...String(process.env.SUBTITLE_DOWNLOAD_HOSTS || '').toLowerCase().split(/[\s,]+/).filter(Boolean)
 ]);
 
-function subtitleUrl(raw, base) {
+function subtitleUrl(raw, base, external = false) {
   if (typeof raw !== 'string' || !raw.trim()) throw new Error('عنوان ترجمة غير صالح');
   // Some older clients escaped the entire URL in addition to query-string encoding.
   if (!base && /^https?%3a%2f%2f/i.test(raw)) raw = decodeURIComponent(raw);
@@ -616,7 +616,7 @@ function subtitleUrl(raw, base) {
   const host = url.hostname;
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
       net.isIP(host) || host.startsWith('[') ||
-      !(subtitleHosts.has(host) || /^subs\d+\.strem\.io$/.test(host) || subtitleDomains.some(domain => host === domain || host.endsWith('.' + domain)))) {
+      !(external && url.protocol === 'https:' || subtitleHosts.has(host) || /^subs\d+\.strem\.io$/.test(host) || subtitleDomains.some(domain => host === domain || host.endsWith('.' + domain)))) {
     throw new Error('وجهة تنزيل الترجمة غير مسموحة');
   }
   return url;
@@ -654,8 +654,8 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES) {
-  let url = subtitleUrl(rawUrl);
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
+  let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
     const response = await axios.get(url.href, {
@@ -668,14 +668,14 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
       const encoding = String(response.headers?.['content-encoding'] || 'identity').trim().toLowerCase();
-      const options = { maxOutputLength: Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
+      const options = { maxOutputLength: external ? maxBytes : Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
       if (encoding === 'identity') return bytes;
       if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.gunzipSync(bytes, options);
       if (encoding === 'deflate') return zlib.inflateSync(bytes, options);
       if (encoding === 'br') return zlib.brotliDecompressSync(bytes, options);
       throw new Error('ترميز تنزيل غير مدعوم');
     }
-    const next = subtitleUrl(response.headers?.location, url);
+    const next = subtitleUrl(response.headers?.location, url, external);
     if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('تحويل تنزيل غير آمن');
     if (next.origin !== url.origin) {
       requestHeaders = { 'User-Agent': headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
@@ -850,13 +850,14 @@ async function loadLineCache(key) {
   }
   return cache;
 }
-function needsTranslation(text) {
+function needsTranslation(text, anyScript = false) {
   const raw = String(text || '');
   if (DRAWING_RE.test(raw)) return false;
   const t = raw.replace(/<[^>]*>|\{[^}]*\}|\\N|\\n/g, '');
+  if (anyScript) return /\p{L}/u.test(t);
   return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t);
 }
-async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '') {
+async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false) {
   const tStart = Date.now();
   const CHUNK = getDynamicChunkSize(modelName);
   if (GENDER_SOURCE_LANGS.has(srcLang)) cacheKey += '|' + srcLang + SRC_CACHE_VER;
@@ -865,7 +866,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const toDo = [];
   let fromCache = 0;
   cues.forEach((c, i) => {
-    if (!needsTranslation(c.text)) { results[i] = c.text; return; }
+    if (!needsTranslation(c.text, anyScript)) { results[i] = c.text; return; }
     if (cache.has(i)) { results[i] = cache.get(i); fromCache++; return; }
     toDo.push({ id: i, text: prepCueText(c.text) });
   });
@@ -927,8 +928,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   return {
     texts: cues.map((c, i) => {
       let t = normalizeLineBreakArtifacts(results[i] || c.text);
-      if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text)) t = stripBrackets(fixArabicPunctuation(t));
-      return (results[i] != null && needsTranslation(c.text)) ? wrapLongSubtitleLine(t) : t;
+      if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text, anyScript)) t = stripBrackets(fixArabicPunctuation(t));
+      return (results[i] != null && needsTranslation(c.text, anyScript)) ? wrapLongSubtitleLine(t) : t;
     }),
     missing,
     translatable: toDo.length + fromCache
@@ -1096,7 +1097,7 @@ module.exports = {
   parseIdTranslations,
   translateItemsWithRecovery,
   shared: {
-    subtitleUrl, downloadSubtitleFile, unpackSubtitle, subtitleZipEntries, boundedZipEntry, zipEpisodeOf,
+    translateAllCues, resolveCastPromptBlock, subtitleUrl, downloadSubtitleFile, unpackSubtitle, subtitleZipEntries, boundedZipEntry, zipEpisodeOf,
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,

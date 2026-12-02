@@ -150,6 +150,13 @@ async function onGetCmd(chatId, arg) {
       return;
     }
     if (!rq.season && await H.getMeta(rq.imdb)) return pack.start(chatId, rq.imdb);
+    const library = require('../core/external');
+    let ids = [rq.targetId];
+    try { ids = await H.idsOf(rq.targetId); } catch {}
+    const privateTracks = await library.list({ target: { $in: ids } }).catch(() => []);
+    if (privateTracks.length) await send('📁 ترجماتي الخارجية', { inline_keyboard: privateTracks.map(t => [
+      {text:t.name, callback_data:'ex:download:'+t._id}, {text:'إدارة', callback_data:'ex:manage:'+t._id}
+    ]) });
     const isEp = !!rq.season;
     const type = isEp ? 'series' : 'movie';
     const title = notify && notify.titleOf ? await notify.titleOf(rq.targetId, type) : null;
@@ -176,8 +183,6 @@ async function onGetCmd(chatId, arg) {
     if (!subs) { await finish(head.concat(rtl('⚠️ تعذر جلب القائمة، جرّب بعد شوي.')).join('\n')); return; }
     const items = classify(subs);
     if (!items.length) { await finish(head.concat(rtl('ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
-    let ids = [rq.targetId];
-    try { ids = await H.idsOf(rq.targetId); } catch (e) {}
     await Promise.all(items.filter(it => it.kind === 'trans').map(async it => { it.ready = await isReady(it, ids); }));
     const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
     const g = { targetId: rq.targetId, title, slug: slugTitle(title, rq.imdb), items, ids };
@@ -314,4 +319,4 @@ async function onDlCallback(cq) {
   }
 }
 
-module.exports = { pack, init, getCmd, onGetCmd, onGetCallback, onDlCallback, classify, keyboardOf, slugTitle, fileNameOf, gets };
+module.exports = { sendDoc, pack, init, getCmd, onGetCmd, onGetCallback, onDlCallback, classify, keyboardOf, slugTitle, fileNameOf, gets };

@@ -312,20 +312,25 @@ async function setNameEdit(sid, expected, value, undo, previousId) {
 async function writeNameTrack(key, before, after, edit, undoId) {
   const d = await getPrimaryDb();
   if (!d) throw new Error('Database unavailable');
-  const filter = { _id: docId('job', key), 'value.content': before };
+  const external = key.startsWith('external:');
+  const filter = { _id: external ? key.slice(9) : docId('job', key), 'value.content': before };
+  if (external) filter.owner = require('./external').owner;
   const update = { $set: { 'value.content': after, updatedAt: new Date() } };
   if (edit) update.$set.nameEdit = edit;
   else {
     filter['nameEdit.id'] = undoId;
     update.$unset = { nameEdit: '' };
   }
-  const result = await d.collection('docs').updateOne(filter, update);
+  if (external) { update.$inc = { rev: 1 }; update.$set.signature = null; }
+  const result = await d.collection(external ? 'externalTracks' : 'docs').updateOne(filter, update);
   return result.matchedCount > 0;
 }
 
 async function* nameEditedTracks(id) {
   const d = await getPrimaryDb();
   if (!d) throw new Error('Database unavailable');
+  yield* d.collection('externalTracks').find({ owner: require('./external').owner, 'nameEdit.id': id },
+    { projection: { 'value.content': 1, nameEdit: 1 } });
   yield* d.collection('docs').find({ ns: 'job', 'nameEdit.id': id },
     { projection: { 'value.content': 1, nameEdit: 1 } });
 }
@@ -377,7 +382,7 @@ async function loadList(ep, keyHash) {
     const coll = d.collection(LISTS_COLL);
     let doc = await coll.findOne({ _id: listId(ep, keyHash) });
     if (!doc) doc = await coll.findOne({ fin: String(ep), $or: [{ kh: String(keyHash) }, { kh: { $exists: false } }] });
-    return doc ? doc.value : null;
+    return doc ? { ...doc.value, finalTargetId: doc.fin } : null;
   } catch (e) {
     console.log(`[MongoDB] فشلت قراءة القائمة المحفوظة: ${e.message}`);
     return null;
@@ -493,4 +498,4 @@ async function withSimklState(chat, work) {
   }
 }
 
-module.exports = { setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+module.exports = { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };

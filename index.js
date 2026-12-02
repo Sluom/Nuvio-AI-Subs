@@ -1068,6 +1068,19 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
     }
 }
 
+const externalSubs = require('./core/external');
+app.get('/:config/external-sub/:track', async (req,res) => {
+    res.set('Cache-Control','private, no-store');
+    const match = /^([a-f0-9]{24})\.(srt|ass|ssa|vtt)$/.exec(req.params.track);
+    try {
+        if (!match || !await externalSubs.authorized(req.shortId)) return res.sendStatus(404);
+        const track = await externalSubs.get(match[1]);
+        if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
+        res.set('Access-Control-Allow-Origin','*');
+        return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(track.value.content);
+    } catch { return res.sendStatus(503); }
+});
+
 app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', '*');
@@ -1086,6 +1099,22 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     if (targetId.endsWith('.json')) targetId = targetId.slice(0, -5);
     targetId = targetId.replace(/[.\s]+$/, '');
     const baseUrl = getBaseUrl(req);
+    let finalTargetId = targetId;
+    async function respond(body) {
+        if (req.shortId && !bgQuality) {
+            res.set('Cache-Control','private, no-store');
+            try {
+                if (await externalSubs.authorized(req.shortId)) {
+                    const tracks = await externalSubs.list({ target: { $in: [targetId, finalTargetId] } });
+                    body.subtitles.unshift(...tracks.map(t => ({
+                        id: 'external-' + t._id, lang: t.value.lang, title: '📁 ' + t.name,
+                        url: baseUrl + '/' + req.shortId + '/external-sub/' + t._id + '.' + t.value.ext
+                    })));
+                }
+            } catch { /* Keep public tracks available during a library outage. */ }
+        }
+        return res.json(body);
+    }
     try {
         const wantsFresh = String(req.query.bgq || '') === '1';
         const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
@@ -1094,12 +1123,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         if (!wantsFresh && !needsPinSearch && !showAiAlways()) {
             const saved = await Promise.race([db.loadList(targetId, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
             if (saved && saved.v === 1 && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
+                finalTargetId = saved.finalTargetId || targetId;
                 console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                return res.json({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
+                return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
             }
         }
         let subtitlesData = [];
-        let finalTargetId = targetId;
+
         let finalType = req.params.type;
         let originalKitsuId = null;
         let originalKitsuEp = null;
@@ -1113,7 +1143,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 console.log('[CEE] ' + targetId + ' -> ' + finalTargetId + (ceeInfo.title ? ' (' + ceeInfo.title + ')' : ''));
             } else {
                 console.log('[CEE] ' + targetId + ' ما انحل (' + (ceeInfo.reason || 'no-imdb') + ')' + (ceeInfo.title ? ' | ' + ceeInfo.title + ' ' + (ceeInfo.year || '') : ''));
-                return res.json({ subtitles: [] });
+                return respond({ subtitles: [] });
             }
         }
         if (targetId.startsWith('kitsu')) {
@@ -1355,10 +1385,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const missingPins = priorityPins && fromBot
             ? [...new Set((arabicSubs.pinMissing || []).filter(pin => pin.track === 1).map(pin => pin.kind))]
             : [];
-        return res.json({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) });
+        return respond({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) });
     } catch (err) {
         console.error('[Subtitles Error] ' + targetId + ' - ' + err.message);
-        return res.json({ subtitles: [] });
+        return respond({ subtitles: [] });
     }
 });
 

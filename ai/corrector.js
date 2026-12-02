@@ -782,7 +782,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const seriesKey = seriesParts.length >= 3 ? cacheVersion + '_snames_' + (/^tt\d+$/.test(seriesParts[0]) ? seriesParts[0] : seriesParts[0] + ':' + seriesParts[1]) : null;
   const seriesEp = seriesTid;
   const pinSid = seriesParts.length >= 3 ? (/^tt\d+$/.test(seriesParts[0]) ? seriesParts[0] : seriesParts[0] + ':' + seriesParts[1]) : null;
-  const pinsPromise = pinSid ? db.loadPins(pinSid).catch(() => null) : null;
+  const pinsPromise = opts.externalPins ? Promise.resolve({ ok: true, value: opts.externalPins }) : pinSid ? db.loadPins(pinSid).catch(() => null) : null;
 
   const cache = await loadLineCache(lineCacheKey);
   const namesStored = await db.loadMap('names', nameCacheKey);

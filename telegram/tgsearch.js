@@ -1233,7 +1233,7 @@ async function scanBestSeasons(session, result, active) {
 }
 
 module.exports = {
-  scanBestSeasons,
+  tgDownload,  scanBestSeasons,
   init, getPendingEp, setPendingEp, finds, latinDigits, clamp, maskKey, groundingBlockedMin,
   onFindCallback, onSmartCallback, IMAGE_MIMES, onImage, serpKeyCmd, onSerpKeyCmd, actorCmd, onActor,
   parseFind, parseEpisode, onFind, isPlainSearchText, parseQuery, cinemetaSearch, mergeResults,
