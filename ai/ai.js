@@ -811,6 +811,12 @@ async function subtitleEntryNames(url, key) {
   const bytes = await subtitlePayload(subtitleUrl(url).href, key);
   return bytes[0] === 0x50 && bytes[1] === 0x4b ? subtitleZipEntries(bytes).map(e => e.entryName) : [];
 }
+async function subtitleArchiveMember(url, key, name) {
+  const bytes = await subtitlePayload(subtitleUrl(url).href, key);
+  const entries = subtitleZipEntries(bytes).filter(entry => entry.entryName === name);
+  if (entries.length !== 1) return null;
+  return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
+}
 async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '') {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
@@ -1101,7 +1107,7 @@ module.exports = {
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-    needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames,
+    needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
     extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };

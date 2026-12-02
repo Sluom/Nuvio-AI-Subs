@@ -1540,17 +1540,34 @@ async function bestShowResults(session) {
   for (const group of session.results) {
     const ext = group.ext.toUpperCase();
     if (!group.entries.length) { append([rtl(ext + ' · ما متوفر'), '']); continue; }
+    const winner = group.entries.find(r => r.track.track === group.winner && !r.duplicateOf);
+    if (winner) {
+      append([rtl((session.type === 'movie' ? 'أفضل ترجمة للفيلم: ' : 'أفضل ترجمة للحلقة بين التراكات المفحوصة: ') + ext + ' ' + winner.track.track + (winner.reason ? ' · ' + winner.reason : ''))]);
+      if (session.type === 'series') {
+        const distant = winner.remote;
+        const status = distant?.verdict === 'changed' && !distant.dub ? 'لا أوصي بتثبيت المصدر حالياً؛ ظهر اختلاف بالمعنى' :
+          distant?.verdict === 'kept' && winner.reference && !winner.dub && !distant.dub ? 'أرشّح تثبيت نفس الحزمة؛ حافظت على المعنى بالعينة' : 'التثبيت غير محسوم';
+        append([rtl(status + (winner.farEpisode ? ' · الحلقة المفحوصة ' + winner.farEpisode : ' · ما تحقق دليل من حلقة ثانية'))]);
+      }
+    } else {
+      append([rtl(ext + (group.compared === 1 ? ' · تراك فريد واحد متاح' : ' · ما انحسم ترشيح الحلقة'))]);
+      if (session.type === 'series') append([rtl('التثبيت غير محسوم')]);
+    }
     for (const [index, result] of group.entries.entries()) {
       const lines = index === 0 ? [rtl(ext + ' — نتائج الفحص')] : [];
       const rows = [];
       const { track, score, reason, reference, duplicateOf, failed } = result;
       const rating = failed ? 'تعذّر فحصه' : score != null ? score + '/100' : group.compared === 1 ? 'المتاح' : 'بدون درجة';
       lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(track.site) + ' · ' + latin(rating) + (result.pinned ? ' 📌' : '')));
-      if (score != null && !duplicateOf) lines.push(rtl(reference ? 'مع مرجع ' + latin(reference) : 'دون تقييم دقة المعنى'));
+      if (score != null && !duplicateOf) lines.push(rtl(reference ? 'المعنى مفحوص مقابل مرجع ' + latin(reference) + (result.dub ? ' · ترجمة دبلجة، الدليل أضعف' : '') : 'دون تقييم دقة المعنى'));
       if (duplicateOf) lines.push(rtl('مطابق لمحتوى تراك ' + duplicateOf));
       if (track.name) lines.push(rtl('اسم الرفع: ') + latin(track.name));
       const pack = srcpins.packOf(track.url);
       if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
+      if (result.farEpisode && !duplicateOf) lines.push(rtl('المشهد البعيد · حلقة '+result.farEpisode+' · '+(result.remote?.verdict === 'kept' ? 'حافظ على المعنى' : result.remote?.verdict === 'changed' ? 'تغيّر المعنى' : 'غير واضح')));
+      if (!duplicateOf && (result.witnesses?.length || result.remote)) {
+        rows.push([{text:'🔍 اعرض الشاهد · '+ext+' '+track.track, callback_data:'bw:'+session.token+':'+result.id}]);
+      }
       if (reason && !duplicateOf) lines.push(rtl(reason.slice(0, 100)));
       if (!failed && !result.pin && session.type === 'series') lines.push(rtl('هوية المصدر غير كافية للتثبيت.'));
       if (result.pin && !result.pinned && !session.confirm) {
@@ -1645,7 +1662,7 @@ async function runCoverage(session, result) {
 async function runBest(session) {
   const progress = text => editMsg(session.msg, session.head.concat(rtl(text)).join('\n'), { inline_keyboard: [] });
   try {
-    await progress('⏳ أنزّل ملفات الترجمة الأصلية للفحص…');
+    await withTimeout(progress('⏳ أنزّل ملفات الترجمة الأصلية للفحص…'), 1200);
     session.results = await search.evaluateBestTracks(session, progress);
     if (!activeBest(session.token)) return;
     for (const group of session.results) {
@@ -1709,8 +1726,9 @@ async function onBestCallback(cq) {
   if (op === 'br' && session.stage === 'ready') {
     session.stage = 'running';
     session.at = Date.now();
-    await answerCb(cq, 'بدأ الفحص');
+    session.bestDeadline = Date.now() + 86500;
     void runBest(session);
+    await answerCb(cq, 'بدأ الفحص');
     return;
   }
   if (session.stage === 'running') return answerCb(cq, '⏳ الفحص شغّال');
@@ -1738,6 +1756,15 @@ async function onBestCallback(cq) {
   }
   if (op === 'bsp' && session.stage === 'coverageResult' && session.report.result.id === arg) return bestPin(cq, session, arg, null);
   if (session.stage !== 'done') return answerCb(cq, 'الخيار غير متاح حالياً');
+  if (op === 'bw' && !session.confirm) {
+    const r = session.results.flatMap(g => g.entries).find(e => e.id === arg);
+    if (!r) return answerCb(cq, 'الخيار غير متاح');
+    await answerCb(cq);
+    const describe = w => (w.verdict === 'changed' ? 'تغيّر المعنى' : 'حافظ على المعنى') + ' · ' + w.language + '\n' + w.text;
+    const parts = (r.witnesses || []).map(w => 'الحلقة المطلوبة · ' + describe(w));
+    if (r.remote) parts.push('حلقة ' + r.farEpisode + ' · ' + describe(r.remote));
+    return editMsg(session.msg, ['شاهد المقارنة · ' + r.id, ...parts].join('\n\n'), {inline_keyboard:[[{text:'رجوع للنتائج',callback_data:'bv:'+session.token+':'+session.page}]]});
+  }
   if (op === 'bv' && !session.confirm && /^\d{1,2}$/.test(arg) && Number(arg) < session.pages) {
     session.page = Number(arg);
     await answerCb(cq);
@@ -1793,7 +1820,7 @@ async function handleUpdate(u) {
       await answerCb(cq, 'جاري جلب الترجمات');
       return onRequest(chatId, target, 0);
     }
-    if (cq && /^(?:br|bi|bp|bc|bnx|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
+    if (cq && /^(?:br|bi|bp|bc|bnx|bw|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
     if (cq && /^pk:/.test(data)) return await getter.pack.callback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
