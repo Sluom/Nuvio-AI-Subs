@@ -15,9 +15,11 @@ function explicitHD(release) {
 }
 
 function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
+  clientId = clientId?.trim();
   let timer, working = false, wakeAt = 0;
   const api = axios.create({ baseURL: 'https://api.simkl.com', timeout: 10000, maxRedirects: 0,
-    headers: { 'simkl-api-key': clientId || '', Accept: 'application/json' } });
+    params: { client_id: clientId, 'app-name': 'Nuvio-AI-Subs', 'app-version': '1.0' },
+    headers: { 'User-Agent': 'Nuvio-AI-Subs/1.0', 'simkl-api-key': clientId || '', Accept: 'application/json' } });
   const message = (text, rows) => send('sendMessage', { chat_id: chat, text,
     ...(rows ? { reply_markup: { inline_keyboard: rows } } : {}) });
   const linkButton = [[{ text: '🔗 ربط حساب Simkl', callback_data: 'sk:link' }]];
@@ -35,11 +37,11 @@ function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
             '\n🎬 أفلام أخطط لمشاهدتها: ' + films + '\nتنبيهات الحلقات بموعد Simkl، والأفلام عند تأكيد HD.');
         }
         if (!link) return message('اربط Simkl لمتابعة الحلقات وأفلام «أخطط للمشاهدة».', linkButton);
-        if (!s.pin || s.pin.until <= Date.now()) {
-          const { data } = await api.get('/oauth/pin', { params: { client_id: clientId } });
-          if (!data?.user_code || !(data.expires_in > 0)) throw new Error('invalid pin');
+        if (!s.pin?.device || s.pin.until <= Date.now()) {
+          const { data } = await api.post('/oauth2/device', { client_id: clientId, scope: 'media:read' });
+          if (!data?.device_code || !data.user_code || !(data.expires_in > 0)) throw new Error('invalid pin');
           const interval = Math.max(5, Number(data.interval) || 5) * 1000;
-          s.pin = { code: data.user_code, until: Date.now() + data.expires_in * 1000, interval, next: Date.now() + interval };
+          s.pin = { device: data.device_code, code: data.user_code, until: Date.now() + data.expires_in * 1000, interval, next: Date.now() + interval };
           await save();
         }
         wakeAt = 0;
@@ -47,26 +49,51 @@ function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
           [[{ text: 'افتح Simkl', url: 'https://simkl.com/pin/' }]]);
       });
       if (!acquired) await message('المزامنة جارية، جرّب /simkl بعد لحظات.');
-    } catch { await message('تعذّر فتح ربط Simkl. تحقق من اتصال Simkl وقاعدة البيانات ثم جرّب /simkl.'); }
+    } catch (e) {
+      if (e.response?.status) return message('تعذّر طلب رمز الربط من Simkl (HTTP ' + e.response.status + ').');
+      await message('تعذّر فتح ربط Simkl. تحقق من اتصال Simkl وقاعدة البيانات ثم جرّب /simkl.');
+    }
+  }
+
+  function storeTokens(s, data) {
+    s.token = data.access_token;
+    if (data.refresh_token) s.refreshToken = data.refresh_token;
+    s.expiresAt = Date.now() + (Number(data.expires_in) || 604800) * 1000;
+  }
+
+  async function renew(s, save) {
+    const { data } = await api.post('/oauth2/token', {
+      client_id: clientId, grant_type: 'refresh_token', refresh_token: s.refreshToken
+    });
+    if (!data?.access_token) throw new Error('invalid token response');
+    storeTokens(s, data);
+    await save();
   }
 
   async function pollPin(s, save, now) {
-    if (now >= s.pin.until) {
+    if (!s.pin.device || now >= s.pin.until) {
       delete s.pin;
       await save();
       return message('انتهى رمز Simkl. تگدر تطلب رمز جديد.', linkButton);
     }
     if (now < s.pin.next) return;
-    const { data } = await api.get('/oauth/pin/' + encodeURIComponent(s.pin.code), { params: { client_id: clientId } });
+    const { data } = await api.post('/oauth2/token', {
+      client_id: clientId, grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: s.pin.device
+    }, { validateStatus: status => status === 200 || status === 400 });
     if (data.access_token) {
-      s.token = data.access_token;
+      storeTokens(s, data);
       s.since = now;
       s.items = {};
       delete s.pin;
       await save();
       await message('✅ تم ربط Simkl. بدأت مزامنة قائمتك من هسه.');
     } else {
-      if (/slow down/i.test(data.message)) s.pin.interval += 5000;
+      if (data.error !== 'authorization_pending' && data.error !== 'slow_down') {
+        delete s.pin;
+        await save();
+        return message('تعذّر إكمال التفويض. تگدر تطلب رمز جديد.', linkButton);
+      }
+      if (data.error === 'slow_down') s.pin.interval += 5000;
       s.pin.next = Date.now() + s.pin.interval;
       await save();
     }
@@ -74,7 +101,7 @@ function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
 
   async function sync(s, now) {
     const headers = { Authorization: 'Bearer ' + s.token };
-    const { data: activities } = await api.post('/sync/activities', {}, { headers });
+    const { data: activities } = await api.get('/sync/activities', { headers });
     if (!Number.isFinite(Date.parse(activities?.all))) throw new Error('invalid activities');
     if (activities.all !== s.cursor) {
       const { data } = await api.get('/sync/all-items/', { headers, params: s.cursor ? { date_from: s.cursor } : {} });
@@ -192,9 +219,17 @@ function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
         if (s.pin) return pollPin(s, save, now);
         if (!s.token) { wakeAt = now + MIN; return; }
         if (!(s.nextSync > now)) {
-          try { await sync(s, now); }
+          try {
+            if (s.refreshToken && s.expiresAt <= now + MIN) await renew(s, save);
+            try { await sync(s, now); }
+            catch (e) {
+              if (e.response?.status !== 401 || !s.refreshToken) throw e;
+              await renew(s, save);
+              await sync(s, now);
+            }
+          }
           catch (e) {
-            if (e.response?.status === 401) {
+            if (e.response?.status === 401 || e.response?.data?.error === 'invalid_grant') {
               for (const k of Object.keys(s)) delete s[k];
               await save();
               return message('انتهى تفويض Simkl، اربط حسابك مجدداً.', linkButton);
