@@ -9,6 +9,7 @@ const { createMistralProvider, authorized, estimateTokens, lenientIdTexts } = re
 const db = require('../core/db');
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 const { fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT } = require('./corrector-marks');
+const { applyReplaceRules } = require('./fix-rules');
 const { buildNameBook, applyNameBook, makeBook, describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, bookKey } = require('./name-book');
 
 function shortModel(m) {
@@ -1038,6 +1039,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     });
     if (changed.length) db.saveMap('line', lineCacheKey, changed);
     outTexts = outTexts.map((t, i) => applyNameExclusions(cues[i].text, t, blocked));
+    if (Array.isArray(pins?.r) && pins.r.length) outTexts = outTexts.map((t, i) => (eligible[i] ? applyReplaceRules(t, pins.r) : t));
     
     if (Date.now() - tNames > 20000) console.log(`\u200F[مرحلة الأسماء ⏱ بطيئة] ${secsOf(Date.now() - tNames)} ثانية (انتظار القاموس ${secsOf(tBookWait)} + تصنيف ${secsOf(tCls)} + تطبيق وحفظ) | ${namesLoadedFromCache ? 'قاموس من الكاش' : 'قاموس جديد'}`);
   }

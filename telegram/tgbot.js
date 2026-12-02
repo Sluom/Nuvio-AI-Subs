@@ -14,6 +14,7 @@ const settings = require('../core/settings');
 const search = require('./tgsearch');
 const getter = require('./tgget');
 const pinner = require('./tgpin');
+const namesFix = require('./tgnames');
 const { finds, latinDigits, clamp, maskKey, onFindCallback, onSmartCallback, IMAGE_MIMES, onImage, serpKeyCmd, onSerpKeyCmd, actorCmd, onActor, parseFind, parseEpisode, onFind, isPlainSearchText, parseQuery, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems } = search;
 const { seriesInfoFromTarget, bookKey } = require('../ai/name-book');
 
@@ -783,7 +784,8 @@ async function loadNamePins(sid) {
   const r = await withTimeout(db.loadPins(sid), 4000).catch(() => null);
   const v = r && r.ok && r.value && typeof r.value === 'object' ? r.value : {};
   const clean = a => (Array.isArray(a) ? a.filter(x => typeof x === 'string' && x) : []);
-  return { p: clean(v.p), c: clean(v.c), blocked: clean(v.blocked), ok: !!(r && r.ok) };
+  const rules = Array.isArray(v.r) ? v.r.filter(x => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string' && x[0] && x[1]).map(x => [x[0], x[1]]) : [];
+  return { p: clean(v.p), c: clean(v.c), blocked: clean(v.blocked), r: rules, ok: !!(r && r.ok) };
 }
 
 async function listAutoNames(sid, pinned) {
@@ -835,6 +837,7 @@ async function namesViewText(sid, head) {
   lines.push(rtl('👤 الأسماء: ' + (pins.p.length ? namesPreview(pins.p) : '—')));
   lines.push(rtl('📍 الأماكن والمنظمات: ' + (pins.c.length ? namesPreview(pins.c) : '—')));
   if (pins.blocked.length) lines.push(rtl('🚫 بدون تنصيص أو أقواس: ' + namesPreview(pins.blocked)));
+  if (pins.r.length) lines.push(rtl('🔁 تبديلات: ' + namesPreview(pins.r.map(x => x[0] + ' ⟵ ' + x[1]))));
   const auto = await listAutoNames(sid, new Set([...pins.p, ...pins.c, ...pins.blocked, 'بين'].map(bookKey)));
   if (auto.p.length || auto.c.length) {
     lines.push('');
@@ -843,7 +846,8 @@ async function namesViewText(sid, head) {
     if (auto.c.length) lines.push(rtl('📍 ' + namesPreview(auto.c)));
   }
   lines.push('');
-  lines.push(rtl('اختَر الإجراء وابعث الكلمة. التعديل ينطبق على التراكات اللي تنصحّح بعدها.'));
+  lines.push(rtl('اختَر الإجراء وابعث الكلمة (ينطبق على التراكات اللي تنصحّح بعدها).'));
+  lines.push(rtl('أو اكتب أمرك مباشرة وأطبّقه حتى على المصحّح المخزّن، مثل: شيل التنصيص من كلمة الرابع'));
   return { text: lines.join('\n'), pins };
 }
 
@@ -953,7 +957,7 @@ async function onNamesText(chatId, text) {
   }
   const head = [];
   if (changed.length) {
-    const ok = await db.savePins(pn.sid, { p: pins.p, c: pins.c, blocked: pins.blocked });
+    const ok = await db.savePins(pn.sid, { p: pins.p, c: pins.c, blocked: pins.blocked, r: pins.r });
     if (!ok) {
       await tg('sendMessage', { chat_id: chatId, text: rtl('تعذّر حفظ التعديل، جرّب مرة ثانية.') }).catch(() => {});
       return true;
@@ -1799,6 +1803,7 @@ async function handleUpdate(u) {
     if (cq && /^od:/.test(data)) return await onOrderCallback(cq);
     if (cq && /^pg:/.test(data)) return await onPurgeCallback(cq);
     if (cq && /^nm:/.test(data)) return await onNamesCallback(cq);
+    if (cq && /^nf:/.test(data)) return await namesFix.onCallback(cq);
     if (cq && /^rt:/.test(data)) return await onRetryCallback(cq);
     if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
     if (cq) return await answerCb(cq, 'خيار غير صالح');
@@ -1849,6 +1854,7 @@ async function handleUpdate(u) {
       return;
     }
     if (pendingNames && Date.now() - pendingNames.at < PENDING_TTL_MS && !/^\//.test(text)) { if (await onNamesText(chatId, text)) return; }
+    if (!rq && !/^\//.test(text) && await namesFix.onText(chatId, text)) return;
     const fq = rq ? null : parseFind(text);
     const er = (!rq && !fq && search.getPendingEp() && Date.now() - search.getPendingEp().at < PENDING_TTL_MS) ? parseEpisode(text) : null;
     const po = pendingOrder && Date.now() - pendingOrder.at < PENDING_TTL_MS;
@@ -1920,6 +1926,7 @@ function stop() { stopped = true; simkl.stop(); }
 search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount, onBestTitle });
 getter.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf });
 pinner.init({ tg, withTimeout, logErr, answerCb });
+namesFix.init({ tg, withTimeout, logErr, answerCb, editMsg, rtl, latin, getNamesCur: () => namesCur, loadNamePins, sendNamesView, getMeta, trackKey, dropMem: key => { for (const fn of memDrops) { try { fn(key); } catch (e) {} } }, searchGemini: search.searchGemini, extractJson: search.extractJson, titleOf: sid => (notify && notify.titleOf ? notify.titleOf(sid, 'series') : null), LABELS, MAX_TRACK });
 loadCtx().catch(() => {});
 
 module.exports = {

@@ -214,6 +214,25 @@ async function deleteMap(ns, key) {
   }
 }
 
+async function existingDocKeys(ns, keys) {
+  const d = await getTargetDb(ns);
+  if (!d) return null;
+  const byId = new Map();
+  for (const k of keys) byId.set(docId(ns, k), k);
+  const ids = [...byId.keys()];
+  const found = new Set();
+  try {
+    for (let i = 0; i < ids.length; i += 800) {
+      const rows = await d.collection('docs').find({ _id: { $in: ids.slice(i, i + 800) } }, { projection: { _id: 1 } }).toArray();
+      for (const r of rows) found.add(byId.get(r._id));
+    }
+    return found;
+  } catch (e) {
+    console.log(`[MongoDB] فشل فحص وجود المستندات (${ns}): ${e.message}`);
+    return null;
+  }
+}
+
 async function saveLink(id, value) {
   const d = await getPrimaryDb();
   if (!d) return false;
@@ -436,4 +455,4 @@ async function withSimklState(chat, work) {
   }
 }
 
-module.exports = { withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+module.exports = { withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
