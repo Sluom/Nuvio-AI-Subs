@@ -1921,7 +1921,22 @@ let stopped = false;
 
 async function loop() {
   let offset = 0, fails = 0, drained = false;
-  tg('setMyCommands', { commands: [{ command: 'simkl', description: 'ربط متابعة الحلقات والأفلام' }, { command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' }, { command: 'clear', description: 'امسح ترجمة حلقة' }, { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/ALL)' }, { command: 'order', description: 'امسح ترتيب تراكات حلقة' }, { command: 'stop', description: 'أوقف الدفعة الشغالة' }, { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' }, { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' }, { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' }, { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' }, { command: 'actor', description: 'أعمال ممثل بالاسم' }, { command: 'external', description: 'إضافة وإدارة الترجمات الخارجية' }, { command: 'get', description: 'حمّل ترجمات حلقة أو بكج مسلسل' }, { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' }] }).catch(() => {});
+  tg('setMyCommands', { commands: [
+    { command: 'batch', description: 'جهّز دفعة حلقات (4/6/8/10/ALL)' },
+    { command: 'names', description: 'ثبّت أسماء وأماكن مسلسل للتنصيص' },
+    { command: 'order', description: 'امسح ترتيب تراكات حلقة' },
+    { command: 'clear', description: 'امسح ترجمة حلقة' },
+    { command: 'best', description: 'قارن تراكات الترجمة ورشّح الأفضل' },
+    { command: 'settings', description: 'الإعدادات (ترتيب ASS وSRT، موديل البحث)' },
+    { command: 'get', description: 'حمّل ترجمات حلقة أو بكج مسلسل' },
+    { command: 'external', description: 'إضافة وإدارة الترجمات الخارجية' },
+    { command: 'purge', description: 'امسح ترجمات (الأساسي) أو تراكات (الثاني) بتاريخ' },
+    { command: 'stop', description: 'أوقف الدفعة الشغالة' },
+    { command: 'find', description: 'ابحث عن فلم أو مسلسل بالاسم' },
+    { command: 'actor', description: 'أعمال ممثل بالاسم' },
+    { command: 'pin', description: 'التثبيتات الحالية (ألغِ تثبيت مصدر)' },
+    { command: 'simkl', description: 'ربط متابعة الحلقات والأفلام' }
+  ] }).catch(() => {});
   while (!stopped) {
     try {
       if (!drained) {
