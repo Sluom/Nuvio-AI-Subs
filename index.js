@@ -1436,7 +1436,7 @@ function fixAssDirection(content) {
 }
 
 // Insert the badge only in the playback copy, in the script's own coordinate system.
-function addEpisodeBadge(body, info) {
+function addEpisodeBadge(body, info, trace) {
     if (!info || typeof body !== 'string' || body.includes(',NuvioIMDb,')) return body;
     const section = /^\[Events\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/im.exec(body);
     if (!section) return body;
@@ -1482,16 +1482,27 @@ function addEpisodeBadge(body, info) {
             rows.push('Dialogue: ' + fields.map(k => event[k] ?? (k.startsWith('margin') ? '0' : '')).join(','));
         });
     }
+    trace.windows = starts.map(t => time(t) + '–' + time(t + 120));
     const at = section.index + section[0].length;
     const nl = body.includes('\r\n') ? '\r\n' : '\n';
     return body.slice(0,at) + nl + rows.join(nl) + nl + body.slice(at);
 }
 
 async function playbackAss(body, target) {
+    const trace = {};
     try {
-        return addEpisodeBadge(body, await getEpisodeRating(target));
+        const info = await getEpisodeRating(target, trace);
+        const output = addEpisodeBadge(body, info, trace);
+        if (!trace.target) trace.delivery = 'not_an_episode_id';
+        else if (output !== body) trace.delivery = 'badge_added';
+        else if (typeof body === 'string' && body.includes(',NuvioIMDb,')) trace.delivery = 'badge_already_present';
+        else trace.delivery = info ? 'ASS_format_or_timing_unsuitable' : 'no_rating';
+        return output;
     } catch {
+        trace.delivery = 'badge_processing_failed';
         return body;
+    } finally {
+        console.log('[IMDb] ' + JSON.stringify(trace));
     }
 }
 
