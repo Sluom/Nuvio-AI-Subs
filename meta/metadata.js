@@ -522,10 +522,7 @@ const filler = (() => {
           if (!s || !e) continue;
           const mixed = v.isMixedFiller === true;
           const filler = v.isFiller === true && !mixed;
-          const entry = { s, e, id: String(v.id || ''), filler, mixed };
-          const score = Number(v.imdbRating);
-          if (score > 0 && score <= 10) entry.rating = { score, votes: posInt(v.imdbVotes) };
-          seq.push(entry);
+          seq.push({ s, e, id: String(v.id || ''), filler, mixed });
       }
       seq.sort((a, b) => a.s - b.s || a.e - b.e);
       const index = new Map();
@@ -676,25 +673,7 @@ const filler = (() => {
       };
   }
 
-  async function episodeRating(imdb, season, episode) {
-      if (!BASE) return null;
-      const show = await getShow(imdb);
-      if (!show || (show.imdb && show.imdb !== imdb)) return null;
-      let index = show.index.get(season + ':' + episode);
-      if (index === undefined && +season === 1 && +episode > show.maxS1 && +episode <= show.seq.length) {
-          // Only infer absolute numbering across a continuous regular episode list.
-          let s = 1, e = 0;
-          for (const row of show.seq.slice(0, +episode)) {
-              if (row.s === s + 1 && row.e === 1) { s++; e = 0; }
-              if (row.s !== s || row.e !== ++e) return null;
-          }
-          index = +episode - 1;
-      }
-      return show.seq[index]?.rating || null;
-  }
-
   return {
-      episodeRating,
       skipFillerAhead,
       _test: {
           normalizeBase,
@@ -832,110 +811,7 @@ const tmdb = (() => {
   return { getTmdbCast, parseStremioId, getOriginalLanguage };
 })();
 
-const episodeRatingCache = new Map();
-const ratingHttp = require('axios');
-const episodePattern = /^(tt\d{5,12}):(\d{1,3}):(\d{1,4})$/;
-
-async function fetchEpisodeRating(target, trace) {
-  const [, imdb, season, episode] = target.match(episodePattern);
-  const signal = AbortSignal.timeout(3200);
-  const options = { signal, timeout: 2500, maxContentLength: 2 * 1024 * 1024 };
-  const base = 'https://api.imdbapi.dev/titles/' + imdb;
-  async function lookup(season, episode) {
-    trace.lookups.push(imdb + ":" + season + ":" + episode);
-    trace.stage = "episodes";
-    let pageToken;
-    const visited = new Set();
-    do {
-      const { data } = await ratingHttp.get(base + '/episodes', {
-        ...options, params: { season, pageSize: 50, pageToken }
-      });
-      const row = data.episodes?.find(e => Number(e.season) === +season && Number(e.episodeNumber) === +episode);
-      if (row) {
-        const score = Number(row.rating?.aggregateRating), votes = Number(row.rating?.voteCount);
-        trace.score = score || null;
-        trace.votes = votes || null;
-        if (!(score > 0 && score <= 10)) return { unrated: true };
-        return { score, votes: Number.isSafeInteger(votes) && votes > 0 ? votes : null, duration: Number(row.runtimeSeconds) || 0 };
-      }
-      visited.add(pageToken);
-      pageToken = data.nextPageToken;
-    } while (pageToken && !visited.has(pageToken) && visited.size < 40);
-    return null;
-  }
-  async function ratingForEpisode() {
-    const direct = await lookup(season, episode);
-    if (direct || +season !== 1 || +episode < 2) return direct;
-    // Some anime tracks use season one and the continuous episode number.
-    trace.stage = "seasons";
-    const { data } = await ratingHttp.get(base + '/seasons', options);
-    const seasons = (data.seasons || []).filter(s => +s.season > 0).sort((a,b) => a.season - b.season);
-    let remaining = +episode;
-    for (const [i, item] of seasons.entries()) {
-      if (+item.season !== i + 1 || !Number.isSafeInteger(item.episodeCount) || item.episodeCount < 1) break;
-      if (remaining <= item.episodeCount) {
-        if (!i) break;
-        const mapped = await lookup(String(i + 1), remaining);
-        if (!mapped || mapped.unrated) return null;
-        return { ...mapped, intro: await opening(String(i + 1), remaining).catch(() => null) };
-      }
-      remaining -= item.episodeCount;
-    }
-    return null;
-  }
-  async function opening(season, episode) {
-    const { data } = await ratingHttp.get('https://api.introdb.app/segments', {
-      ...options, params: { imdb_id: imdb, season, episode }
-    });
-    if (!data.intro) return null;
-    const start = data.intro.start_sec ?? data.intro.start_ms / 1000;
-    const end = data.intro.end_sec ?? data.intro.end_ms / 1000;
-    return Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start ? { start, end } : null;
-  }
-  const [rating, intro] = await Promise.all([ratingForEpisode().catch(error => {
-    trace.error = signal.aborted ? 'deadline' : (error.response?.status || error.code || 'request_failed');
-    return null;
-  }), opening(season, episode).catch(() => null)]);
-  if (!rating || rating.unrated) {
-    // getShow coalesces and caches requests for the filler and rating paths.
-    let timer;
-    try {
-      const alternative = await Promise.race([
-        filler.episodeRating(imdb, season, episode),
-        new Promise(resolve => { timer = setTimeout(resolve, 1200, null); })
-      ]);
-      if (alternative) {
-        Object.assign(trace, alternative, { source: 'AIOMetadata', result: 'ok' });
-        return { ...alternative, intro };
-      }
-    } finally { clearTimeout(timer); }
-  }
-  trace.result = trace.error ? 'fetch_failed' : !rating ? 'episode_not_resolved' : rating.unrated ? 'rating_missing' : 'ok';
-  return rating && !rating.unrated ? { intro, ...rating } : null;
-}
-
-function getEpisodeRating(target, diagnostic) {
-  if (typeof target !== 'string' || !episodePattern.test(target)) return null;
-  const cached = episodeRatingCache.get(target);
-  function deliver(entry, cacheHit) {
-    if (!diagnostic) return entry.promise;
-    return entry.promise.then(value => {
-      Object.assign(diagnostic, entry.trace, { cacheHit });
-      return value;
-    });
-  }
-  if (cached && cached.until > Date.now()) return deliver(cached, true);
-  if (episodeRatingCache.size >= 600) episodeRatingCache.delete(episodeRatingCache.keys().next().value);
-  const entry = { until: Date.now() + 60000, trace: { target, lookups: [] } };
-  entry.promise = fetchEpisodeRating(target, entry.trace).then(value => {
-    entry.until = Date.now() + (value ? 6 * 3600000 : 60000);
-    return value;
-  });
-  episodeRatingCache.set(target, entry);
-  return deliver(entry, false);
-}
-
-module.exports = { getEpisodeRating, anilist, animeCast, ceeMap, filler, tmdb };
+module.exports = { anilist, animeCast, ceeMap, filler, tmdb };
 
 if (require.main === module) {
   (async () => {

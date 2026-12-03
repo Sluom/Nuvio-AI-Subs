@@ -19,7 +19,6 @@ const srcpins = require('./core/core').sourcePins;
 const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
 const tgbot = require('./telegram/tgbot');
-const { getEpisodeRating } = require('./meta/metadata');
 const { resolveCeeId } = require('./meta/metadata').ceeMap;
 
 function urlKey(u) {
@@ -1078,8 +1077,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
         const track = await externalSubs.get(match[1]);
         if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
         res.set('Access-Control-Allow-Origin','*');
-        const content = match[2] === 'ass' ? await playbackAss(track.value.content, track.target) : track.value.content;
-        return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(content);
+        return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(track.value.content);
     } catch { return res.sendStatus(503); }
 });
 
@@ -1129,13 +1127,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 if (!pinsMoved) {
                     finalTargetId = saved.finalTargetId || targetId;
                     console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                    return respond({ subtitles: saved.subs.map(s => {
-                        let path = s.path;
-                        if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
-                            path += '&ratingId=' + encodeURIComponent(targetId);
-                        }
-                        return { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title };
-                    }) });
+                    return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
                 }
                 console.log('[قائمة محفوظة ↻] ' + targetId + ' ⟵ التثبيت تغيّر بعد حفظها أو تعذر التحقق منه، بحث جديد (خلفية)');
             }
@@ -1167,7 +1159,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 finalType = 'series';
             }
         }
-        const ratingId = finalTargetId;
         if (!originalKitsuId && /^tt\d+:\d+:\d+$/.test(finalTargetId)) {
             const alt = await resolveAbsoluteTtId(finalTargetId);
             if (alt) {
@@ -1279,7 +1270,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const streamPathSrt = configParam ? '/' + configParam + '/stream-ai.srt' : '/stream-ai.srt';
         const streamPathAss = configParam ? '/' + configParam + '/stream-ai.ass' : '/stream-ai.ass';
         let extraParams = '&id=' + finalTargetId;
-        if (ratingId !== finalTargetId) extraParams += '&ratingId=' + encodeURIComponent(ratingId);
         if (originalKitsuId) extraParams += '&kitsu=' + originalKitsuId + (originalKitsuEp ? '&kep=' + originalKitsuEp : '');
         const readyNamer = makeReadyNamer();
         const readyAssList = (arabicSubs.ass || []).slice(0, READY_ASS_MAX);
@@ -1435,77 +1425,6 @@ function fixAssDirection(content) {
     });
 }
 
-// Insert the badge only in the playback copy, in the script's own coordinate system.
-function addEpisodeBadge(body, info, trace) {
-    if (!info || typeof body !== 'string' || body.includes(',NuvioIMDb,')) return body;
-    const section = /^\[Events\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/im.exec(body);
-    if (!section) return body;
-    const format = /^Format:[ \t]*(.+)/im.exec(section[1]);
-    if (!format) return body;
-    const fields = format[1].trim().toLowerCase().split(/\s*,\s*/);
-    if (fields.at(-1) !== 'text' || !['start','end','layer','style','name'].every(k => fields.includes(k))) return body;
-    const endIndex = fields.indexOf('end');
-    let last = 0;
-    for (const line of section[1].matchAll(/^Dialogue:[ \t]*(.+)/gim)) {
-        const end = line[1].split(',', endIndex + 1)[endIndex]?.trim();
-        const t = /^(\d+):(\d\d):(\d\d(?:\.\d+)?)$/.exec(end || '');
-        if (t) last = Math.max(last, +t[1] * 3600 + +t[2] * 60 + +t[3]);
-    }
-    if (!last) return body;
-    const duration = info.duration > 0 ? info.duration : last;
-    const middle = Math.floor(duration / 2);
-    let first = 60;
-    if (info.intro && info.intro.start < 180 && info.intro.end < duration) first = Math.ceil(info.intro.end) + 1;
-    const starts = [first, middle].filter((t, i) => t + 120 <= duration && (i || t + 120 <= middle));
-    if (!starts.length) return body;
-    const resX = Number(/^PlayResX:\s*(\d+)/im.exec(body)?.[1]);
-    const resY = Number(/^PlayResY:\s*(\d+)/im.exec(body)?.[1]);
-    const w = resX || (resY === 1024 ? 1280 : resY * 4 / 3) || 384;
-    const h = resY || (resX === 1280 ? 1024 : resX * .75) || 288;
-    const x = Math.round(w * .05), y = Math.round(h * .05), size = Math.max(1, Math.round(h * .04));
-    const boxW = Math.round(size * 2.55);
-    const pos = (dx, dy) => '\\an7\\pos(' + (x + Math.round(dx)) + ',' + (y + Math.round(dy)) + ')';
-    const base = '\\r\\fnArial\\fscx100\\fscy100\\fsp0\\frz0\\i0\\u0\\s0\\alpha&H00&';
-    const shade = '\\3c&H000000&\\4c&H000000&\\bord' + (size * .035).toFixed(2) + '\\shad' + (size * .055).toFixed(2);
-    const votes = info.votes >= 1e6 ? Math.floor(info.votes / 1e6) + 'm' : info.votes >= 1000 ? Math.floor(info.votes / 1000) + 'k' : String(info.votes);
-    const texts = [
-        '{' + base + pos(0,0) + '\\bord0\\shad0\\1c&H18C8F5&\\p1}m 0 0 l ' + boxW + ' 0 ' + boxW + ' ' + size + ' 0 ' + size,
-        '{' + base + pos(size*.17,0) + '\\b1\\bord0\\shad0\\1c&H000000&\\fs' + size + '}IMDb',
-        '{' + base + pos(boxW+size*.24,0) + shade + '\\1c&HFFFFFF&\\b1\\fs' + size + '}' + info.score.toFixed(1) +
-        (info.votes ? '{\\fs' + Math.round(size*.8) + '}\\h\\h' + votes : '')
-    ];
-    const time = n => Math.floor(n/3600) + ':' + String(Math.floor(n/60)%60).padStart(2,'0') + ':' + String(n%60).padStart(2,'0') + '.00';
-    const rows = [];
-    for (const t of starts) {
-        texts.forEach((text,i) => {
-            const event = { layer: i ? 101 : 100, start: time(t), end: time(t+120), style: 'Default', name:'NuvioIMDb', text };
-            rows.push('Dialogue: ' + fields.map(k => event[k] ?? (k.startsWith('margin') ? '0' : '')).join(','));
-        });
-    }
-    trace.windows = starts.map(t => time(t) + '–' + time(t + 120));
-    const at = section.index + section[0].length;
-    const nl = body.includes('\r\n') ? '\r\n' : '\n';
-    return body.slice(0,at) + nl + rows.join(nl) + nl + body.slice(at);
-}
-
-async function playbackAss(body, target) {
-    const trace = {};
-    try {
-        const info = await getEpisodeRating(target, trace);
-        const output = addEpisodeBadge(body, info, trace);
-        if (!trace.target) trace.delivery = 'not_an_episode_id';
-        else if (output !== body) trace.delivery = 'badge_added';
-        else if (typeof body === 'string' && body.includes(',NuvioIMDb,')) trace.delivery = 'badge_already_present';
-        else trace.delivery = info ? 'ASS_format_or_timing_unsuitable' : 'no_rating';
-        return output;
-    } catch {
-        trace.delivery = 'badge_processing_failed';
-        return body;
-    } finally {
-        console.log('[IMDb] ' + JSON.stringify(trace));
-    }
-}
-
 const sendSub = (res, mime, name, body) => {
     res.setHeader('Content-Type', mime);
     res.setHeader('Content-Disposition', 'inline; filename="' + name + '"');
@@ -1563,8 +1482,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
         const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
-        const display = ext === 'ass' && !req.query.prefetch ? await playbackAss(content, req.query.ratingId || targetId) : content;
-        return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
+        return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, content);
     } catch (e) {
         console.error('[Raw Sub Error] Track ' + trackNum + ':', e.message);
         return res.status(502).send('Failed to load ready subtitle');
@@ -1659,8 +1577,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         });
     }
     if (isReady) {
-        const display = ext === 'ass' && !isPrefetch && !req.query.nopf ? await playbackAss(cached.content, req.query.ratingId || targetId) : cached.content;
-        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display);
+        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, cached.content);
     }
     if (altWaitBody && cached && cached.status === 'pending' && cached.phase === 'alt') {
         return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, altWaitBody);
