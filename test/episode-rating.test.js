@@ -63,7 +63,9 @@ test('ASS playback decorates only the delivery copy, using the exact episode and
   assert.match(third,/0:12:00.00,0:14:00.00,Default,NuvioIMDb/);
   assert.ok(third.includes('585'));
   target = 'tt0306414:1:4'; votes = 0;
-  assert.equal(await display(),original);
+  const scoreOnly = await display();
+  assert.match(scoreOnly, /8\.7(?:\r?\n|$)/);
+  assert.ok(!scoreOnly.includes('null'));
   target = 'tt0306414:1:30';
   assert.match(await display(), /9\.1/);
   target = 'tt0306414';

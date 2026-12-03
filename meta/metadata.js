@@ -522,7 +522,10 @@ const filler = (() => {
           if (!s || !e) continue;
           const mixed = v.isMixedFiller === true;
           const filler = v.isFiller === true && !mixed;
-          seq.push({ s, e, id: String(v.id || ''), filler, mixed });
+          const entry = { s, e, id: String(v.id || ''), filler, mixed };
+          const score = Number(v.imdbRating);
+          if (score > 0 && score <= 10) entry.rating = { score, votes: posInt(v.imdbVotes) };
+          seq.push(entry);
       }
       seq.sort((a, b) => a.s - b.s || a.e - b.e);
       const index = new Map();
@@ -673,7 +676,25 @@ const filler = (() => {
       };
   }
 
+  async function episodeRating(imdb, season, episode) {
+      if (!BASE) return null;
+      const show = await getShow(imdb);
+      if (!show || (show.imdb && show.imdb !== imdb)) return null;
+      let index = show.index.get(season + ':' + episode);
+      if (index === undefined && +season === 1 && +episode > show.maxS1 && +episode <= show.seq.length) {
+          // Only infer absolute numbering across a continuous regular episode list.
+          let s = 1, e = 0;
+          for (const row of show.seq.slice(0, +episode)) {
+              if (row.s === s + 1 && row.e === 1) { s++; e = 0; }
+              if (row.s !== s || row.e !== ++e) return null;
+          }
+          index = +episode - 1;
+      }
+      return show.seq[index]?.rating || null;
+  }
+
   return {
+      episodeRating,
       skipFillerAhead,
       _test: {
           normalizeBase,
@@ -834,8 +855,8 @@ async function fetchEpisodeRating(target, trace) {
         const score = Number(row.rating?.aggregateRating), votes = Number(row.rating?.voteCount);
         trace.score = score || null;
         trace.votes = votes || null;
-        if (!(score > 0 && score <= 10 && Number.isSafeInteger(votes) && votes > 0)) return { unrated: true };
-        return { score, votes, duration: Number(row.runtimeSeconds) || 0 };
+        if (!(score > 0 && score <= 10)) return { unrated: true };
+        return { score, votes: Number.isSafeInteger(votes) && votes > 0 ? votes : null, duration: Number(row.runtimeSeconds) || 0 };
       }
       visited.add(pageToken);
       pageToken = data.nextPageToken;
@@ -875,7 +896,21 @@ async function fetchEpisodeRating(target, trace) {
     trace.error = signal.aborted ? 'deadline' : (error.response?.status || error.code || 'request_failed');
     return null;
   }), opening(season, episode).catch(() => null)]);
-  trace.result = trace.error ? 'fetch_failed' : !rating ? 'episode_not_resolved' : rating.unrated ? 'rating_or_votes_missing' : 'ok';
+  if (!rating || rating.unrated) {
+    // getShow coalesces and caches requests for the filler and rating paths.
+    let timer;
+    try {
+      const alternative = await Promise.race([
+        filler.episodeRating(imdb, season, episode),
+        new Promise(resolve => { timer = setTimeout(resolve, 1200, null); })
+      ]);
+      if (alternative) {
+        Object.assign(trace, alternative, { source: 'AIOMetadata', result: 'ok' });
+        return { ...alternative, intro };
+      }
+    } finally { clearTimeout(timer); }
+  }
+  trace.result = trace.error ? 'fetch_failed' : !rating ? 'episode_not_resolved' : rating.unrated ? 'rating_missing' : 'ok';
   return rating && !rating.unrated ? { intro, ...rating } : null;
 }
 

@@ -1472,7 +1472,7 @@ function addEpisodeBadge(body, info, trace) {
         '{' + base + pos(0,0) + '\\bord0\\shad0\\1c&H18C8F5&\\p1}m 0 0 l ' + boxW + ' 0 ' + boxW + ' ' + size + ' 0 ' + size,
         '{' + base + pos(size*.17,0) + '\\b1\\bord0\\shad0\\1c&H000000&\\fs' + size + '}IMDb',
         '{' + base + pos(boxW+size*.24,0) + shade + '\\1c&HFFFFFF&\\b1\\fs' + size + '}' + info.score.toFixed(1) +
-        '{\\fs' + Math.round(size*.8) + '}\\h\\h' + votes
+        (info.votes ? '{\\fs' + Math.round(size*.8) + '}\\h\\h' + votes : '')
     ];
     const time = n => Math.floor(n/3600) + ':' + String(Math.floor(n/60)%60).padStart(2,'0') + ':' + String(n%60).padStart(2,'0') + '.00';
     const rows = [];
