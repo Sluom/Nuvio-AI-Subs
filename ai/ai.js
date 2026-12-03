@@ -12,9 +12,9 @@ const {
   analyzeSubtitlesGender,
   logGenderDebug
 } = require('./genderRules');
-const { getTmdbCast } = require('../meta/tmdb');
-const { getAnilistCast } = require('../meta/anilist');
-const db = require('../core/db');
+const { getTmdbCast } = require('../meta/metadata').tmdb;
+const { getAnilistCast } = require('../meta/metadata').anilist;
+const db = require('../core/core').database;
 let httpAgent, httpsAgent;
 try { ({ httpAgent, httpsAgent } = require('../../../utils/httpAgents')); } catch (e) {}
 const ASS_DEFAULT_HEADER = [

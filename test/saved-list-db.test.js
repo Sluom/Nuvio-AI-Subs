@@ -19,7 +19,7 @@ Module._load = function (request, ...rest) {
   if (request === 'mongodb') return { MongoClient: FakeClient };
   return load.call(this, request, ...rest);
 };
-const db = require('../core/db');
+const db = require('../core/core').database;
 
 test('a saved list comes back with the time it was saved', async () => {
   const savedAt = new Date('2026-12-01T10:00:00Z');

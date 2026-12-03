@@ -2,15 +2,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const dbPath = require.resolve('../core/db');
+const { database, sourcePins: srcpins } = require('../core/core');
 const state = { doc: null, ok: true, reads: 0 };
 const fakeDb = {
   loadSrcPins: async () => { state.reads++; return state.ok ? { ok: true, value: state.doc ? state.doc.value : null, at: state.doc ? state.doc.at : 0 } : { ok: false, value: null }; },
   saveSrcPins: async (imdb, value) => { state.doc = { value, at: Date.now() }; return true; },
   deleteSrcPins: async () => { state.doc = null; return true; }
 };
-require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
-const srcpins = require('../core/srcpins');
+for (const [name, implementation] of Object.entries(fakeDb)) test.mock.method(database, name, implementation);
 
 const PIN = { kind: 'ass', track: 3, site: 'subsource', pack: '2310064', name: 'pack' };
 const reset = () => { state.doc = null; state.ok = true; state.reads = 0; };

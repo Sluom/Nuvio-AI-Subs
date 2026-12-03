@@ -5,8 +5,8 @@ const { getSubSource } = require('./subsource');
 const { getOsCom, isOsComUrl, downloadOsComText } = require('./oscom');
 const { getWyzieAss } = require('./wyzie');
 const { hasEgyptianSpelling } = require('../ai/arabic-spelling');
-const settings = require('../core/settings');
-const srcpins = require('../core/srcpins');
+const settings = require('../core/core').settings;
+const srcpins = require('../core/core').sourcePins;
 
 module.exports = { fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
 
@@ -1155,7 +1155,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     if (!preview && !noCache) try {
         const kept = {};
         for (const x of [...value.ass, ...value.srt]) if (x && x._site) kept[x._site] = (kept[x._site] || 0) + 1;
-        require('../telegram/notify').sourcesEvent({
+        require('../telegram/tgnotify').notify.sourcesEvent({
             imdbId, type, season, episode, isPrefetch, kept, abs: absUsedEp,
             fetched: { os_legacy: osLegacyList.length, opensubtitles: osMirrorList.length, subdl: subdlRawList.length, subsource: subsourceRawList.length, oscom: oscomRawList.length, wyzie: wyzieRawList.length }
         });

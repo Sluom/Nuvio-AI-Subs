@@ -13,13 +13,13 @@ const {
     cancelNextEpisodePrefetch,
     scheduleNextEpisodePrefetch,
     activatePendingNextEpTimer
-} = require('./core/prefetch');
-const db = require('./core/db');
-const srcpins = require('./core/srcpins');
-const notify = require('./telegram/notify');
+} = require('./core/core').prefetch;
+const db = require('./core/core').database;
+const srcpins = require('./core/core').sourcePins;
+const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
 const tgbot = require('./telegram/tgbot');
-const { resolveCeeId } = require('./meta/ceeMap');
+const { resolveCeeId } = require('./meta/metadata').ceeMap;
 
 function urlKey(u) {
   const s = String(u || '').trim();
@@ -935,7 +935,7 @@ app.get(['/manifest.json', '/:config/manifest.json'], (req, res) => {
 });
 
 const WANTED_TRACKS = 4;
-const settings = require('./core/settings');
+const settings = require('./core/core').settings;
 const showAiAlways = () => !!settings.get('show_ai_always');
 const READY_ASS_MAX = 3;
 const LIST_READ_MS = 1500;
@@ -1068,7 +1068,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
     }
 }
 
-const externalSubs = require('./core/external');
+const externalSubs = require('./core/core').externalTracks;
 app.get('/:config/external-sub/:track', async (req,res) => {
     res.set('Cache-Control','private, no-store');
     const match = /^([a-f0-9]{24})\.(srt|ass|ssa|vtt)$/.exec(req.params.track);

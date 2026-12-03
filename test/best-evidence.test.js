@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {alignment, scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner} = require('../telegram/best-evidence');
+const {alignment, scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner} = require('../telegram/tgsearch').bestEvidence;
 
 function profile(text, transform = t=>t) {
   const cues = Array.from({length:120},(_,i)=>{
