@@ -382,7 +382,7 @@ async function loadList(ep, keyHash) {
     const coll = d.collection(LISTS_COLL);
     let doc = await coll.findOne({ _id: listId(ep, keyHash) });
     if (!doc) doc = await coll.findOne({ fin: String(ep), $or: [{ kh: String(keyHash) }, { kh: { $exists: false } }] });
-    return doc ? { ...doc.value, finalTargetId: doc.fin } : null;
+    return doc ? { ...doc.value, finalTargetId: doc.fin, savedAt: doc.updatedAt ? new Date(doc.updatedAt).getTime() : 0 } : null;
   } catch (e) {
     console.log(`[MongoDB] فشلت قراءة القائمة المحفوظة: ${e.message}`);
     return null;
@@ -440,7 +440,7 @@ async function loadSrcPins(imdb) {
   if (!d) return { ok: false, value: null };
   try {
     const doc = await d.collection('srcpins').findOne({ _id: String(imdb) });
-    return { ok: true, value: doc ? doc.value : null };
+    return { ok: true, value: doc ? doc.value : null, at: doc && doc.updatedAt ? new Date(doc.updatedAt).getTime() : 0 };
   } catch (e) {
     console.log(`[MongoDB] فشلت قراءة تثبيت المصدر: ${e.message}`);
     return { ok: false, value: null };

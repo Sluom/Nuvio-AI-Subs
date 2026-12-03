@@ -128,6 +128,34 @@ async function forSeries(id) {
   return hit ? hit.pins.slice() : [];
 }
 
+const stamps = new Map();
+const NEVER_SAFE = Number.MAX_SAFE_INTEGER;
+
+// Time of the last pin change for a series: 0 = no pins, null = unknown (could not read).
+async function changedAt(id) {
+  const imdb = imdbOf(id);
+  if (!imdb) return null;
+  const hit = stamps.get(imdb);
+  if (hit && Date.now() - hit.at < FRESH_MS) return hit.value;
+  let timer;
+  const r = await Promise.race([
+    db.loadSrcPins(imdb),
+    new Promise(res => { timer = setTimeout(() => res(null), READ_MS); })
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+  if (!r || !r.ok) return null;
+  const value = clean(r.value).length ? (r.at || NEVER_SAFE) : 0;
+  stamps.set(imdb, { at: Date.now(), value });
+  return value;
+}
+
+// True when a stored list may no longer match the series pins: pins changed after it was saved,
+// or the pin state could not be verified. A series without pins never makes a list stale.
+async function changedSince(id, savedAt) {
+  const at = await changedAt(id);
+  if (at === null) return true;
+  return at > 0 && (!savedAt || at > savedAt);
+}
+
 function peek(id) {
   const hit = mem.get(imdbOf(id));
   return hit ? hit.pins.slice() : [];
@@ -148,6 +176,7 @@ async function readFresh(imdb) {
 async function save(imdb, pins) {
   const ok = pins.length ? await db.saveSrcPins(imdb, { pins }) : await db.deleteSrcPins(imdb);
   if (!ok) return false;
+  stamps.delete(imdb);
   mem.set(imdb, { at: Date.now(), pins: pins.slice() });
   fire();
   return true;
@@ -234,4 +263,4 @@ function statusFor(id, k, track, item) {
   return pin ? { state: 'missing', pin } : { state: 'none', pin: null };
 }
 
-module.exports = { onChange, forSeries, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
+module.exports = { onChange, forSeries, changedAt, changedSince, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };

@@ -1120,12 +1120,16 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
         const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
-        if (!wantsFresh && !needsPinSearch && !showAiAlways()) {
+        if (!wantsFresh && !showAiAlways()) {
             const saved = await Promise.race([db.loadList(targetId, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
             if (saved && saved.v === 1 && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
-                finalTargetId = saved.finalTargetId || targetId;
-                console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
+                const pinsMoved = needsPinSearch && await srcpins.changedSince(saved.finalTargetId || targetId, saved.savedAt);
+                if (!pinsMoved) {
+                    finalTargetId = saved.finalTargetId || targetId;
+                    console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
+                    return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
+                }
+                console.log('[قائمة محفوظة ↻] ' + targetId + ' ⟵ التثبيت تغيّر بعد حفظها أو تعذر التحقق منه، بحث جديد (خلفية)');
             }
         }
         let subtitlesData = [];
