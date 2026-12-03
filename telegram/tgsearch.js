@@ -967,7 +967,7 @@ function bestSignature(profile) {
   return hash.digest('hex');
 }
 
-const { scenes, evidence, packEpisodes, episodeWinner } = require('./best-evidence');
+const { scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner } = require('./best-evidence');
 function until(promise, end) {
   return withTimeout(promise, Math.max(1,end-Date.now()));
 }
@@ -1055,13 +1055,14 @@ async function bestJudge(unique, refs, far, deadline) {
     const remote=evidence(file.distant,row.distant);
     const reading=unique[i].profile.reading;
     return {common:(row.language*25+row.coverage*15+reading*20)/60,accuracy,
+      spellingPenalty:spellingPenalty(unique[i].profile.cues),
       reference:accuracy!==null?witnesses[0].language:null, dub:witnesses.some(w=>w.dub),
       witnesses,remote,farEpisode:file.distant?far.episode:null,
       reason:typeof row.reason==='string'?trunc(row.reason,130):''};
   });
   const comparable=results.every(r=>r.accuracy!=null);
   for (const r of results) {
-    if (r.common!=null) r.score=Math.round(comparable?r.common*.6+r.accuracy*.4:r.common);
+    if (r.common!=null) r.score=episodeScore(r, comparable);
   }
   return results;
 }

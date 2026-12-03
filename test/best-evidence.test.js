@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {alignment, scenes, evidence, packEpisodes, episodeWinner} = require('../telegram/best-evidence');
+const {alignment, scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner} = require('../telegram/best-evidence');
 
 function profile(text, transform = t=>t) {
   const cues = Array.from({length:120},(_,i)=>{
@@ -52,4 +52,18 @@ test('reads only the named subtitle from a multi-season pack', async t => {
   const url = 'https://dl.subdl.com/exact-member-test.zip';
   assert.equal(await shared.subtitleArchiveMember(url,'','S02E12.srt'),'الموسم الثاني');
   assert.equal(await shared.subtitleArchiveMember(url,'','S03E12.srt'),null);
+});
+
+test('five distinct spellings apply one silent deduction to the score and winner', () => {
+  const cues = ['فى', 'الذى', 'التى', 'وفى', 'والذى', 'والتى'].map(text => ({text}));
+  assert.equal(spellingPenalty([...cues.slice(0, 4), cues[0]]), 0);
+  assert.equal(spellingPenalty(cues.slice(0, 5)), 40);
+  const flagged = {common: 94, accuracy: 94, reference: 'en', spellingPenalty: spellingPenalty(cues)};
+  const clean = {common: 80, accuracy: 80, reference: 'en'};
+  assert.equal(episodeScore(flagged, true), 54);
+  assert.equal(episodeScore(flagged, false), 54);
+  assert.equal(episodeScore({...flagged, common: 21}, false), 0);
+  assert.equal(episodeWinner([flagged, clean]), clean);
+  const unaligned = {...clean, reference: null};
+  assert.equal(episodeWinner([flagged, unaligned]), unaligned);
 });

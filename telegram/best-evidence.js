@@ -1,5 +1,16 @@
 'use strict';
 
+const { hasEgyptianSpelling } = require('../ai/arabic-spelling');
+
+function spellingPenalty(cues) {
+  return hasEgyptianSpelling(cues.map(cue => cue.text).join(' '), 5) ? 40 : 0;
+}
+
+function episodeScore(row, withAccuracy) {
+  const grade = withAccuracy ? row.common * .6 + row.accuracy * .4 : row.common;
+  return Math.max(0, Math.round(grade) - (row.spellingPenalty || 0));
+}
+
 // Map a candidate's time to the reference clock, tolerating different release speeds.
 function alignment(reference, lines) {
   if (reference === lines) return {scale:1, offset:0};
@@ -136,11 +147,10 @@ function packEpisodes(names, season, ext) {
 // the accuracy comparison between two tracks with a verified common reference.
 function episodePreference(a,b) {
   const same = a.reference && a.reference===b.reference && a.dub===b.dub;
-  const grade = r => same ? r.common*.6+r.accuracy*.4 : r.common;
-  return Math.round(grade(a))-Math.round(grade(b));
+  return episodeScore(a, same) - episodeScore(b, same);
 }
 function episodeWinner(rows) {
   if (rows.length<2 || rows.some(r=>!Number.isFinite(r.common))) return null;
   return rows.find(a=>rows.every(b=>a===b || episodePreference(a,b)>0)) || null;
 }
-module.exports = { alignment, scenes, evidence, packEpisodes, episodeWinner };
+module.exports = { alignment, scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner };
