@@ -811,7 +811,80 @@ const tmdb = (() => {
   return { getTmdbCast, parseStremioId, getOriginalLanguage };
 })();
 
-module.exports = { anilist, animeCast, ceeMap, filler, tmdb };
+const episodeRatingCache = new Map();
+const ratingHttp = require('axios');
+const episodePattern = /^(tt\d{5,12}):(\d{1,3}):(\d{1,4})$/;
+
+async function fetchEpisodeRating(target) {
+  const [, imdb, season, episode] = target.match(episodePattern);
+  const signal = AbortSignal.timeout(3200);
+  const options = { signal, timeout: 2500, maxContentLength: 2 * 1024 * 1024 };
+  const base = 'https://api.imdbapi.dev/titles/' + imdb;
+  async function lookup(season, episode) {
+    let pageToken;
+    const visited = new Set();
+    do {
+      const { data } = await ratingHttp.get(base + '/episodes', {
+        ...options, params: { season, pageSize: 50, pageToken }
+      });
+      const row = data.episodes?.find(e => Number(e.season) === +season && Number(e.episodeNumber) === +episode);
+      if (row) {
+        const score = Number(row.rating?.aggregateRating), votes = Number(row.rating?.voteCount);
+        if (!(score > 0 && score <= 10 && Number.isSafeInteger(votes) && votes > 0)) return { unrated: true };
+        return { score, votes, duration: Number(row.runtimeSeconds) || 0 };
+      }
+      visited.add(pageToken);
+      pageToken = data.nextPageToken;
+    } while (pageToken && !visited.has(pageToken) && visited.size < 40);
+    return null;
+  }
+  async function ratingForEpisode() {
+    const direct = await lookup(season, episode);
+    if (direct || +season !== 1 || +episode < 2) return direct;
+    // Some anime tracks use season one and the continuous episode number.
+    const { data } = await ratingHttp.get(base + '/seasons', options);
+    const seasons = (data.seasons || []).filter(s => +s.season > 0).sort((a,b) => a.season - b.season);
+    let remaining = +episode;
+    for (const [i, item] of seasons.entries()) {
+      if (+item.season !== i + 1 || !Number.isSafeInteger(item.episodeCount) || item.episodeCount < 1) break;
+      if (remaining <= item.episodeCount) {
+        if (!i) break;
+        const mapped = await lookup(String(i + 1), remaining);
+        if (!mapped || mapped.unrated) return null;
+        return { ...mapped, intro: await opening(String(i + 1), remaining).catch(() => null) };
+      }
+      remaining -= item.episodeCount;
+    }
+    return null;
+  }
+  async function opening(season, episode) {
+    const { data } = await ratingHttp.get('https://api.introdb.app/segments', {
+      ...options, params: { imdb_id: imdb, season, episode }
+    });
+    if (!data.intro) return null;
+    const start = data.intro.start_sec ?? data.intro.start_ms / 1000;
+    const end = data.intro.end_sec ?? data.intro.end_ms / 1000;
+    return Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start ? { start, end } : null;
+  }
+  const [rating, intro] = await Promise.all([ratingForEpisode().catch(() => null), opening(season, episode).catch(() => null)]);
+  return rating && !rating.unrated ? { intro, ...rating } : null;
+}
+
+function getEpisodeRating(target) {
+  if (typeof target !== 'string' || !episodePattern.test(target)) return null;
+  const cached = episodeRatingCache.get(target);
+  if (cached && cached.until > Date.now()) return cached.promise;
+  if (episodeRatingCache.size >= 600) episodeRatingCache.delete(episodeRatingCache.keys().next().value);
+  const entry = { until: Date.now() + 60000 };
+  entry.promise = fetchEpisodeRating(target).then(value => {
+    entry.until = Date.now() + (value ? 6 * 3600000 : 60000);
+    return value;
+  });
+  episodeRatingCache.set(target, entry);
+  return entry.promise;
+}
+
+module.exports = { getEpisodeRating, anilist, animeCast, ceeMap, filler, tmdb };
 
 if (require.main === module) {
   (async () => {
