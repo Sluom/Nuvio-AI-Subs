@@ -38,6 +38,7 @@ function makePinEntry(item) {
     _source: item._source || item._site || 'subdl',
     _site: item._site || item._source || 'subdl',
     name: nameOf(item),
+    playerSourceId: readyIdOf(item),
     ...(item._pinRetry ? { _pinRetry: true } : {})
   };
 }
@@ -960,6 +961,36 @@ function readyIdOf(sub) {
     return clean(srcpins.packOf(sub && sub.url));
 }
 
+const PLAYER_SITES = {
+    subsource: 'subs', 'opensubtitles.com': 'com', 'opensubtitles.org': 'org', opensubtitles: 'os'
+};
+
+function playerLabel(sub, kind, fmt, number, site, sourceId) {
+    const provider = getSourceLabel(site || sub._site || sub._source || 'opensubtitles');
+    const key = sourceId || sub.playerSourceId || readyIdOf(sub) || /\/file\/(\d+)/i.exec(sub.url || '')?.[1];
+    const id = [
+        kind === 'raw' ? '' : 'trans', PLAYER_SITES[provider] || provider,
+        kind === 'raw' ? '' : kind, key, fmt, number
+    ].filter(Boolean).join('-');
+    const by = sub.uploader;
+    const uploader = typeof by === 'string' ? by : by?.username || by?.userName || by?.nickname || by?.name;
+    const title = kind === 'raw' ? [id, uploader, nameOf(sub)].filter(Boolean).join(' · ') : id;
+    return { id, title };
+}
+
+// Older batch lists contain stream paths and pre-existing track names.
+function savedPlayerLabel(track) {
+    const url = new URL(track.url);
+    const stream = /\/stream-(ara|raw)\.(srt|ass)$/.exec(url.pathname);
+    if (!stream) return {};
+    const [, kind, fmt] = stream;
+    const site = kind === 'raw' ? track.id.split('-')[0] : /^trans-(.+)-ara-/.exec(track.id)?.[1];
+    if (!site) return {};
+    const sub = { url: url.searchParams.get('url') };
+    const rawKey = kind === 'raw' && track.id.slice(site.length + 1).replace(/-(srt|ass)(-\d+)?$/, '');
+    return playerLabel(sub, kind === 'ara' ? 'ar' : 'raw', fmt, url.searchParams.get('track'), site, rawKey);
+}
+
 function makeReadyNamer() {
     const used = new Set();
     return (sub, site, fmt, pos) => {
@@ -1101,6 +1132,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     const baseUrl = getBaseUrl(req);
     let finalTargetId = targetId;
     async function respond(body) {
+        body.subtitles = body.subtitles.map(({ player, ...track }) =>
+            bgQuality ? track : { ...track, ...(player || savedPlayerLabel(track)) });
         if (req.shortId && !bgQuality) {
             res.set('Cache-Control','private, no-store');
             try {
@@ -1127,7 +1160,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 if (!pinsMoved) {
                     finalTargetId = saved.finalTargetId || targetId;
                     console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                    return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title })) });
+                    return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title, player: s.player })) });
                 }
                 console.log('[قائمة محفوظة ↻] ' + targetId + ' ⟵ التثبيت تغيّر بعد حفظها أو تعذر التحقق منه، بحث جديد (خلفية)');
             }
@@ -1283,6 +1316,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const readyName = readyNamer(sub, srcLabel, 'ass', siteIdx);
                 transSubs.push({
                     id: readyName,
+                    player: playerLabel(sub, 'raw', 'ass', i + 1, srcLabel),
                     url: baseUrl + streamRawAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,
@@ -1300,6 +1334,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const readyName = readyNamer(sub, srcLabel, 'srt', siteIdx);
                 transSubs.push({
                     id: readyName,
+                    player: playerLabel(sub, 'raw', 'srt', i + 1, srcLabel),
                     url: baseUrl + streamRawSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,
@@ -1326,6 +1361,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const corrName = 'trans-' + getSourceLabel(corrSrtList[i]._site || corrSrtList[i]._source) + '-ara-srt-' + (i + 1);
                 transSubs.push({
                     id: corrName,
+                    player: playerLabel(corrSrtList[i], 'ar', 'srt', i + 1),
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
@@ -1341,6 +1377,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const corrName = 'trans-' + getSourceLabel(corrAssList[i]._site || corrAssList[i]._source) + '-ara-ass-' + (i + 1);
                 transSubs.push({
                     id: corrName,
+                    player: playerLabel(corrAssList[i], 'ar', 'ass', i + 1),
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
@@ -1356,6 +1393,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const sub = srtSubs[i] || srtSubs[srtSubs.length - 1];
                 transSubs.push({
                     id: 'nuvio-ai-srt-' + (i + 1),
+                    player: playerLabel(sub, 'ai', 'srt', i + 1),
                     url: baseUrl + streamPathSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams + srcParam(sub),
                     lang: 'ara',
                     title: 'Nuvio AI SRT ' + (i + 1) + ' (Sync ' + String.fromCharCode(65 + i) + ')'
@@ -1367,6 +1405,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             for (let i = 0; i < maxAss; i++) {
                 transSubs.push({
                     id: 'nuvio-ai-ass-' + (i + 1),
+                    player: playerLabel(assOnly[i], 'ai', 'ass', i + 1),
                     url: baseUrl + streamPathAss + '?url=' + encodeURIComponent(assOnly[i].url) + '&track=' + (i + 7) + extraParams,
                     lang: 'ara',
                     title: 'Nuvio AI ASS ' + (i + 1) + ' (Sync ' + String.fromCharCode(65 + i) + ')'
@@ -1378,7 +1417,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const stored = [];
             for (const s of transSubs) {
                 if (!s || typeof s.url !== 'string' || !s.url.startsWith(urlPrefix + '/stream-')) { stored.length = 0; break; }
-                stored.push({ id: s.id, lang: s.lang, title: s.title, path: s.url.slice(urlPrefix.length) });
+                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, path: s.url.slice(urlPrefix.length) });
             }
             if (stored.length) {
                 db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, subs: stored })
@@ -1604,163 +1643,6 @@ app.all(['/stream-ara.srt', '/:config/stream-ara.srt'],
     streamRoute('srt', 'ARA-SRT', 'text/plain; charset=utf-8', handleCorrectionSrt, SRT_WAIT, SRT_WAIT_ALT));
 app.all(['/stream-ara.ass', '/:config/stream-ara.ass'],
     streamRoute('ass', 'ARA-ASS', 'text/x-ssa; charset=utf-8', handleCorrectionAss, ASS_WAIT, ASS_WAIT_ALT));
-
-const CHECK_GROUPS = [
-    { key: 'ara-srt', title: 'مصحّح SRT', hint: '', needKeys: true },
-    { key: 'ara-ass', title: 'مصحّح ASS', hint: '', needKeys: true },
-    { key: 'raw-srt', title: 'جاهزة SRT (بدون تصحيح)', hint: 'تنزل كما هي من الموقع', needKeys: false },
-    { key: 'raw-ass', title: 'جاهزة ASS (بدون تصحيح)', hint: 'تنزل كما هي من الموقع', needKeys: false },
-    { key: 'ai-srt', title: 'ترجمة ذكاء اصطناعي SRT', hint: 'ترجمة من لغة المصدر (يحتاج مفاتيحك)', needKeys: true },
-    { key: 'ai-ass', title: 'ترجمة ذكاء اصطناعي ASS', hint: 'ترجمة من لغة المصدر (يحتاج مفاتيحك)', needKeys: true },
-    { key: 'other', title: 'روابط أخرى', hint: '', needKeys: false }
-];
-const checkEsc = s => String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-const checkKeyOf = url => {
-    try {
-        const m = new URL(url).pathname.match(/\/stream-(ara|raw|ai)\.(srt|ass)$/i);
-        return m ? m[1].toLowerCase() + '-' + m[2].toLowerCase() : 'other';
-    } catch (e) { return 'other'; }
-};
-const checkTrackOf = url => {
-    try { return new URL(url).searchParams.get('track') || ''; } catch (e) { return ''; }
-};
-
-const titleCache = new Map();
-async function resolveMediaTitle(type, targetId, tmdbKey) {
-    const parts = String(targetId || '').split(':');
-    const imdbId = parts[0];
-    const season = parts.length >= 3 ? parts[1] : null;
-    const episode = parts.length >= 3 ? parts[2] : null;
-    if (!imdbId || !imdbId.startsWith('tt')) return type + ' / ' + targetId;
-    let baseTitle = titleCache.get(imdbId);
-    if (!baseTitle && tmdbKey) {
-        try {
-            const k = String(tmdbKey).trim();
-            const isBearer = k.length > 40 || k.startsWith('eyJ');
-            const url = 'https://api.themoviedb.org/3/find/' + encodeURIComponent(imdbId) + '?external_source=imdb_id' + (isBearer ? '' : '&api_key=' + encodeURIComponent(k));
-            const headers = isBearer ? { Authorization: 'Bearer ' + k } : {};
-            const r = await axios.get(url, { headers, timeout: 3500 });
-            const d = r.data || {};
-            const item = (d.movie_results && d.movie_results[0]) || (d.tv_results && d.tv_results[0]);
-            if (item && (item.title || item.name || item.original_title || item.original_name)) {
-                baseTitle = item.title || item.name || item.original_title || item.original_name;
-                titleCache.set(imdbId, baseTitle);
-            }
-        } catch (e) {}
-    }
-    if (!baseTitle) {
-        try {
-            const mType = (type === 'movie' && !season) ? 'movie' : 'series';
-            const r = await axios.get('https://v3-cinemeta.strem.io/meta/' + mType + '/' + encodeURIComponent(imdbId) + '.json', { timeout: 3500 });
-            if (r.data && r.data.meta && r.data.meta.name) {
-                baseTitle = r.data.meta.name;
-                titleCache.set(imdbId, baseTitle);
-            }
-        } catch (e) {}
-    }
-    if (!baseTitle) return type + ' / ' + targetId;
-    if (season && episode) {
-        return baseTitle + ' — الموسم ' + season + ' الحلقة ' + episode;
-    }
-    return baseTitle;
-}
-
-function renderCheckPage(o) {
-    const groups = CHECK_GROUPS.map(g => ({ ...g, items: [] }));
-    const byKey = new Map(groups.map(g => [g.key, g]));
-    let total = 0;
-    for (const s of o.subs) {
-        if (!s || !/^https?:\/\//i.test(String(s.url || ''))) continue;
-        byKey.get(checkKeyOf(s.url)).items.push(s);
-        total++;
-    }
-    const sections = groups.filter(g => g.items.length).map(g => {
-        const rows = g.items.map(s => {
-            const t = checkEsc(s.title || s.id || 'بدون اسم');
-            const u = checkEsc(s.url);
-            const tr = checkTrackOf(s.url);
-            const meta = tr ? '<span class="meta">مسار ' + checkEsc(tr) + '</span>' : '';
-            if (g.needKeys && !o.hasKeys) {
-                return '<li class="it off"><span class="open">' + t + '</span>' + meta + '<span class="why">معطّل: افتح الصفحة من رابطك الطويل</span></li>';
-            }
-            return '<li class="it"><a class="open" href="' + u + '" target="_blank" rel="noopener">' + t + '</a>' + meta
-                + '<button type="button" class="cp" data-u="' + u + '">نسخ</button></li>';
-        }).join('');
-        return '<section><h2>' + checkEsc(g.title) + ' <small>(' + g.items.length + ')</small></h2>'
-            + (g.hint ? '<p class="hint">' + checkEsc(g.hint) + '</p>' : '') + '<ul>' + rows + '</ul></section>';
-    }).join('');
-    const warn = o.hasKeys ? '' : '<div class="box bad">⚠️ هذا الرابط ما فيه إعداداتك (مفاتيح Gemini)، فتعطّلت روابط المصحّح والذكاء الاصطناعي حتى لا تنخرب نتيجتها بذاكرة السيرفر. افتح الصفحة من رابطك الطويل: <code>رابط السيرفر/إعداداتك/check/' + checkEsc(o.type) + '/' + checkEsc(o.id) + '</code></div>';
-    const err = o.error ? '<div class="box bad">' + checkEsc(o.error) + '</div>' : '';
-    const empty = (!o.error && !total) ? '<div class="box">ما لگيت ترجمات لهذا العمل.</div>' : '';
-    const subHeader = o.displayTitle ? checkEsc(o.displayTitle) : (checkEsc(o.type) + ' / ' + checkEsc(o.id));
-    return '<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">'
-        + '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        + '<meta name="robots" content="noindex,nofollow"><title>فحص الترجمات</title>'
-        + '<style>'
-        + ':root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mut:#6b7280;--ln:#e3e6ea;--ac:#2563eb;--bad:#b91c1c;--badbg:#fee2e2}'
-        + '@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1f26;--tx:#e8eaed;--mut:#9aa3af;--ln:#2a313a;--ac:#60a5fa;--bad:#fca5a5;--badbg:#3b1d1d}}'
-        + '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:16px}'
-        + 'main{max-width:720px;margin:0 auto}h1{font-size:20px;margin:0 0 4px}h2{font-size:17px;margin:22px 0 2px}h2 small{color:var(--mut);font-weight:400}'
-        + '.sub{color:var(--mut);font-size:14px;direction:auto;text-align:right;word-break:break-word}.hint{color:var(--mut);font-size:13px;margin:0 0 8px}'
-        + '.box{background:var(--card);border:1px solid var(--ln);border-radius:10px;padding:12px 14px;margin:14px 0;font-size:14px}.box.bad{background:var(--badbg);color:var(--bad);border-color:var(--bad)}'
-        + 'code{direction:ltr;unicode-bidi:embed;word-break:break-all;font-size:12px}ul{list-style:none;margin:0;padding:0}'
-        + '.it{display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:var(--card);border:1px solid var(--ln);border-radius:10px;padding:10px 12px;margin:8px 0}'
-        + '.open{flex:1 1 100%;font-weight:600;direction:ltr;text-align:right;word-break:break-all;color:var(--ac);text-decoration:none}.it.off .open{color:var(--mut)}'
-        + '.meta{color:var(--mut);font-size:13px}.why{color:var(--bad);font-size:13px}'
-        + '.cp{margin-inline-start:auto;border:1px solid var(--ln);background:transparent;color:var(--tx);border-radius:8px;padding:6px 12px;font:inherit;font-size:14px}'
-        + 'a.lnk{color:var(--ac)}'
-        + '</style></head><body><main>'
-        + '<h1>فحص الترجمات</h1><div class="sub">' + subHeader + '</div>'
-        + warn + err
-        + '<div class="box"><a class="lnk" href="' + checkEsc(o.jsonUrl) + '" target="_blank" rel="noopener">عرض JSON الخام</a></div>'
-        + empty + sections
-        + '<script>document.addEventListener("click",function(e){var b=e.target.closest?e.target.closest("button.cp"):null;if(!b)return;var u=b.getAttribute("data-u");'
-        + 'var done=function(){var t=b.textContent;b.textContent="تم النسخ ✓";setTimeout(function(){b.textContent=t},1500)};'
-        + 'var fb=function(){var a=document.createElement("textarea");a.value=u;document.body.appendChild(a);a.select();try{document.execCommand("copy");done()}catch(x){}document.body.removeChild(a)};'
-        + 'if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(done,fb)}else{fb()}});</script>'
-        + '</main></body></html>';
-}
-
-app.get(['/check/:type/:reqId(*)', '/:config/check/:type/:reqId(*)'], async (req, res) => {
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    const rawConfig = req.params.config || '';
-    const cfg = parseConfig(rawConfig);
-    const type = String(req.params.type || '').replace(/[^a-zA-Z]/g, '') || 'series';
-    let targetId = String(req.params.reqId || '').split('/')[0];
-    if (targetId.endsWith('.json')) targetId = targetId.slice(0, -5);
-    targetId = targetId.replace(/[.\s]+$/, '');
-    if (!targetId) return res.status(400).send('<!DOCTYPE html><meta charset="utf-8"><p dir="rtl">اكتب معرّف العمل بعد check/' + checkEsc(type) + '/ مثل tt21097264:1:2</p>');
-    const proto = req.headers['x-forwarded-proto'] || 'https';
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
-    const subsPath = (rawConfig ? '/' + encodeURIComponent(rawConfig) : '') + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1';
-    let subs = [], error = '', displayTitle = '';
-    try {
-        const [r, resolvedTitle] = await Promise.all([
-            axios.get('http://127.0.0.1:' + PORT + subsPath, {
-                headers: { 'x-forwarded-host': host, 'x-forwarded-proto': proto },
-                timeout: 120000, validateStatus: () => true
-            }),
-            resolveMediaTitle(type, targetId, cfg.tmdbKey)
-        ]);
-        displayTitle = resolvedTitle;
-        let data = r.data;
-        if (typeof data === 'string') { try { data = JSON.parse(data); } catch (e) { data = null; } }
-        if (r.status === 200 && data && Array.isArray(data.subtitles)) subs = data.subtitles;
-        else error = 'رد السيرفر غير متوقع (' + r.status + ')';
-    } catch (e) {
-        error = 'تعذر جلب القائمة: ' + e.message;
-        displayTitle = await resolveMediaTitle(type, targetId, cfg.tmdbKey).catch(() => '');
-    }
-    res.send(renderCheckPage({
-        subs, error, type, id: targetId, displayTitle,
-        hasKeys: Array.isArray(cfg.keys) && cfg.keys.length > 0,
-        jsonUrl: proto + '://' + host + subsPath
-    }));
-});
 
 app.listen(PORT, () => {
     console.log('✅ Nuvio AI Subs Server is LIVE on port ' + PORT);

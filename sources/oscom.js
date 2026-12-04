@@ -146,7 +146,7 @@ async function getOsCom({ imdbId, season, episode, coverage }) {
                     url: 'https://' + DEFAULT_HOST + '/oscom/file/' + fileId,
                     format: isAss ? 'ass' : 'srt',
                     fileName: name || ('OS_Com_Ara_' + fileId),
-                    ...(coverage ? { uploader: a.uploader } : {}),
+                    uploader: a.uploader,
                     _source: 'opensubtitles.com',
                     _site: 'oscom',
                     _osFileId: fileId,

@@ -125,8 +125,8 @@ async function fetchApi({ key, imdbId, season, episode, isSeries, language, cove
       url: `${SUBSOURCE_BASE}/subtitles/${id}/download`,
       name: nameStr, language, hi: isHi(x, nameStr), route: 'api'
     });
+    item.uploader = x.uploader || x.uploadedBy || x.author;
     if (coverage) {
-      item.uploader = x.uploader || x.uploadedBy || x.author;
       item.coverageSeason = Number(movie.season);
     }
     out.push(item);

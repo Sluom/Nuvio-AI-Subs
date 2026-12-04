@@ -238,8 +238,8 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
       format: guessFormat(s, path),
       route: isRange ? 'official-range' : 'official'
     });
+    item.uploader = s.author || s.uploader;
     if (coverage) {
-      item.uploader = s.author || s.uploader;
       item.coverageSeason = Number(s.season);
     }
     (isRange ? rangeOut : out).push(item);
