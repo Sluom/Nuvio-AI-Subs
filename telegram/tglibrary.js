@@ -57,13 +57,16 @@ const packs = (() => {
     }).catch(() => {}).finally(() => { s.busy = false; expire(s); });
   }
 
-  async function start(chat, query) {
+  const episodePrompt = '📥 اكتب معرّف IMDb ثم الموسم والحلقة، مثلاً tt0306414:1:1';
+
+  async function start(chat, query, mode = 'pack') {
     const prev = sessions.get(chat);
     if (prev?.busy) return H.tg('sendMessage', { chat_id: chat, text: 'جاري تجهيز البكج الحالي.' });
     if (prev) { clearTimeout(prev.timer); await discard(prev); }
-    const s = { chat, input: true };
+    const s = { chat, mode, input: true };
     sessions.set(chat, s);
     expire(s);
+    if (mode === 'episode') return menu(s, episodePrompt);
     if (query) return input(chat, query);
     await menu(s, '📦 اكتب اسم المسلسل أو معرّف IMDb، مثلاً Naruto Shippuden أو tt0988824.');
   }
@@ -76,6 +79,16 @@ const packs = (() => {
   async function input(chat, text) {
     const s = sessions.get(chat);
     if (!s?.input || s.busy) return false;
+    if (s.mode === 'episode') {
+      const episode = H.parseRequest(text);
+      if (!episode?.season || !episode.episode) {
+        await H.tg('sendMessage', { chat_id: chat, text: episodePrompt });
+        return true;
+      }
+      s.input = false;
+      await H.onGetCmd(chat, episode.targetId);
+      return true;
+    }
     s.input = false;
     run(s, async () => {
       const q = text.trim();
@@ -94,6 +107,7 @@ const packs = (() => {
 
   async function callback(cq) {
     const chat = cq.message.chat.id;
+    if (cq.data === 'pk:episode') { await H.answerCb(cq); return start(chat, null, 'episode'); }
     if (cq.data === 'pk:start') { await H.answerCb(cq); return start(chat); }
     const [, token, n] = cq.data.split(':');
     const s = sessions.get(chat);
@@ -376,7 +390,7 @@ const downloads = (() => {
   const pack = packs;
   function init(h) {
     H = h || {};
-    pack.init({ ...H, trackKey, sendDoc, slugTitle });
+    pack.init({ ...H, trackKey, sendDoc, slugTitle, onGetCmd });
   }
 
   const gets = new Map();
@@ -496,7 +510,7 @@ const downloads = (() => {
             if (lq) ex = '/get ' + lq.imdb + (lq.season ? ' ' + lq.season + ' ' + lq.episode : '');
           } catch (e) {}
         }
-        await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'), { inline_keyboard: [[{ text: '📦 تحميل بكج مسلسل', callback_data: 'pk:start' }]] });
+        await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'), { inline_keyboard: [[{ text: '📦 تحميل بكج مسلسل', callback_data: 'pk:start' }], [{ text: '📥 تحميل حلقات', callback_data: 'pk:episode' }]] });
         return;
       }
       if (!rq.season && await H.getMeta(rq.imdb)) return pack.start(chatId, rq.imdb);
