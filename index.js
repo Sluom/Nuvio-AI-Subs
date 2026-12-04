@@ -975,20 +975,26 @@ function playerLabel(sub, kind, fmt, number, site, sourceId) {
     const by = sub.uploader;
     const uploader = typeof by === 'string' ? by : by?.username || by?.userName || by?.nickname || by?.name;
     const title = kind === 'raw' ? [id, uploader, nameOf(sub)].filter(Boolean).join(' · ') : id;
-    return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '' };
+    return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '', number };
 }
 
 // Older batch lists contain stream paths and pre-existing track names.
-function savedPlayerLabel(track) {
+function savedPlayerLabel(track, counts) {
     const url = new URL(track.url);
     const stream = /\/stream-(ara|raw)\.(srt|ass)$/.exec(url.pathname);
-    if (!stream) return {};
+    if (!stream) return track.player || {};
     const [, kind, fmt] = stream;
     const site = kind === 'raw' ? track.id.split('-')[0] : /^trans-(.+)-ara-/.exec(track.id)?.[1];
     if (!site) return {};
     const sub = { url: url.searchParams.get('url') };
     const rawKey = kind === 'raw' && track.id.slice(site.length + 1).replace(/-(srt|ass)(-\d+)?$/, '');
-    return playerLabel(sub, kind === 'ara' ? 'ar' : 'raw', fmt, url.searchParams.get('track'), site, rawKey);
+    const label = track.player || playerLabel(sub, kind === 'ara' ? 'ar' : 'raw', fmt, url.searchParams.get('track'), site, rawKey);
+    if (kind !== 'raw') return label;
+    const group = site + '-' + fmt;
+    const number = (counts.get(group) || 0) + 1;
+    counts.set(group, number);
+    const id = label.id.replace(/-\d+$/, '-' + number);
+    return { ...label, number, id, title: id + label.title.slice(label.id.length) };
 }
 
 function makeReadyNamer() {
@@ -1134,13 +1140,14 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     async function respond(body) {
         body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
             if (!bgQuality) {
-                const { id, title } = player || savedPlayerLabel(track);
+                const { id, title } = player || track;
                 return id ? { ...track, id, title } : track;
             }
             if (fromBot && req.query.download === '1' && player) {
                 const url = new URL(track.url);
                 const route = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(url.pathname);
                 if (route) {
+                    if (route[1] === 'raw') track.siteNumber = player.number;
                     track.site = player.site;
                     track.sourceId = player.sourceId;
                     if (route[1] !== 'raw') {
@@ -1187,7 +1194,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 if (!pinsMoved) {
                     finalTargetId = saved.finalTargetId || targetId;
                     console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                    return respond({ subtitles: saved.subs.map(s => ({ id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title, player: s.player })) });
+                    const counts = new Map();
+                    const subtitles = saved.subs.map(s => {
+                        const track = { id: s.id, url: urlPrefix + s.path, lang: s.lang, title: s.title, player: s.player };
+                        if (!bgQuality) track.player = savedPlayerLabel(track, counts);
+                        return track;
+                    });
+                    return respond({ subtitles });
                 }
                 console.log('[قائمة محفوظة ↻] ' + targetId + ' ⟵ التثبيت تغيّر بعد حفظها أو تعذر التحقق منه، بحث جديد (خلفية)');
             }
@@ -1343,7 +1356,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const readyName = readyNamer(sub, srcLabel, 'ass', siteIdx);
                 transSubs.push({
                     id: readyName,
-                    player: playerLabel(sub, 'raw', 'ass', i + 1, srcLabel),
+                    player: playerLabel(sub, 'raw', 'ass', siteIdx, srcLabel),
                     url: baseUrl + streamRawAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,
@@ -1361,7 +1374,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const readyName = readyNamer(sub, srcLabel, 'srt', siteIdx);
                 transSubs.push({
                     id: readyName,
-                    player: playerLabel(sub, 'raw', 'srt', i + 1, srcLabel),
+                    player: playerLabel(sub, 'raw', 'srt', siteIdx, srcLabel),
                     url: baseUrl + streamRawSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,

@@ -425,7 +425,7 @@ const downloads = (() => {
         if (!match) continue;
         const [, kind, ext] = match;
         const track = Number(u.searchParams.get('track'));
-        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || track : track;
+        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || track : sub.siteNumber || track;
         items.push({ kind, ext, track, number, site: sub.site, sourceId: sub.sourceId, id: sub.id,
           rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
           srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
