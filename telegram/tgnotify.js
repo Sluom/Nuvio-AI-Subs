@@ -1,5 +1,27 @@
 'use strict';
 
+const btnStyle = (() => {
+  let on = true;
+  const has = m => !!(m && Array.isArray(m.inline_keyboard) && m.inline_keyboard.some(r => Array.isArray(r) && r.some(b => b && b.style)));
+  const strip = m => (m && Array.isArray(m.inline_keyboard)
+    ? { ...m, inline_keyboard: m.inline_keyboard.map(r => (Array.isArray(r) ? r.map(b => { if (!b || !b.style) return b; const { style, ...rest } = b; return rest; }) : r)) }
+    : m);
+  return {
+    has,
+    strip,
+    prep: m => (on ? m : strip(m)),
+    disable: () => { if (on) { on = false; console.log('[أزرار] تيليغرام رفض ألوان الأزرار ⟵ عطّلتها وكملت بالأزرار العادية.'); } },
+    isOn: () => on
+  };
+})();
+const withStyle = (button, style) => ({ ...button, style });
+const STYLE_BY_PREFIX = { dl: 'primary', pn: 'primary', pu: 'success', rt: 'success', bq: 'success', pd: 'danger' };
+const styledByData = b => {
+  if (!b || b.style || typeof b.callback_data !== 'string') return b;
+  const s = STYLE_BY_PREFIX[b.callback_data.split(':')[0]];
+  return s ? withStyle(b, s) : b;
+};
+
 const notify = (() => {
   const axios = require('axios');
 
@@ -33,15 +55,52 @@ const notify = (() => {
     return out;
   }
 
+  const resultListeners = new Set();
+  function onResult(fn) {
+    if (typeof fn !== 'function') return () => {};
+    resultListeners.add(fn);
+    return () => resultListeners.delete(fn);
+  }
+  function emitResult(r) {
+    for (const fn of [...resultListeners]) { try { fn(r); } catch (e) {} }
+  }
+
+  const API_ERR_KEEP_MS = 24 * 3600 * 1000;
+  const API_ERR_MAX = 3000;
+  const apiErrs = [];
+  function apiError(status, model) {
+    const now = Date.now();
+    apiErrs.push({ t: now, s: Number(status) || 0, m: model ? String(model).slice(0, 40) : '' });
+    if (apiErrs.length > API_ERR_MAX) apiErrs.splice(0, apiErrs.length - API_ERR_MAX);
+    while (apiErrs.length && now - apiErrs[0].t > API_ERR_KEEP_MS) apiErrs.shift();
+  }
+  function apiErrorsBetween(t0, t1) {
+    const out = { overload: 0, quota: 0, other: 0 };
+    for (const e of apiErrs) {
+      if (e.t < t0 || e.t > t1) continue;
+      if (e.s === 503 || e.s === 500 || e.s === 502) out.overload++;
+      else if (e.s === 429) out.quota++;
+      else out.other++;
+    }
+    return out;
+  }
+
   async function sendOne(text, markup, entities, silent) {
     try {
       const body = String(text).slice(0, 3500);
       const ents = Array.isArray(entities) ? entities.filter(e => e && e.offset >= 0 && e.length > 0 && e.offset + e.length <= body.length) : [];
-      await axios.post(
+      const post = mk => axios.post(
         'https://api.telegram.org/bot' + TG_TOKEN + '/sendMessage',
-        { chat_id: TG_CHAT, text: body, disable_web_page_preview: true, ...(silent ? { disable_notification: true } : {}), ...(markup ? { reply_markup: markup } : {}), ...(ents.length ? { entities: ents } : {}) },
+        { chat_id: TG_CHAT, text: body, disable_web_page_preview: true, ...(silent ? { disable_notification: true } : {}), ...(mk ? { reply_markup: mk } : {}), ...(ents.length ? { entities: ents } : {}) },
         { timeout: 8000 }
       );
+      try {
+        await post(btnStyle.prep(markup));
+      } catch (e) {
+        if (!(e && e.response && e.response.status === 400 && btnStyle.isOn() && btnStyle.has(markup))) throw e;
+        await post(btnStyle.strip(markup));
+        btnStyle.disable();
+      }
     } catch (e) {
       const now = Date.now();
       if (now - lastErrLogAt < ERR_LOG_GAP_MS) return;
@@ -459,13 +518,13 @@ const notify = (() => {
     const slot = ev.label === 'ARA-ASS' ? 'a' : ev.label === 'ARA-SRT' ? 's' : '';
     if (retryKinds && slot && ev.targetId && ev.trackNum && /^\d+$/.test(String(ev.trackNum))) {
       const cb = k => 'rt:' + k + ':' + slot + ':' + ev.trackNum + ':' + ev.targetId;
-      const row = retryKinds.map(k => ({ text: ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة', callback_data: cb(k) }));
+      const row = retryKinds.map(k => withStyle({ text: ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة', callback_data: cb(k) }, 'success'));
       if (row.every(b => Buffer.byteLength(b.callback_data) <= 64)) markup = { inline_keyboard: [row] };
     }
     if (ev.kind === 'done' && slot && ev.targetId && /^\d+$/.test(String(ev.trackNum))) {
       const dl = 'dl:' + slot + ':' + ev.trackNum + ':' + ev.targetId;
       if (Buffer.byteLength(dl) <= 64) {
-        const rows = [[{ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }]];
+        const rows = [[withStyle({ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }, 'primary')]];
         if (pinSt.state === 'none' || pinSt.state === 'on') {
           const button = pins.noticeButton(slot, ev.trackNum, ev.targetId, pinSt.pin, pinSt.retry);
           if (Buffer.byteLength(button.callback_data) <= 64) rows.push([button]);
@@ -479,6 +538,18 @@ const notify = (() => {
       ents = codeEntities(lines, [{ mark: '🎬', needle: workId }, { mark: '📦', needle: sp >= 0 ? src.slice(sp + 1) : '' }]);
     } else {
       ents = codeEntities(lines, [{ mark: '🎬', needle: shownId }]);
+    }
+    if (pinSlot && ev.targetId) {
+      emitResult({
+        targetId: idStr, altId: ep.alt && ep.alt.id ? String(ep.alt.id) : '', label: ev.label, trackNum: Number(ev.trackNum) || 0,
+        kind: ev.kind === 'done' || ev.kind === 'partial' || ev.kind === 'failed' ? ev.kind : 'error',
+        pin: pinSt.state, pinRetry: !!pinSt.retry, at: Number(pinSt.at) || 0,
+        secs, doneBy: doneBy || '', missing: Number(ev.missing) || 0, total: Number(ev.total) || 0, rounds: Number(ev.rounds) || 0,
+        allFailed: ev.kind === 'partial' && !!(ev.failInfo && ev.failInfo.all),
+        pinInfo: pinSt.pin ? { site: String(pinSt.pin.site || ''), pack: String(pinSt.pin.pack || pinSt.pin.name || ''), track: Number(pinSt.pin.track) || 0 } : null,
+        error: ev.kind === 'done' || ev.kind === 'partial' || ev.kind === 'failed' ? '' : scrub(ev.error).slice(0, 80),
+        isPrefetch: !!ev.isPrefetch, ts: Date.now()
+      });
     }
     enqueue(lines.join('\n'), markup, ents, !loud);
   }
@@ -746,7 +817,7 @@ const notify = (() => {
     console.log('[إشعار] تيليغرام غير مفعّل (أحد المتغيرين غير موجود) ⟵ أكتفي بسطر الملخص في اللوغ.');
   }
 
-  return { trackEvent, modelEvent, mistralKeyEvent, sourcesEvent, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };
+  return { trackEvent, modelEvent, mistralKeyEvent, sourcesEvent, onResult, apiError, apiErrorsBetween, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };
 })();
 
 const pins = (() => {
@@ -777,9 +848,9 @@ const pins = (() => {
   function noticeButton(slot, track, targetId, pin, retry) {
     const tail = [slot, track, targetId];
     return pin
-      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''),
+      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: 'success',
           callback_data: ['pu', ...tail, pin.track, srcpins.tokenOf(pin)].join(':') }
-      : { text: '📌 ثبّت هذا المصدر', callback_data: ['pn', ...tail].join(':') };
+      : { text: '📌 ثبّت هذا المصدر', style: 'primary', callback_data: ['pn', ...tail].join(':') };
   }
 
   function pinCmd(text) {
@@ -812,7 +883,7 @@ const pins = (() => {
       lines.push(rtl('   ' + latin(kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
       if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
       const short = String(x.pin.title || x.imdb).slice(0, 14);
-      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', callback_data: deleteData(x.imdb, x.pin, 'l') });
+      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: 'danger', callback_data: deleteData(x.imdb, x.pin, 'l') });
     });
     if (flat.length > shown.length) lines.push('', rtl('+' + (flat.length - shown.length) + ' تثبيت آخر ما انعرض'));
     const kb = [];
@@ -839,7 +910,7 @@ const pins = (() => {
     if (!Array.isArray(kb) || !cq.message.chat) return;
     const button = noticeButton(slot, track, targetId, pin);
     if (Buffer.byteLength(button.callback_data) > 64) return;
-    const next = kb.map(row => row.map(item => item.callback_data === cq.data ? button : item));
+    const next = kb.map(row => row.map(item => (item.callback_data === cq.data ? button : styledByData(item))));
     await H.tg('editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: next } }).catch(() => {});
   }
 
@@ -888,7 +959,7 @@ const pins = (() => {
       chat_id: chatId,
       text: lines.join('\n'),
       disable_web_page_preview: true,
-      reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', callback_data: deleteData(imdb, res.pin, 'c') }]] }
+      reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', style: 'danger', callback_data: deleteData(imdb, res.pin, 'c') }]] }
     }).catch(() => {});
   }
 
@@ -1593,4 +1664,4 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   return { askBest, showBestTracks, onBestTitle, onBestCallback, cancelInput, current: () => activeBest(bestSession?.token) };
 }
 
-module.exports = { notify, pins, simkl, createBestMenu };
+module.exports = { notify, pins, simkl, createBestMenu, btnStyle, withStyle, styledByData };

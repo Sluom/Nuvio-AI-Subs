@@ -114,6 +114,9 @@ async function acquireKey(keysArray, maxWaitMs = Infinity) {
     }
   }
 }
+function noteApiError(status, model) {
+  try { require('../telegram/tgnotify').notify.apiError(status, model); } catch (e) {}
+}
 function cooldownForStatus(status) {
   if (status === 503 || status === 500 || status === 502) return 3000 + Math.random() * 2000;
   if (status === 429) return 60000;
@@ -453,6 +456,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
       console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
+      noteApiError(status, cleanModel);
       if (status === 429 && stopOn429) return { status: 'rate_limited', text: '' };
       if (attempt < attempts - 1) await delay(1000 + Math.random() * 1000);
     }
@@ -546,6 +550,7 @@ ${JSON.stringify(items)}`;
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
       console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
+      noteApiError(status, cleanModel);
       if (attempt < 3) {
         const backoffDelay = 2000 + (Math.random() * 2000);
         await delay(backoffDelay);

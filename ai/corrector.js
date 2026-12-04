@@ -820,7 +820,8 @@ ${JSON.stringify(items)}`;
       }
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
-      console.log(`[تبريد طارئ - مصحح] (${shortModel(cleanModel)}) ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s`);
+      console.log(`[تبريد طارئ - مصحح] (${shortModel(cleanModel)}) ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
+      try { require('../telegram/tgnotify').notify.apiError(status, shortModel(cleanModel)); } catch (e) {}
       if (hook && hook.onFail) hook.onFail();
       if (attempt < 3) await delay(2000 + (Math.random() * 2000));
     }
