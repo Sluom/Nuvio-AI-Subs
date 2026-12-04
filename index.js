@@ -968,14 +968,17 @@ const PLAYER_SITES = {
 function playerLabel(sub, kind, fmt, number, site, sourceId) {
     const provider = getSourceLabel(site || sub._site || sub._source || 'opensubtitles');
     const key = sourceId || sub.playerSourceId || readyIdOf(sub) || /\/file\/(\d+)/i.exec(sub.url || '')?.[1];
+    const lang = String(sub.lang || '').trim().toLowerCase().split(/[-_]/)[0];
+    const languageCodes = { he: 'heb', iw: 'heb', hebrew: 'heb', en: 'eng', english: 'eng', hi: 'hin' };
+    const sourceLang = kind === 'ai' ? languageCodes[lang] || (/^[a-z]{2,3}$/.test(lang) ? lang : '') : '';
     const id = [
         kind === 'raw' ? '' : 'trans', PLAYER_SITES[provider] || provider,
-        kind === 'raw' ? '' : kind, key, fmt, number
+        kind === 'raw' ? '' : sourceLang || kind, key, fmt, number
     ].filter(Boolean).join('-');
     const by = sub.uploader;
     const uploader = typeof by === 'string' ? by : by?.username || by?.userName || by?.nickname || by?.name;
     const title = kind === 'raw' ? [id, uploader, nameOf(sub)].filter(Boolean).join(' · ') : id;
-    return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '', number };
+    return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '', sourceLang, number };
 }
 
 // Older batch lists contain stream paths and pre-existing track names.
@@ -1150,6 +1153,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (route[1] === 'raw') track.siteNumber = player.number;
                     track.site = player.site;
                     track.sourceId = player.sourceId;
+                    if (player.sourceLang) track.sourceLang = player.sourceLang;
                     if (route[1] !== 'raw') {
                         const label = (route[1] === 'ara' ? 'ARA-' : '') + route[2].toUpperCase();
                         try {

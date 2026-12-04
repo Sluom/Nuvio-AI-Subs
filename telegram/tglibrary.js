@@ -426,7 +426,7 @@ const downloads = (() => {
         const [, kind, ext] = match;
         const track = Number(u.searchParams.get('track'));
         const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || track : sub.siteNumber || track;
-        items.push({ kind, ext, track, number, site: sub.site, sourceId: sub.sourceId, id: sub.id,
+        items.push({ kind, ext, track, number, site: sub.site, sourceLang: sub.sourceLang, sourceId: sub.sourceId, id: sub.id,
           rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
           srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
       } catch {}
@@ -450,7 +450,7 @@ const downloads = (() => {
       g.items.forEach((it, i) => {
         if (it.kind + '-' + it.ext !== key) return;
         const status = it.kind === 'raw' ? (it.site === 'wyzie' ? ' 🔗' : '') : (it.ready ? ' ✅' : ' ⌛');
-        buttons.push([{ text: it.number + '.' + [it.site, it.sourceId].filter(Boolean).join('-') + status,
+        buttons.push([{ text: it.number + '.' + [it.site, it.sourceLang, it.sourceId].filter(Boolean).join('-') + status,
           callback_data: 'gt:' + h + ':' + i }]);
       });
       if (buttons.length) rows.push([{ text: title, callback_data: 'gt:' + h + ':' + NOOP }], ...buttons);
