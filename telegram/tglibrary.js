@@ -417,68 +417,43 @@ const downloads = (() => {
   }
 
   function classify(subs) {
-    const out = { 'trans-srt': [], 'trans-ass': [], 'raw-srt': [], 'raw-ass': [] };
-    for (const s of subs || []) {
+    const items = [];
+    for (const sub of subs || []) {
       try {
-        const u = new URL(s.url);
-        const id = String(s.id || '');
-        let m = /^trans-(.+)-ara-(srt|ass)-\d+$/.exec(id);
-        let kind = 'trans';
-        if (!m || !/\/stream-ara\.(srt|ass)$/i.test(u.pathname)) {
-          const rp = /\/stream-raw\.(srt|ass)$/i.exec(u.pathname);
-          if (!rp) continue;
-          const old = /^nuvio-(?:srt|ass)-(.+)-ara-\d+$/.exec(id);
-          const cur = /^(?!trans-|nuvio-)([a-z0-9.]+)-[a-z0-9.-]+-(?:srt|ass)(?:-\d+)?$/.exec(id);
-          const rawSite = old ? old[1] : (cur ? cur[1] : '');
-          if (!rawSite) continue;
-          kind = 'raw';
-          m = [id, rawSite, rp[1].toLowerCase()];
-        }
-        const site = m[1];
-        const ext = m[2];
-        out[kind + '-' + ext].push({
-          kind, ext, site, id,
-          track: +(u.searchParams.get('track') || 0) || 0,
-          rel: String(s.rel || '').trim(),
-          srcUrl: kind === 'raw' ? String(u.searchParams.get('url') || '') : '',
-          path: u.pathname + u.search,
-          ready: kind === 'raw'
-        });
-      } catch (e) {}
+        const u = new URL(sub.url);
+        const match = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(u.pathname);
+        if (!match) continue;
+        const [, kind, ext] = match;
+        const track = Number(u.searchParams.get('track'));
+        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || track : track;
+        items.push({ kind, ext, track, number, site: sub.site, sourceId: sub.sourceId, id: sub.id,
+          rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
+          srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
+      } catch {}
     }
-    return ['trans-srt', 'trans-ass', 'raw-srt', 'raw-ass'].reduce((a, k) => a.concat(out[k]), []);
-  }
-
-  async function isReady(it, ids) {
-    const label = it.ext === 'ass' ? 'ARA-ASS' : 'ARA-SRT';
-    for (const id of ids) {
-      try {
-        const doc = await H.withTimeout(db.loadDoc('job', trackKey(label, id, it.track)), STEP_TIMEOUT_MS);
-        if (doc && doc.content) return true;
-      } catch (e) {}
-    }
-    return false;
+    return items;
   }
 
   const GROUPS = {
-    'trans-srt': '— مصحّح SRT —',
-    'trans-ass': '— مصحّح ASS —',
+    'ara-srt': 'مصحّح-ara-srt',
+    'ara-ass': 'مصحّح-ara-ass',
+    'ai-srt': 'مصحّح-ai-srt',
+    'ai-ass': 'مصحّح-ai-ass',
     'raw-srt': '— جاهز SRT (بدون تصحيح) —',
     'raw-ass': '— جاهز ASS (بدون تصحيح) —'
   };
 
   function keyboardOf(h, g) {
     const rows = [];
-    for (const gk of ['trans-srt', 'trans-ass', 'raw-srt', 'raw-ass']) {
-      const idx = g.items.map((it, i) => ({ it, i })).filter(x => x.it.kind + '-' + x.it.ext === gk);
-      if (!idx.length) continue;
-      rows.push([{ text: GROUPS[gk], callback_data: 'gt:' + h + ':' + NOOP }]);
-      const btns = idx.map(({ it, i }) => ({
-        text: it.track + ' · ' + it.site + (it.kind === 'trans' ? (it.ready ? ' ✅' : ' ⏳') : (it.site === 'wyzie' ? ' 🔗' : '')),
-        callback_data: 'gt:' + h + ':' + i
-      }));
-      const n = idx[0].it.kind === 'trans' ? 2 : 3;
-      for (let k = 0; k < btns.length; k += n) rows.push(btns.slice(k, k + n));
+    for (const [key, title] of Object.entries(GROUPS)) {
+      const buttons = [];
+      g.items.forEach((it, i) => {
+        if (it.kind + '-' + it.ext !== key) return;
+        const status = it.kind === 'raw' ? (it.site === 'wyzie' ? ' 🔗' : '') : (it.ready ? ' ✅' : ' ⌛');
+        buttons.push([{ text: it.number + '.' + [it.site, it.sourceId].filter(Boolean).join('-') + status,
+          callback_data: 'gt:' + h + ':' + i }]);
+      });
+      if (buttons.length) rows.push([{ text: title, callback_data: 'gt:' + h + ':' + NOOP }], ...buttons);
     }
     return { inline_keyboard: rows };
   }
@@ -486,7 +461,7 @@ const downloads = (() => {
   async function fetchList(type, targetId) {
     const ctx = H.getCtx();
     const path = (ctx.rawConfig ? '/' + encodeURIComponent(ctx.rawConfig) : '')
-      + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1';
+      + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1&download=1';
     const r = await axios.get('http://127.0.0.1:' + PORT + path, {
       headers: { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto || 'https' },
       timeout: LIST_TIMEOUT_MS, validateStatus: () => true
@@ -547,12 +522,11 @@ const downloads = (() => {
       if (!subs) { await finish(head.concat(rtl('⚠️ تعذر جلب القائمة، جرّب بعد شوي.')).join('\n')); return; }
       const items = classify(subs);
       if (!items.length) { await finish(head.concat(rtl('ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
-      await Promise.all(items.filter(it => it.kind === 'trans').map(async it => { it.ready = await isReady(it, ids); }));
       const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
       const g = { targetId: rq.targetId, title, slug: slugTitle(title, rq.imdb), items, ids };
       gets.set(h, g);
       while (gets.size > MAX_GETS) gets.delete(gets.keys().next().value);
-      head.push(rtl('✅ جاهز للتحميل   ⏳ ما انصحّح (الضغطة تبدأ التصحيح)   🔗 رابط'));
+      head.push(rtl('✅ جاهز للتحميل   ⌛ يحتاج تجهيز (الضغطة تبدأ التجهيز)   🔗 رابط'));
       await finish(head.join('\n'), keyboardOf(h, g));
     } catch (e) {
       H.logErr('خطأ بأمر /get', e);
@@ -590,14 +564,14 @@ const downloads = (() => {
     if (!H.getCtx()) await H.loadCtx();
     const ctx = H.getCtx();
     if (!ctx) { await H.answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
-    const tag = it.ext.toUpperCase() + ' تراك ' + it.track;
+    const tag = it.ext.toUpperCase() + ' تراك ' + it.number;
     try {
       const res = await axios.get('http://127.0.0.1:' + PORT + it.path + (it.kind === 'raw' ? '&prefetch=1' : '&nopf=1'), {
         headers: { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto || 'https' },
         timeout: FILE_TIMEOUT_MS, validateStatus: () => true, responseType: 'arraybuffer', maxRedirects: 0
       });
       const fname = dispName(res);
-      if (it.kind === 'trans') {
+      if (it.kind !== 'raw') {
         if (/^Trans-Track/i.test(fname) && res.status === 200) {
           await deliver(cq, chatId, g, it, Buffer.from(res.data));
           if (!it.ready) {
@@ -611,7 +585,7 @@ const downloads = (() => {
           return;
         }
         console.log('[طلب يدوي] ' + g.targetId + ' ' + tag + ': بدأ التجهيز (من /get)');
-        await H.answerCb(cq, 'بدأ تصحيح ' + tag + ' ⏳');
+        await H.answerCb(cq, (it.kind === 'ai' ? 'بدأت ترجمة ' : 'بدأ تصحيح ') + tag + ' ⌛');
         return;
       }
       if (res.status === 200 && res.data && res.data.length) {

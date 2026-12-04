@@ -975,7 +975,7 @@ function playerLabel(sub, kind, fmt, number, site, sourceId) {
     const by = sub.uploader;
     const uploader = typeof by === 'string' ? by : by?.username || by?.userName || by?.nickname || by?.name;
     const title = kind === 'raw' ? [id, uploader, nameOf(sub)].filter(Boolean).join(' · ') : id;
-    return { id, title };
+    return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '' };
 }
 
 // Older batch lists contain stream paths and pre-existing track names.
@@ -1132,8 +1132,35 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     const baseUrl = getBaseUrl(req);
     let finalTargetId = targetId;
     async function respond(body) {
-        body.subtitles = body.subtitles.map(({ player, ...track }) =>
-            bgQuality ? track : { ...track, ...(player || savedPlayerLabel(track)) });
+        body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
+            if (!bgQuality) {
+                const { id, title } = player || savedPlayerLabel(track);
+                return id ? { ...track, id, title } : track;
+            }
+            if (fromBot && req.query.download === '1' && player) {
+                const url = new URL(track.url);
+                const route = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(url.pathname);
+                if (route) {
+                    track.site = player.site;
+                    track.sourceId = player.sourceId;
+                    if (route[1] !== 'raw') {
+                        const label = (route[1] === 'ara' ? 'ARA-' : '') + route[2].toUpperCase();
+                        try {
+                            const keys = streamCacheKeys(label, url.searchParams.get('id'), subtitleUrl(url.searchParams.get('url')).href,
+                                url.searchParams.get('track'), url.searchParams.get('src'));
+                            const cached = translationCache[keys.primaryCacheKey] || translationCache[keys.legacyUrlCacheKey];
+                            track.ready = cached ? cached.status === 'done' : false;
+                            if (!cached) {
+                                for (const key of new Set(Object.values(keys))) {
+                                    if ((await db.loadDoc('job', key))?.content) { track.ready = true; break; }
+                                }
+                            }
+                        } catch { track.ready = false; }
+                    }
+                }
+            }
+            return track;
+        }));
         if (req.shortId && !bgQuality) {
             res.set('Cache-Control','private, no-store');
             try {
@@ -1528,6 +1555,18 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     }
 };
 
+function streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang) {
+    const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
+    const isPinnedCorrector = isCorrector && targetId;
+    const srcCacheTag = /^(he|hi)$/.test(srcLang) ? '_' + srcLang + 'v2' : '';
+    const revTag = isCorrector ? '_' + CORRECTOR_REV + TRACKS_TAG : '';
+    const primaryCacheKey = (isPinnedCorrector
+        ? [label, targetId, 'track' + trackNum].join('_')
+        : [label, targetId, targetUrl].join('_') + srcCacheTag) + revTag;
+    const legacyUrlCacheKey = [label, targetId, targetUrl].join('_') + srcCacheTag + revTag;
+    return { primaryCacheKey, legacyUrlCacheKey };
+}
+
 const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async (req, res) => {
     if (req.method === 'OPTIONS') return res.sendStatus(200);
     let targetUrl;
@@ -1541,12 +1580,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
     const isPinnedCorrector = isCorrector && targetId;
-    const srcCacheTag = srcLang ? '_' + srcLang + 'v2' : '';
-    const revTag = isCorrector ? '_' + CORRECTOR_REV + TRACKS_TAG : '';
-    const primaryCacheKey = (isPinnedCorrector
-        ? [label, targetId, 'track' + trackNum].join('_')
-        : [label, targetId, targetUrl].join('_') + srcCacheTag) + revTag;
-    const legacyUrlCacheKey = [label, targetId, targetUrl].join('_') + srcCacheTag + revTag;
+    const { primaryCacheKey, legacyUrlCacheKey } = streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang);
     let cached = translationCache[primaryCacheKey] || translationCache[legacyUrlCacheKey];
     if (cached?.retryAfter && Date.now() >= cached.retryAfter) {
         delete translationCache[primaryCacheKey];
