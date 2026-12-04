@@ -1271,10 +1271,31 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
 const ASS_DLG_RE = /^(Dialogue:\s*[^,]*,[^,]*,[^,]*,(?:[^,]*,){6})(.*)$/i;
 const ASS_RTL_MARKS = true;
 const RLM = '\u200F';
+// ASS overrides and direction marks are invisible when identifying a line's first character.
+function fixAssLeadingBang(line) {
+  if (!line.includes('!') || DRAWING_RE.test(line)) return line;
+  const lead = /^((?:\{[^}]*\}|<[^>]*>|[\s\u200e\u200f\u061c])*)(!+)[ \t]*/.exec(line);
+  if (!lead) return line;
+  const rest = line.slice(lead[0].length);
+  const visible = rest.replace(TAG_RE, '').replace(/[\u200e\u200f\u061c]/g, '').trim();
+  if (!HAS_ARABIC.test(visible) || !/^[-–—\s"'«(]*\p{Script=Arabic}/u.test(visible)) return line;
+  if (/[.!?؟…:،؛]["'”»)\]]*$/.test(visible)) return lead[1] + rest;
+  const suffix = rest.match(/(?:\{[^}]*\}|<[^>]*>|[\s\u200e\u200f\u061c])*$/)[0];
+  return lead[1] + rest.slice(0, rest.length - suffix.length) + lead[2] + suffix;
+}
+
+function fixStoredAssPunctuation(content) {
+  return content.replace(/^Dialogue:[^\r\n]*/gim, event => {
+    const match = ASS_DLG_RE.exec(event);
+    if (!match || !match[2].includes('!') || DRAWING_RE.test(match[2])) return event;
+    return match[1] + match[2].split(/(\\[Nn])/).map(fixAssLeadingBang).join('');
+  });
+}
 function addRlm(text) {
   if (!ASS_RTL_MARKS) return text;
   return String(text).split(/(\\N|\\n|\r?\n)/).map((p, i) => {
     if (i % 2 || !p.trim()) return p;
+    p = fixAssLeadingBang(p);
     const lead = p.match(LEAD_TAGS)[0];
     const rest = p.slice(lead.length);
     const tail = rest.match(TAIL_TAGS)[0];
@@ -1415,6 +1436,7 @@ async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, ta
   return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
 module.exports = {
+  fixStoredAssPunctuation,
   handleCorrectionSrt,
   handleCorrectionAss,
   CORRECTOR_REV,

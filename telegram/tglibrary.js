@@ -1,4 +1,5 @@
 'use strict';
+const { fixStoredAssPunctuation } = require('../ai/corrector');
 
 const packs = (() => {
   const crypto = require('node:crypto');
@@ -283,7 +284,7 @@ const packs = (() => {
       for (const item of s.stored) {
         const doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',item.key);
         if (!doc?.content) { failed++; continue; }
-        await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(doc.content));
+        await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(!item.external && item.ext === 'ass' ? fixStoredAssPunctuation(doc.content) : doc.content));
         fromDb.add(item.ep.abs);
       }
     }
@@ -641,7 +642,7 @@ const downloads = (() => {
     try {
       const doc = await H.withTimeout(db.loadDoc('job', trackKey(label, targetId, track)), STEP_TIMEOUT_MS);
       if (!doc || !doc.content) { await H.answerCb(cq, 'هذا التراك غير محفوظ (انمسح أو ما اكتمل)'); return; }
-      const buf = Buffer.from(String(doc.content), 'utf8');
+      const buf = Buffer.from(ext === 'ass' ? fixStoredAssPunctuation(doc.content) : String(doc.content), 'utf8');
       if (buf.length > MAX_FILE_BYTES) { await H.answerCb(cq, 'الملف كبير جداً'); return; }
       let site = '';
       let rel = '';

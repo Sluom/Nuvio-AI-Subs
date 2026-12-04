@@ -8,7 +8,7 @@ const { getHebHindiSubs } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
 const { setWyzieKey } = require('./sources/wyzie');
-const { handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
+const { fixStoredAssPunctuation, handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
 const {
     cancelNextEpisodePrefetch,
     scheduleNextEpisodePrefetch,
@@ -1577,7 +1577,8 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         });
     }
     if (isReady) {
-        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, cached.content);
+        const content = label === 'ARA-ASS' ? fixStoredAssPunctuation(cached.content) : cached.content;
+        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, content);
     }
     if (altWaitBody && cached && cached.status === 'pending' && cached.phase === 'alt') {
         return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, altWaitBody);
