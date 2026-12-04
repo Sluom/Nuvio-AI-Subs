@@ -95,9 +95,10 @@ async function getHebHindiSubs(a) {
 }
 
 async function collect(a, want, out) {
+  let limit;
   const take = list => {
     for (const s of list) {
-      if (out.length >= want) return;
+      if (out.length >= limit) return;
       if (!out.some(o => o.url === s.url)) out.push(s);
     }
   };
@@ -106,12 +107,13 @@ async function collect(a, want, out) {
     return [];
   });
   for (const code of ['he', 'hi']) {
-    if (out.length >= want) break;
+    limit = code === 'he' ? Math.min(2, want) : want;
+    if (out.length >= limit) continue;
     const parts = [];
     const fromOs = stageOs(a.osList, code);
     parts.push('OpenSubtitles v3=' + fromOs.length);
     take(fromOs);
-    if (out.length < want) {
+    if (out.length < limit) {
       const addons = await Promise.all(
         ADDONS.map(([name, base]) => safe(name, stageAddon(base, a.type, a.targetId, code, name.toLowerCase())))
       );
@@ -119,7 +121,7 @@ async function collect(a, want, out) {
     } else {
       ADDONS.forEach(([name]) => parts.push(name + '=-'));
     }
-    if (out.length < want) {
+    if (out.length < limit) {
       const keyed = await Promise.all([
         safe('SubDL', stageSubdl(a, code)),
         safe('Subsource', stageSubsource(a, code))

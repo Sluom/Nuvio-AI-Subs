@@ -1322,9 +1322,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey,
             want: WANTED_TRACKS
         }).catch(() => []);
+        const hebrewSubs = priSubs.filter(sub => srcOf(sub) === 'he');
         let extClean = [], extHi = [], subdlSubs = [], subsourceSubs = [], extFetched = false;
         const skipForeignExt = hasReadyArabic && !showAiAlways();
-        if (!skipForeignExt && priSubs.length < WANTED_TRACKS && osClean.length < WANTED_TRACKS) {
+        if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS) {
             extFetched = true;
             [subdlSubs, subsourceSubs] = await Promise.all([
                 getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey }).catch(() => []),
@@ -1338,7 +1339,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             extClean = extSubs.filter(s => !s.hearingImpaired).sort(byEng);
             extHi = extSubs.filter(s => s.hearingImpaired).sort(byEng);
         }
-        const srtSubs = [...priSubs, ...[...osClean, ...extClean, ...osHi, ...extHi].filter(s => !isHeHi(s))];
+        const foreignSubs = [...osClean, ...extClean, ...osHi, ...extHi].filter(s => !isHeHi(s)).sort(byEng);
+        const srtSubs = [...hebrewSubs, ...foreignSubs, ...priSubs.filter(sub => srcOf(sub) === 'hi')].slice(0, WANTED_TRACKS);
         const transSubs = [];
         const streamRawSrt = configParam ? '/' + configParam + '/stream-raw.srt' : '/stream-raw.srt';
         const streamRawAss = configParam ? '/' + configParam + '/stream-raw.ass' : '/stream-raw.ass';
@@ -1433,8 +1435,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }
         const hasArabic = !showAiAlways() && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
         if (!hasArabic && srtSubs.length > 0) {
-            for (let i = 0; i < WANTED_TRACKS; i++) {
-                const sub = srtSubs[i] || srtSubs[srtSubs.length - 1];
+            for (let i = 0; i < srtSubs.length; i++) {
+                const sub = srtSubs[i];
                 transSubs.push({
                     id: 'nuvio-ai-srt-' + (i + 1),
                     player: playerLabel(sub, 'ai', 'srt', i + 1),
