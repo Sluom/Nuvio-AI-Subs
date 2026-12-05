@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl } } = require('./ai/ai');
+const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText } } = require('./ai/ai');
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs } = require('./sources/hebHindi');
@@ -173,6 +173,20 @@ function raceMs(promise, ms) {
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+function aiSlotKey(id, ext, config) {
+    const hash = crypto.createHash('sha256').update(JSON.stringify([config.subdlKey || '', config.subsourceKey || '', config.oscomKey || '', config.wyzieKey || ''])).digest('hex').slice(0, 24);
+    return 'ai-slots:' + id + ':' + ext + ':' + hash;
+}
+
+const aiSlots = require('./core/ai-slots').createAiSlots({
+    db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
+    async validate(item, { subsourceKey, targetId, label }) {
+        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item));
+        if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
+        return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
+    }
+});
+
 function canHealTrack(targetId, trackNum) {
     const slot = parseInt(trackNum, 10);
     return slot >= 1 && slot <= 4 && /^tt\d+$/.test(String(targetId || '').split(':')[0]);
@@ -296,6 +310,7 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
 }
 
 function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false }) {
+    const requestedKey = cacheKey;
     translationCache[cacheKey] = { status: 'pending' };
     const dropIfNotDone = () => {
         const cur = translationCache[cacheKey];
@@ -305,7 +320,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     const failNow = result => {
         const cur = translationCache[cacheKey];
         if (cur && cur.status === 'done') return;
-        if (healKind && !isPrefetch && result && result.content) {
+        if ((healKind || extraKeys?.aiSlotKey) && !isPrefetch && result && result.content) {
             translationCache[cacheKey] = { status: 'failed', content: result.content, time: Date.now() };
         } else {
             delete translationCache[cacheKey];
@@ -366,6 +381,20 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round, namesModel: step.namesModel });
                     }
                 }
+                if (r.failed && isAiLabel && round === 1 && extraKeys.aiSlotKey) {
+                    healTried = true;
+                    translationCache[requestedKey].phase = 'alt';
+                    const slot = Number(trackNum) - (label === 'ASS' ? 7 : 1);
+                    const alt = await aiSlots.replace(extraKeys.aiSlotKey, slot, curUrl, { ...extraKeys, targetId, label });
+                    if (alt) {
+                        healed = true;
+                        curUrl = subtitleUrl(alt.item.url).href;
+                        curExtra = { ...curExtra, srcLang: srcOf(alt.item), preloadedText: alt.text };
+                        cacheKey = streamCacheKeys(label, targetId, curUrl, trackNum, curExtra.srcLang).primaryCacheKey;
+                        translationCache[cacheKey] = translationCache[requestedKey];
+                        r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round });
+                    }
+                }
                 lastR = r;
                 roundsRun = round;
                 if (r.lastModel) lastCompletedModel = r.lastModel;
@@ -373,11 +402,13 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (r && Array.isArray(r.spellInfo)) for (const [k, n] of r.spellInfo) spellAcc.set(k, Math.max(spellAcc.get(k) || 0, n));
                 if (r.failed) {
                     failNow(r);
+                    if (requestedKey !== cacheKey) delete translationCache[requestedKey];
                     note('failed', r);
                     return;
                 }
                 const complete = r.missing === 0 && r.namesComplete !== false;
                 translationCache[cacheKey] = { status: 'done', content: r.content, complete };
+                if (requestedKey !== cacheKey) translationCache[requestedKey] = translationCache[cacheKey];
                 activatePendingNextEpTimer(targetId, label, trackNum);
                 if (complete) {
                     const saved = await db.saveDoc('job', cacheKey, { content: r.content });
@@ -403,6 +434,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         } catch (e) {
             console.error('[Background Error - ' + label + '] Track ' + trackNum + ':', e.message);
             dropIfNotDone();
+            if (requestedKey !== cacheKey && !translationCache[cacheKey]) delete translationCache[requestedKey];
             note('error', null, { error: e && e.message });
         }
     });
@@ -1330,7 +1362,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const hebrewSubs = priSubs.filter(sub => srcOf(sub) === 'he');
         let extClean = [], extHi = [], subdlSubs = [], subsourceSubs = [], extFetched = false;
         const skipForeignExt = hasReadyArabic && !showAiAlways();
-        if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS) {
+        if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS + ALT_MAX_CANDIDATES) {
             extFetched = true;
             [subdlSubs, subsourceSubs] = await Promise.all([
                 getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey }).catch(() => []),
@@ -1345,7 +1377,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             extHi = extSubs.filter(s => s.hearingImpaired).sort(byEng);
         }
         const foreignSubs = [...osClean, ...extClean, ...osHi, ...extHi].filter(s => !isHeHi(s)).sort(byEng);
-        const srtSubs = [...hebrewSubs, ...foreignSubs, ...priSubs.filter(sub => srcOf(sub) === 'hi')].slice(0, WANTED_TRACKS);
+        const srtPool = [...hebrewSubs, ...foreignSubs, ...priSubs.filter(sub => srcOf(sub) === 'hi')];
         const transSubs = [];
         const streamRawSrt = configParam ? '/' + configParam + '/stream-raw.srt' : '/stream-raw.srt';
         const streamRawAss = configParam ? '/' + configParam + '/stream-raw.ass' : '/stream-raw.ass';
@@ -1439,9 +1471,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         const hasArabic = !showAiAlways() && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
-        if (!hasArabic && srtSubs.length > 0) {
+        if (!hasArabic && srtPool.length > 0) {
+            const srtSubs = await aiSlots.list(aiSlotKey(finalTargetId, 'srt', addonCfg), srtPool);
             for (let i = 0; i < srtSubs.length; i++) {
                 const sub = srtSubs[i];
+                if (!sub) continue;
                 transSubs.push({
                     id: 'nuvio-ai-srt-' + (i + 1),
                     player: playerLabel(sub, 'ai', 'srt', i + 1),
@@ -1452,12 +1486,14 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         if (!hasArabic && assOnly.length > 0) {
-            const maxAss = Math.min(4, assOnly.length);
-            for (let i = 0; i < maxAss; i++) {
+            const slots = await aiSlots.list(aiSlotKey(finalTargetId, 'ass', addonCfg), assOnly);
+            for (let i = 0; i < slots.length; i++) {
+                const sub = slots[i];
+                if (!sub) continue;
                 transSubs.push({
                     id: 'nuvio-ai-ass-' + (i + 1),
-                    player: playerLabel(assOnly[i], 'ai', 'ass', i + 1),
-                    url: baseUrl + streamPathAss + '?url=' + encodeURIComponent(assOnly[i].url) + '&track=' + (i + 7) + extraParams,
+                    player: playerLabel(sub, 'ai', 'ass', i + 1),
+                    url: baseUrl + streamPathAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 7) + extraParams,
                     lang: 'ara',
                     title: 'Nuvio AI ASS ' + (i + 1) + ' (Sync ' + String.fromCharCode(65 + i) + ')'
                 });
@@ -1600,10 +1636,20 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const kitsuId = req.query.kitsu || '';
     const kitsuEp = req.query.kep || '';
     const trackNum = String(req.query.track || '1').replace(/[^0-9a-zA-Z_-]/g, '');
-    const srcLang = /^(he|hi)$/.test(String(req.query.src || '')) ? String(req.query.src) : '';
+    let srcLang = /^(he|hi)$/.test(String(req.query.src || '')) ? String(req.query.src) : '';
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
     const isPinnedCorrector = isCorrector && targetId;
+    const cfg = parseConfig(req.params.config);
+    const slotKey = !isCorrector && targetId && aiSlotKey(targetId, ext, cfg);
+    if (slotKey) {
+        const slot = Number(trackNum) - (ext === 'ass' ? 7 : 1);
+        const replacement = await aiSlots.resolve(slotKey, slot, targetUrl);
+        if (replacement) {
+            targetUrl = subtitleUrl(replacement.url).href;
+            srcLang = srcOf(replacement);
+        }
+    }
     const { primaryCacheKey, legacyUrlCacheKey } = streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang);
     let cached = translationCache[primaryCacheKey] || translationCache[legacyUrlCacheKey];
     if (cached?.retryAfter && Date.now() >= cached.retryAfter) {
@@ -1632,7 +1678,6 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true };
                 console.log('[MongoDB] ' + label + ' Track ' + trackNum + ': جاهز من mongo');
             } else {
-                const cfg = parseConfig(req.params.config);
                 if (targetId) {
                     const exempt = isPrefetch || String(req.query.nopf || '') === '1';
                     const g = burstCheck(targetId, label + ' ' + trackNum, exempt);
@@ -1646,7 +1691,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 startTranslationJob({
                     cacheKey: primaryCacheKey, handler, targetUrl,
                     userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : cfg.translationModel, userTmdbKey: cfg.tmdbKey,
-                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang },
+                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey },
                     trackNum, label, targetId, kitsuId, isPrefetch
                 });
             }
@@ -1694,9 +1739,9 @@ app.all(['/stream-raw.srt', '/:config/stream-raw.srt'],
 app.all(['/stream-raw.ass', '/:config/stream-raw.ass'],
     rawStreamRoute('ass', 'text/x-ssa; charset=utf-8'));
 app.all(['/stream-ai.srt', '/:config/stream-ai.srt'],
-    streamRoute('srt', 'SRT', 'text/plain; charset=utf-8', handleTranslationSrtDetailed, SRT_WAIT));
+    streamRoute('srt', 'SRT', 'text/plain; charset=utf-8', handleTranslationSrtDetailed, SRT_WAIT, SRT_WAIT_ALT));
 app.all(['/stream-ai.ass', '/:config/stream-ai.ass'],
-    streamRoute('ass', 'ASS', 'text/x-ssa; charset=utf-8', handleTranslationAssDetailed, ASS_WAIT));
+    streamRoute('ass', 'ASS', 'text/x-ssa; charset=utf-8', handleTranslationAssDetailed, ASS_WAIT, ASS_WAIT_ALT));
 app.all(['/stream-ara.srt', '/:config/stream-ara.srt'],
     streamRoute('srt', 'ARA-SRT', 'text/plain; charset=utf-8', handleCorrectionSrt, SRT_WAIT, SRT_WAIT_ALT));
 app.all(['/stream-ara.ass', '/:config/stream-ara.ass'],

@@ -1025,17 +1025,21 @@ async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey) {
   }
   return castPromptBlock;
 }
+function hasSubtitleText(cues) {
+  return cues.some(c => !DRAWING_RE.test(c.text) &&
+    c.text.replace(/\{[^}]*\}|<[^>]+>|\\[Nnh]/g, '').trim());
+}
 async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
   let originalText = '';
-  try { originalText = await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
   }
   let cues = extractCuesUniversal(originalText);
   if (extraKeys.srcLang === 'he') cues = fixVisualOrderCues(cues);
-  if (!cues.length) {
+  if (!hasSubtitleText(cues)) {
     console.log('[Nuvio] فشل استخراج الأسطر من الملف الأصلي.');
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n', missing: 0, total: 0, failed: true };
   }
@@ -1061,7 +1065,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
 async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
   let originalText = '';
-  try { originalText = await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف.', missing: 0, total: 0, failed: true };
@@ -1070,7 +1074,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   const isRealAss = parsed.cues.length > 0;
   let cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
   if (extraKeys.srcLang === 'he') cues = fixVisualOrderCues(cues);
-  if (!cues.length) {
+  if (!hasSubtitleText(cues)) {
     console.log('[Nuvio] فشل استخراج الأسطر من الملف الأصلي (ASS).');
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.', missing: 0, total: 0, failed: true };
   }
@@ -1113,6 +1117,6 @@ module.exports = {
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
     needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
-    extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
+    hasSubtitleText, extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };
