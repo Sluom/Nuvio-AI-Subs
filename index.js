@@ -1146,6 +1146,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const { id, title } = player || track;
                 return id ? { ...track, id, title } : track;
             }
+            if (fromBot && req.query.manual === '1' && track.id.startsWith('nuvio-ai-') && player) {
+                track.site = player.site;
+                track.sourceLang = player.sourceLang || 'ai';
+                track.displayNumber = player.number;
+            }
             if (fromBot && req.query.download === '1' && player) {
                 const url = new URL(track.url);
                 const route = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(url.pathname);

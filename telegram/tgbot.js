@@ -548,20 +548,22 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode) {
   for (const s of subs) {
     try {
       const u = new URL(s.url);
-      const pm = /\/stream-ara\.(srt|ass)$/i.exec(u.pathname);
+      const pm = /\/stream-(ara|ai)\.(srt|ass)$/i.exec(u.pathname);
       if (!pm) continue;
-      const site = (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '';
-      const ext = pm[1].toLowerCase();
+      const ai = pm[1] === 'ai';
+      if (ai && mode !== 'manual') continue;
+      const site = s.site || (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '';
+      const ext = pm[2].toLowerCase();
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
-      out.push({ ext, track, site, pinned: s.pinned === true, path: u.pathname + u.search,
+      out.push({ ext, track, site, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai ? s.displayNumber : track, pinned: s.pinned === true, path: u.pathname + u.search,
         source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
     } catch (e) {}
   }
-  out.sort((a, b) => (a.ext === b.ext ? a.track - b.track : a.ext === 'srt' ? -1 : 1));
+  out.sort((a, b) => (a.ext === b.ext ? (Number(!!a.sourceLang) - Number(!!b.sourceLang) || a.track - b.track) : a.ext === 'srt' ? -1 : 1));
   return out;
 }
 
@@ -626,7 +628,7 @@ async function onRequest(chatId, rq, count) {
       : tg('sendMessage', { chat_id: chatId, text, reply_markup: markup, disable_web_page_preview: true });
     if (!tracks) { await finish(head.concat(rtl('⚠️ تعذر جلب قائمة التراكات، جرّب بعد شوي.')).join('\n')); return; }
     if (tracks.missingPins?.length) head.push(rtl('⚠️ ما ظهر المصدر المثبّت لـ ' + latin(tracks.missingPins.join(' / ').toUpperCase()) + ' بعد المحاولات.'));
-    if (!tracks.length) { await finish(head.concat(rtl('ما لقيت تراكات عربية لهذا العمل.')).join('\n')); return; }
+    if (!tracks.length) { await finish(head.concat(rtl(count ? 'ما لقيت تراكات عربية لهذا العمل.' : 'ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
     const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
     reqs.set(h, { targetId: rq.targetId, head, tracks, allMode, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
     while (reqs.size > MAX_REQS) reqs.delete(reqs.keys().next().value);
@@ -649,7 +651,7 @@ function trackRows(h, r) {
   const rows = [];
   for (const ext of ['srt', 'ass']) {
     const row = r.tracks.map((t, i) => ({ t, i })).filter(x => x.t.ext === ext).map(x => ({
-      text: ext.toUpperCase() + ' ' + x.t.track + (x.t.site ? ' · ' + x.t.site : '') + (x.t.pinned ? ' 📌' : ''),
+      text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : ''),
       callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
@@ -708,7 +710,7 @@ async function onGoCallback(cq) {
   if (!t) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
   if (!ctx) await loadCtx();
   if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
-  const label = t.ext.toUpperCase() + ' تراك ' + t.track;
+  const label = t.ext.toUpperCase() + ' تراك ' + (t.displayNumber || t.track) + (t.sourceLang ? ' · ' + t.site + ' ' + t.sourceLang : '');
   if (r.count) {
     await answerCb(cq, 'بدأت الدفعة');
     reqs.delete(m[1]);
