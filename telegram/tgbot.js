@@ -997,6 +997,7 @@ async function getMeta(imdb) {
   try {
     const res = await axios.get('https://v3-cinemeta.strem.io/meta/series/' + imdb + '.json', { timeout: 5000 });
     const videos = (res.data && res.data.meta && Array.isArray(res.data.meta.videos)) ? res.data.meta.videos : [];
+    const episodes = new Set();
     const all = new Map();
     const aired = new Map();
     const now = Date.now();
@@ -1004,11 +1005,12 @@ async function getMeta(imdb) {
       const s = parseInt(v.season, 10);
       const e = parseInt(v.episode != null ? v.episode : v.number, 10);
       if (!(s > 0) || !(e > 0)) continue;
+      episodes.add(s + ':' + e);
       if (e > (all.get(s) || 0)) all.set(s, e);
       const t = v.released ? Date.parse(v.released) : NaN;
       if ((isNaN(t) || t <= now) && e > (aired.get(s) || 0)) aired.set(s, e);
     }
-    const v = all.size ? { all, aired, title: res.data.meta.name } : null;
+    const v = all.size ? { all, aired, episodeCount: episodes.size, title: res.data.meta.name } : null;
     if (v) metaCache.set(imdb, { v, at: Date.now() });
     return v;
   } catch (e) {

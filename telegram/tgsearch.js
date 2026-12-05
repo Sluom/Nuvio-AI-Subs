@@ -767,10 +767,11 @@ const onFind = runSearch;
 async function askEpisode(chatId, it) {
   pendingEp = { imdb: it.id, name: it.name, at: Date.now() };
   const lines = [rtl('📺 ' + latin(it.name) + (it.year ? ' ' + latin('(' + it.year + ')') : '') + ' ' + latin('(' + it.id + ')')),
-    rtl('هذا مسلسل، ابعث الموسم والحلقة مثل:'), latin('1 5')];
+    rtl('ابعث الموسم والحلقة مثل ' + latin('1 5'))];
   const meta = await getMeta(it.id);
   if (meta && meta.all.size) {
     const ss = [...meta.all.keys()].sort((a, b) => a - b);
+    lines.push(rtl('عدد المواسم ' + ss.length + ' · عدد الحلقات ' + meta.episodeCount));
     lines.push(rtl('المواسم المتوفرة (موسم:حلقات):'));
     lines.push(latin(ss.slice(0, 15).map(s => s + ':' + meta.all.get(s)).join('  ') + (ss.length > 15 ? '  …' : '')));
   }
