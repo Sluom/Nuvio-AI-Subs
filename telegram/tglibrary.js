@@ -1,4 +1,5 @@
 'use strict';
+const { parseVideoName, packNames } = require('./video-names');
 const { trackStyle } = require('./tgnotify');
 const { fixStoredAssPunctuation } = require('../ai/corrector');
 
@@ -58,7 +59,7 @@ const packs = (() => {
     }).catch(() => {}).finally(() => { s.busy = false; expire(s); });
   }
 
-  const episodePrompt = '📥 اكتب معرّف IMDb ثم الموسم والحلقة، مثلاً tt0306414:1:1';
+  const episodePrompt = '📥 اكتب اسم الفيديو مثل لوست 1-2.mkv حتى تستلم الترجمة بنفس الاسم، أو معرّف الحلقة مثل tt0306414:1:1';
 
   async function start(chat, query, mode = 'pack') {
     const prev = sessions.get(chat);
@@ -80,15 +81,32 @@ const packs = (() => {
   async function input(chat, text) {
     const s = sessions.get(chat);
     if (!s?.input || s.busy) return false;
-    if (s.mode === 'episode') {
+    if (s.input === 'names') {
+      let names;
+      try { names = packNames(text, s.wanted); }
+      catch (e) { await H.tg('sendMessage', { chat_id: chat, text: e.message }); return true; }
+      s.names = names;
+      s.input = false;
+      run(s, () => scope(s, s.scope));
+      return true;
+    }
+    if (s.mode === 'episode' && !s.video) {
       const episode = H.parseRequest(text);
-      if (!episode?.season || !episode.episode) {
+      if (episode?.season && episode.episode) {
+        s.input = false;
+        await H.onGetCmd(chat, episode.targetId);
+        return true;
+      }
+      s.video = parseVideoName(text);
+      if (!s.video) {
         await H.tg('sendMessage', { chat_id: chat, text: episodePrompt });
         return true;
       }
-      s.input = false;
-      await H.onGetCmd(chat, episode.targetId);
-      return true;
+      text = s.video.query;
+      if (!text) {
+        await menu(s, 'اكتب اسم المسلسل أو معرّف IMDb حتى أطابق الحلقة.');
+        return true;
+      }
     }
     s.input = false;
     run(s, async () => {
@@ -97,7 +115,7 @@ const packs = (() => {
       const results = await H.cinemetaSearch('series', q);
       if (!results?.length) {
         s.input = true;
-        return menu(s, 'ما لقيت مسلسل. جرّب اسم ثاني أو ابعث معرّف tt.');
+        return H.tg('sendMessage', { chat_id: chat, text: 'ما لقيت مسلسل. جرّب اسم ثاني أو ابعث معرّف tt.' });
       }
       await menu(s, 'اختَر المسلسل', results.slice(0, 12).map(r => [
         button(r.name + (r.year ? ' · ' + r.year : ''), () => series(s, r))
@@ -120,6 +138,7 @@ const packs = (() => {
   }
 
   async function series(s, result) {
+    if (s.video) return H.onGetCmd(s.chat, [result.id,s.video.season,s.video.episode].join(':'), s.video.stem);
     const meta = await H.getMeta(result.id);
     if (!meta?.all.size) {
       s.input = true;
@@ -146,7 +165,12 @@ const packs = (() => {
     s.scope = season;
     s.wanted = s.episodes.filter(ep => !season || season === ep.season);
     s.label = s.title + ' · ' + (season ? 'الموسم ' + season : 'كل المسلسل');
-    await menu(s, s.label + '\nاختَر الترجمات', [
+    const preview = s.names ? '\nمعاينة الأسماء (الامتداد حسب التراك):\n' + [...s.names.values()].slice(0,3).join('\n') : '';
+    await menu(s, s.label + preview + '\nاختَر الترجمات', [
+      [button('✏️ سمّي الترجمات مثل فيديوهاتي', async () => {
+        s.input = 'names';
+        await menu(s, 'ابعث مثال واحد مثل لوست 1-1.mkv لتسمية كل الحلقات بنفس النمط، أو قائمة أسماء كل اسم بسطر. الحلقات خارج القائمة تحتفظ بتسميتها العادية.');
+      })],
       [button('📁 مصحّحة عندي وترجماتي الخاصة', () => corrected(s))],
       [button('📦 جاهزة من المواقع', () => catalog(s, false))]
     ]);
@@ -286,10 +310,19 @@ const packs = (() => {
       zip = new Zip();
       size = 0;
     }
+    const usedNames = new Map(), preview = [];
     async function add(ep, suffix, data) {
       if (!data.length) return;
       if (size + data.length + 1024 > PART_BYTES) await flush();
-      const name = 'Season ' + pad(ep.season) + '/' + s.slug + '.' + ep.tag + '.EP' + ep.abs + '.' + suffix;
+      let name = 'Season ' + pad(ep.season) + '/' + s.slug + '.' + ep.tag + '.EP' + ep.abs + '.' + suffix;
+      const stem = s.names?.get(ep.season + ':' + ep.episode);
+      if (stem) {
+        const base = stem + '.' + suffix.split('.').pop();
+        const copy = (usedNames.get(base) || 0) + 1;
+        usedNames.set(base, copy);
+        name = (copy > 1 ? 'Track ' + copy + '/' : '') + base;
+        if (preview.length < 4) preview.push(name);
+      }
       zip.addFile(name,data);
       size += data.length + 1024;
       files++;
@@ -339,8 +372,9 @@ const packs = (() => {
       }
       coverage.push('م ' + season + ' · ' + ranges.join('، '));
     }
-    const report = [s.label, 'تغطية الملفات: ' + available.size + ' من ' + s.wanted.length + ' حلقة · ' + files + ' ملف',
-      ...coverage, ...selectedCoverage, includeStored ? 'مصحّحة: ' + fromDb.size + ' · من المصادر: ' + (available.size-fromDb.size) : '',
+    const missing = s.names ? s.wanted.filter(ep => !available.has(ep.abs)) : [];
+    const report = [s.label, missing.length ? 'الحلقات الناقصة: ' + missing.slice(0,50).map(ep => ep.tag).join('، ') + (missing.length > 50 ? '…' : '') : '', 'تغطية الملفات: ' + available.size + ' من ' + s.wanted.length + ' حلقة · ' + files + ' ملف',
+      ...preview, ...coverage, ...selectedCoverage, includeStored ? 'مصحّحة: ' + fromDb.size + ' · من المصادر: ' + (available.size-fromDb.size) : '',
       unknown ? 'تجاوزت ملفات تعذّر تحديد رقم حلقتها: ' + unknown : '', failed ? 'تعذّرت قراءة ملفات أو حزم: ' + failed : ''].filter(Boolean);
     const rows = [];
     if (s.parts.length) rows.push([button('📥 نزّل ZIP' + (s.parts.length > 1 ? ' · ' + s.parts.length + ' أجزاء' : ''), () => deliver(s))]);
@@ -444,6 +478,13 @@ const downloads = (() => {
     'raw-ass': '— جاهز ASS (بدون تصحيح) —'
   };
 
+  function rememberGet(g) {
+    const key = crypto.randomBytes(4).toString('hex');
+    gets.set(key, g);
+    while (gets.size > MAX_GETS) gets.delete(gets.keys().next().value);
+    return key;
+  }
+
   function keyboardOf(h, g) {
     const rows = [];
     for (const [key, title] of Object.entries(GROUPS)) {
@@ -474,7 +515,7 @@ const downloads = (() => {
     return (r.status === 200 && data && Array.isArray(data.subtitles)) ? data.subtitles : null;
   }
 
-  async function onGetCmd(chatId, arg) {
+  async function onGetCmd(chatId, arg, videoStem) {
     const send = (text, markup) => H.tg('sendMessage', { chat_id: chatId, text, reply_markup: markup, disable_web_page_preview: true });
     try {
       const rq = arg ? H.parseRequest(arg) : null;
@@ -496,9 +537,13 @@ const downloads = (() => {
       let ids = [rq.targetId];
       try { ids = await H.idsOf(rq.targetId); } catch {}
       const privateTracks = await library.list({ target: { $in: ids } }).catch(() => []);
-      if (privateTracks.length) await send('📁 ترجماتي الخارجية', { inline_keyboard: privateTracks.map(t => [
-        {text:t.name, style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:download:'+t._id}, {text:'إدارة', style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:manage:'+t._id}
-      ]) });
+      if (privateTracks.length) {
+        const key = videoStem && rememberGet({ videoStem, items: privateTracks.map(t => ({ privateId: t._id })) });
+        await send('📁 ترجماتي الخارجية', { inline_keyboard: privateTracks.map((t,i) => [
+          {text:t.name, style:trackStyle(t.value?.ext, t.value?.ai), callback_data:key ? 'gt:'+key+':'+i : 'ex:download:'+t._id},
+          {text:'إدارة', style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:manage:'+t._id}
+        ]) });
+      }
       const isEp = !!rq.season;
       const type = isEp ? 'series' : 'movie';
       const title = notify && notify.titleOf ? await notify.titleOf(rq.targetId, type) : null;
@@ -525,10 +570,8 @@ const downloads = (() => {
       if (!subs) { await finish(head.concat(rtl('⚠️ تعذر جلب القائمة، جرّب بعد شوي.')).join('\n')); return; }
       const items = classify(subs);
       if (!items.length) { await finish(head.concat(rtl('ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
-      const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
-      const g = { targetId: rq.targetId, title, slug: slugTitle(title, rq.imdb), items, ids };
-      gets.set(h, g);
-      while (gets.size > MAX_GETS) gets.delete(gets.keys().next().value);
+      const g = { targetId: rq.targetId, title, videoStem, slug: slugTitle(title, rq.imdb), items, ids };
+      const h = rememberGet(g);
       head.push(rtl('✅ جاهز للتحميل   ⌛ يحتاج تجهيز (الضغطة تبدأ التجهيز)   🔗 رابط'));
       await finish(head.join('\n'), keyboardOf(h, g));
     } catch (e) {
@@ -564,6 +607,12 @@ const downloads = (() => {
     const it = g && g.items[+m[2]];
     if (!it) { await H.answerCb(cq, 'انتهت صلاحية القائمة، اكتب /get من جديد'); return; }
     const chatId = cq.message && cq.message.chat && cq.message.chat.id;
+    if (it.privateId) {
+      const track = await require('../core/core').externalTracks.get(it.privateId);
+      if (!track?.value?.content) return H.answerCb(cq, 'التراك غير متوفر');
+      await H.answerCb(cq, 'جاري الإرسال 📥');
+      return sendDoc(chatId, g.videoStem + '.' + track.value.ext, Buffer.from(track.value.content));
+    }
     if (!H.getCtx()) await H.loadCtx();
     const ctx = H.getCtx();
     if (!ctx) { await H.answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
@@ -605,7 +654,7 @@ const downloads = (() => {
   async function deliver(cq, chatId, g, it, buf) {
     if (buf.length > MAX_FILE_BYTES) { await H.answerCb(cq, 'الملف كبير جداً'); return; }
     await H.answerCb(cq, 'جاري الإرسال 📥');
-    const name = fileNameOf(g.slug, g.targetId, it.site, it.ext);
+    const name = g.videoStem ? g.videoStem + '.' + it.ext : fileNameOf(g.slug, g.targetId, it.site, it.ext);
     const caption = it.id + (it.rel ? ' · ' + it.rel : '');
     await sendDoc(chatId, name, buf, caption);
   }
