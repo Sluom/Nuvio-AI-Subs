@@ -529,7 +529,7 @@ const externalTracks = (() => {
   async function list(filter) {
     if (!owner) return [];
     return (await collection('externalTracks')).find({ owner, ...filter }, {
-      projection: { name: 1, target: 1, series: 1, 'value.ext': 1, 'value.lang': 1, rev: 1 }
+      projection: { name: 1, target: 1, series: 1, 'value.ext': 1, 'value.lang': 1, 'value.ai': 1, rev: 1 }
     }).toArray();
   }
   async function get(id) {

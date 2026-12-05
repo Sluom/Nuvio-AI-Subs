@@ -15,10 +15,18 @@ const btnStyle = (() => {
   };
 })();
 const withStyle = (button, style) => ({ ...button, style });
-const STYLE_BY_PREFIX = { dl: 'primary', pn: 'primary', pu: 'success', rt: 'success', bq: 'success', pd: 'danger' };
+function trackStyle(ext, ai = false) {
+  if (ai) return 'primary';
+  switch (String(ext).toLowerCase()) {
+    case 'srt': case 's': return 'success';
+    case 'ass': case 'ssa': case 'a': return 'danger';
+  }
+}
 const styledByData = b => {
-  if (!b || b.style || typeof b.callback_data !== 'string') return b;
-  const s = STYLE_BY_PREFIX[b.callback_data.split(':')[0]];
+  if (!b || typeof b.callback_data !== 'string') return b;
+  const [action, first, second] = b.callback_data.split(':');
+  const s = ['dl', 'pn', 'pu'].includes(action) ? trackStyle(first)
+    : ['rt', 'pd'].includes(action) ? trackStyle(second) : undefined;
   return s ? withStyle(b, s) : b;
 };
 
@@ -518,13 +526,13 @@ const notify = (() => {
     const slot = ev.label === 'ARA-ASS' ? 'a' : ev.label === 'ARA-SRT' ? 's' : '';
     if (retryKinds && slot && ev.targetId && ev.trackNum && /^\d+$/.test(String(ev.trackNum))) {
       const cb = k => 'rt:' + k + ':' + slot + ':' + ev.trackNum + ':' + ev.targetId;
-      const row = retryKinds.map(k => withStyle({ text: ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة', callback_data: cb(k) }, 'success'));
+      const row = retryKinds.map(k => withStyle({ text: ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة', callback_data: cb(k) }, trackStyle(slot)));
       if (row.every(b => Buffer.byteLength(b.callback_data) <= 64)) markup = { inline_keyboard: [row] };
     }
     if (ev.kind === 'done' && slot && ev.targetId && /^\d+$/.test(String(ev.trackNum))) {
       const dl = 'dl:' + slot + ':' + ev.trackNum + ':' + ev.targetId;
       if (Buffer.byteLength(dl) <= 64) {
-        const rows = [[withStyle({ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }, 'primary')]];
+        const rows = [[withStyle({ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }, trackStyle(slot))]];
         if (pinSt.state === 'none' || pinSt.state === 'on') {
           const button = pins.noticeButton(slot, ev.trackNum, ev.targetId, pinSt.pin, pinSt.retry);
           if (Buffer.byteLength(button.callback_data) <= 64) rows.push([button]);
@@ -848,9 +856,9 @@ const pins = (() => {
   function noticeButton(slot, track, targetId, pin, retry) {
     const tail = [slot, track, targetId];
     return pin
-      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: 'success',
+      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: trackStyle(slot),
           callback_data: ['pu', ...tail, pin.track, srcpins.tokenOf(pin)].join(':') }
-      : { text: '📌 ثبّت هذا المصدر', style: 'primary', callback_data: ['pn', ...tail].join(':') };
+      : { text: '📌 ثبّت هذا المصدر', style: trackStyle(slot), callback_data: ['pn', ...tail].join(':') };
   }
 
   function pinCmd(text) {
@@ -883,7 +891,7 @@ const pins = (() => {
       lines.push(rtl('   ' + latin(kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
       if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
       const short = String(x.pin.title || x.imdb).slice(0, 14);
-      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: 'danger', callback_data: deleteData(x.imdb, x.pin, 'l') });
+      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: trackStyle(x.pin.kind), callback_data: deleteData(x.imdb, x.pin, 'l') });
     });
     if (flat.length > shown.length) lines.push('', rtl('+' + (flat.length - shown.length) + ' تثبيت آخر ما انعرض'));
     const kb = [];
@@ -959,7 +967,7 @@ const pins = (() => {
       chat_id: chatId,
       text: lines.join('\n'),
       disable_web_page_preview: true,
-      reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', style: 'danger', callback_data: deleteData(imdb, res.pin, 'c') }]] }
+      reply_markup: { inline_keyboard: [[{ text: '🗑 ألغِ التثبيت', style: trackStyle(res.pin.kind), callback_data: deleteData(imdb, res.pin, 'c') }]] }
     }).catch(() => {});
   }
 
@@ -1385,7 +1393,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
       const rows = [];
       for (const ext of ['srt', 'ass']) {
-        const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + t.site, callback_data: 'bi:' + session.token }));
+        const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + t.site, style: trackStyle(ext), callback_data: 'bi:' + session.token }));
         for (let i = 0; i < labels.length; i += 2) rows.push(labels.slice(i, i + 2));
       }
       rows.push([{ text: '🔍 ابحث عن الأفضل', callback_data: 'br:' + session.token }]);
@@ -1445,12 +1453,12 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
         if (result.farEpisode && !duplicateOf) lines.push(rtl('المشهد البعيد · حلقة '+result.farEpisode+' · '+(result.remote?.verdict === 'kept' ? 'حافظ على المعنى' : result.remote?.verdict === 'changed' ? 'تغيّر المعنى' : 'غير واضح')));
         if (!duplicateOf && (result.witnesses?.length || result.remote)) {
-          rows.push([{text:'🔍 اعرض الشاهد · '+ext+' '+track.track, callback_data:'bw:'+session.token+':'+result.id}]);
+          rows.push([{text:'🔍 اعرض الشاهد · '+ext+' '+track.track, style: trackStyle(ext), callback_data:'bw:'+session.token+':'+result.id}]);
         }
         if (reason && !duplicateOf) lines.push(rtl(reason.slice(0, 100)));
         if (!failed && !result.pin && session.type === 'series') lines.push(rtl('هوية المصدر غير كافية للتثبيت.'));
         if (result.pin && !result.pinned && !session.confirm) {
-          rows.push([{ text: '📌 ثبّت ' + ext + ' ' + track.track, callback_data: 'bp:' + session.token + ':' + result.id }]);
+          rows.push([{ text: '📌 ثبّت ' + ext + ' ' + track.track, style: trackStyle(ext), callback_data: 'bp:' + session.token + ':' + result.id }]);
         }
         append([...lines, ''], rows);
       }
@@ -1474,7 +1482,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       const { id, current, token } = session.confirm;
       lines.push(rtl('⚠️ راح تستبدل التثبيت السابق ' + latin(current.site + ' · ' + (current.pack || current.name)) +
         ' بالتراك ' + latin(id.toUpperCase()) + '.'));
-      rows.push([{ text: 'استبدل التثبيت', callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
+      rows.push([{ text: 'استبدل التثبيت', style: trackStyle(current.kind), callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
     }
     await editMsg(session.msg, lines.join('\n').trimEnd(), { inline_keyboard: rows });
   }
@@ -1492,7 +1500,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
     session.stage = 'coverageMenu';
     const rows = coverageChoices(session).map(r => [{
       text: r.track.ext.toUpperCase() + ' ' + r.track.track + ' · ' + r.track.site + (r.score != null ? ' · ' + r.score + '/100' : ''),
-      callback_data: 'bsr:' + session.token + ':' + r.id
+      style: trackStyle(r.track.ext), callback_data: 'bsr:' + session.token + ':' + r.id
     }]);
     rows.push([{ text: '↩️ رجوع للنتائج', callback_data: 'bsb:' + session.token }]);
     await editMsg(session.msg, session.head.slice(0, 1).concat(rtl('أي تراك تريد أفحص توفّره بأول حلقة من كل موسم؟')).join('\n'), { inline_keyboard: rows });
@@ -1515,7 +1523,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       if (page + 1 < pages) nav.push({ text: 'التالي', callback_data: 'bsv:' + session.token + ':' + (page + 1) });
       if (nav.length) buttons.push(nav);
     } else lines.push(rtl('تعذّر جلب قائمة المواسم. تگدر تعيد الفحص.'));
-    if (result.pin && !result.pinned) buttons.push([{ text: '📌 ثبّت حزمة ' + label + ' المختارة', callback_data: 'bsp:' + session.token + ':' + result.id }]);
+    if (result.pin && !result.pinned) buttons.push([{ text: '📌 ثبّت حزمة ' + label + ' المختارة', style: trackStyle(result.track.ext), callback_data: 'bsp:' + session.token + ':' + result.id }]);
     buttons.push([{ text: '🔎 افحص تراك ثاني', callback_data: 'bsm:' + session.token }], [{ text: '↩️ رجوع للنتائج', callback_data: 'bsb:' + session.token }]);
     await editMsg(session.msg, lines.join('\n'), { inline_keyboard: buttons });
   }
@@ -1664,4 +1672,4 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   return { askBest, showBestTracks, onBestTitle, onBestCallback, cancelInput, current: () => activeBest(bestSession?.token) };
 }
 
-module.exports = { notify, pins, simkl, createBestMenu, btnStyle, withStyle, styledByData };
+module.exports = { notify, pins, simkl, createBestMenu, btnStyle, withStyle, trackStyle, styledByData };

@@ -15,7 +15,7 @@ const search = require('./tgsearch');
 const external = require('./tglibrary').external;
 const getter = require('./tglibrary').downloads;
 const pinner = require('./tgnotify').pins;
-const { btnStyle, withStyle } = require('./tgnotify');
+const { btnStyle, withStyle, trackStyle } = require('./tgnotify');
 const namesFix = require('./tglibrary').names;
 const { finds, latinDigits, clamp, maskKey, onFindCallback, onSmartCallback, IMAGE_MIMES, onImage, serpKeyCmd, onSerpKeyCmd, actorCmd, onActor, parseFind, parseEpisode, onFind, isPlainSearchText, parseQuery, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems } = search;
 const { seriesInfoFromTarget, bookKey } = require('../ai/name-book');
@@ -652,7 +652,7 @@ function trackRows(h, r) {
   for (const ext of ['srt', 'ass']) {
     const row = r.tracks.map((t, i) => ({ t, i })).filter(x => x.t.ext === ext).map(x => ({
       text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : ''),
-      callback_data: 'go:' + h + ':' + x.i
+      style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
   }
@@ -1177,7 +1177,7 @@ const trackOfPath = path => { const m = /[?&]track=(\d+)/.exec(String(path || ''
 
 function newBatchRep(b) {
   return {
-    key: crypto.randomBytes(4).toString('hex'), chat: b.chat, msg: null, ext: b.ext, track: b.track, allMode: b.allMode,
+    key: crypto.randomBytes(4).toString('hex'), chat: b.chat, msg: null, ai: b.ai, ext: b.ext, track: b.track, allMode: b.allMode,
     head: b.head.slice(0, 1), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
     startedAt: Date.now(), final: '', eps: [], byId: new Map(), ended: false, done: false, timer: null, retrying: false,
     durationSec: 0, slowText: undefined, retryRun: null, text: '', entities: []
@@ -1376,7 +1376,7 @@ function buildBatchReport(rep) {
     .filter(e => e.length > 0 && e.offset + e.length <= text.length);
   const rl = retryListOf(rep);
   const markup = rl.length
-    ? { inline_keyboard: [[withStyle({ text: '🔁 أعد المتعثرة فقط (' + arEps(rl.length) + ')', callback_data: 'bq:' + rep.key }, 'success')]] }
+    ? { inline_keyboard: [[withStyle({ text: '🔁 أعد المتعثرة فقط (' + arEps(rl.length) + ')', callback_data: 'bq:' + rep.key }, trackStyle(rep.ext, rep.ai))]] }
     : null;
   return { text, entities, markup };
 }
@@ -1603,7 +1603,7 @@ async function startBatch({ chat, messageId, targetId, head, track, count, allMo
     }
     if (!firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
   }
-  const b = { chat, messageId, targetId, head, ext: track.ext, track: track.track, pin, firstPath, count, allMode, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
+  const b = { chat, messageId, targetId, head, ai: !!track.sourceLang, ext: track.ext, track: track.track, pin, firstPath, count, allMode, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   b.rep = newBatchRep(b);
   trackRep(b.rep);
   activeBatch = b;
@@ -1739,17 +1739,17 @@ function settingsKeyboard() {
   const model = String(settings.get('search_model') || '').trim();
   const tgl = (label, v, op) => ({ text: label + ': ' + (v ? 'شغّال' : 'مطفأ'), callback_data: 'st:' + op });
   const rows = [];
-  rows.push(slots.map((n, i) => ({ text: (i + 1) + ': ' + slotLabel(n), callback_data: 'st:s:' + i })));
-  rows.push([{ text: '↩️ ترتيب ASS الافتراضي', callback_data: 'st:sd' }]);
-  rows.push(srtSlots.map((n, i) => ({ text: 'SRT ' + (i + 1) + ': ' + slotLabel(n), callback_data: 'st:r:' + i })));
-  rows.push([{ text: '↩️ ترتيب SRT الافتراضي', callback_data: 'st:rd' }]);
+  rows.push(slots.map((n, i) => ({ text: (i + 1) + ': ' + slotLabel(n), style: trackStyle('ass'), callback_data: 'st:s:' + i })));
+  rows.push([{ text: '↩️ ترتيب ASS الافتراضي', style: trackStyle('ass'), callback_data: 'st:sd' }]);
+  rows.push(srtSlots.map((n, i) => ({ text: 'SRT ' + (i + 1) + ': ' + slotLabel(n), style: trackStyle('srt'), callback_data: 'st:r:' + i })));
+  rows.push([{ text: '↩️ ترتيب SRT الافتراضي', style: trackStyle('srt'), callback_data: 'st:rd' }]);
   const mp = MODEL_PRESETS.map((m, i) => ({ text: (m.id === model ? '✅ ' : '') + m.label, callback_data: 'st:m:' + i }));
   rows.push(mp.slice(0, 2), mp.slice(2));
   rows.push([{ text: '🧠 موديل المصحح الأساسي', callback_data: 'st:cmh' }]);
   const cm = currentCorrectorModel();
   const cp = CORRECTOR_PRESETS.map((m, i) => ({ text: (m.id === cm ? '✅ ' : '') + m.label, callback_data: 'st:cm:' + i }));
   rows.push(cp.slice(0, 2), cp.slice(2));
-  rows.push([tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a')]);
+  rows.push([withStyle(tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a'), 'primary')]);
   return { inline_keyboard: rows };
 }
 

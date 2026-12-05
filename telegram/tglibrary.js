@@ -1,4 +1,5 @@
 'use strict';
+const { trackStyle } = require('./tgnotify');
 const { fixStoredAssPunctuation } = require('../ai/corrector');
 
 const packs = (() => {
@@ -446,14 +447,16 @@ const downloads = (() => {
   function keyboardOf(h, g) {
     const rows = [];
     for (const [key, title] of Object.entries(GROUPS)) {
+      const [kind, ext] = key.split('-');
+      const style = trackStyle(ext, kind === 'ai');
       const buttons = [];
       g.items.forEach((it, i) => {
         if (it.kind + '-' + it.ext !== key) return;
         const status = it.kind === 'raw' ? (it.site === 'wyzie' ? ' 🔗' : '') : (it.ready ? ' ✅' : ' ⌛');
         buttons.push([{ text: it.number + '.' + [it.site, it.sourceLang, it.sourceId].filter(Boolean).join('-') + status,
-          callback_data: 'gt:' + h + ':' + i }]);
+          style, callback_data: 'gt:' + h + ':' + i }]);
       });
-      if (buttons.length) rows.push([{ text: title, callback_data: 'gt:' + h + ':' + NOOP }], ...buttons);
+      if (buttons.length) rows.push([{ text: title, style, callback_data: 'gt:' + h + ':' + NOOP }], ...buttons);
     }
     return { inline_keyboard: rows };
   }
@@ -494,7 +497,7 @@ const downloads = (() => {
       try { ids = await H.idsOf(rq.targetId); } catch {}
       const privateTracks = await library.list({ target: { $in: ids } }).catch(() => []);
       if (privateTracks.length) await send('📁 ترجماتي الخارجية', { inline_keyboard: privateTracks.map(t => [
-        {text:t.name, callback_data:'ex:download:'+t._id}, {text:'إدارة', callback_data:'ex:manage:'+t._id}
+        {text:t.name, style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:download:'+t._id}, {text:'إدارة', style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:manage:'+t._id}
       ]) });
       const isEp = !!rq.season;
       const type = isEp ? 'series' : 'movie';
@@ -785,7 +788,7 @@ const external = (() => {
   const waiting = new Map();
   const targetRe = /\b(tt\d{5,10})(?:(?:\s*:\s*|\s+)(\d{1,3})(?:\s*:\s*|\s+)(\d{1,4}))?\b/i;
   const extRe = /\.(?:srt|ass|ssa|vtt|txt)$/i;
-  const rows = (id, choices) => choices.map(([text, action]) => [{ text, callback_data: 'ex:'+action+':'+id }]);
+  const rows = (id, choices, ext, ai = false) => choices.map(([text, action]) => [{ text, style: trackStyle(ext, ai || action === 'translate'), callback_data: 'ex:'+action+':'+id }]);
   const say = (chat,text,keyboard) => H.tg('sendMessage',{chat_id:chat,text,disable_web_page_preview:true,...(keyboard ? {reply_markup:{inline_keyboard:keyboard}} : {})});
   const drafts = () => lib.collection('externalDrafts');
   async function draft(id) { return (await drafts()).findOne({_id:id,owner:lib.owner}); }
@@ -840,13 +843,13 @@ const external = (() => {
     else choices.push(['🌐 ترجمة للعربي وتصحيح','translate']);
     if (!d.target && d.ext !== 'txt') choices.push(['اربط بمعرّف','attach']);
     choices.push(['غيّر لغة الحوار','lang']);
-    return say(chat,caption+'\n'+d.source.name+' · '+d.ext.toUpperCase()+' · '+d.count+' مقطع',rows(d._id,choices));
+    return say(chat,caption+'\n'+d.source.name+' · '+d.ext.toUpperCase()+' · '+d.count+' مقطع',rows(d._id,choices,d.ext));
   }
 
   async function libraryPage(chat,tracks,page) {
     const ordered = tracks.sort((a,b)=>a.name.localeCompare(b.name) || a._id.localeCompare(b._id));
     const start = page * 12;
-    const keyboard = ordered.slice(start,start+12).map(t=>[{text:t.name+' · '+(t.target || 'ملف فقط'),callback_data:'ex:manage:'+t._id}]);
+    const keyboard = ordered.slice(start,start+12).map(t=>[{text:t.name+' · '+(t.target || 'ملف فقط'),style:trackStyle(t.value?.ext, t.value?.ai), callback_data:'ex:manage:'+t._id}]);
     const nav = [];
     if (page) nav.push({text:'السابق',callback_data:'ex:page:'+String(page-1)});
     if (ordered.length>start+12) nav.push({text:'التالي',callback_data:'ex:page:'+String(page+1)});
@@ -860,7 +863,7 @@ const external = (() => {
     if (!t.target && t.value.ext !== 'txt') choices.push(['📺 اربط بعمل','link']);
     if (t.previous) choices.push(['↩ رجّع النسخة السابقة','undo'+t.rev]);
     choices.push(['احذف من مكتبتي','remove'+t.rev]);
-    return say(chat,'✅ '+t.name+' · '+(t.target || 'ملف فقط')+'\nتگدر ترد على هالرسالة بملف أو رابط لتحديث التراك.',rows(id,choices));
+    return say(chat,'✅ '+t.name+' · '+(t.target || 'ملف فقط')+'\nتگدر ترد على هالرسالة بملف أو رابط لتحديث التراك.',rows(id,choices,t.value.ext,t.value.ai));
   }
 
   async function processDraft(chat,d,mode,force) {
@@ -890,13 +893,13 @@ const external = (() => {
     const same = (await lib.list({ signature,target:d.target || null }))[0];
     if (same && (!prior || prior._id===same._id) && !force) {
       await update(d,{reuse:same._id,reuseSignature:signature,mode});
-      return say(chat,'سبق وجهزت نفس الملف لنفس العمل والخيارات.',rows(d._id,[['استخدم النسخة الجاهزة','reuse'],['جهّز نسخة مستقلة','copy']]));
+      return say(chat,'سبق وجهزت نفس الملف لنفس العمل والخيارات.',rows(d._id,[['استخدم النسخة الجاهزة','reuse'],['جهّز نسخة مستقلة','copy']],d.ext,mode==='translate'));
     }
     const parsed = parse(await lib.original(d.source),d.source.name);
     if (parsed.ext==='txt' && d.target) throw new Error('النص بدون توقيت. اختَر معالجة كملف فقط');
     await say(chat,'⏳ جاري تجهيز '+d.name);
     const content = await processSub(parsed,mode,{ ...cfg,model,translationModel,namesModel:corrector.geminiModelFor(model) },contextTarget,signature,pins);
-    const value = { content,ext:parsed.ext,lang:mode==='raw' && d.lang!=='ara' ? 'und':'ara' };
+    const value = { content,ext:parsed.ext,ai:mode==='translate',lang:mode==='raw' && d.lang!=='ara' ? 'und':'ara' };
     const id = await lib.save({...d,signature},value,prior);
     await update(d,{ completed:id });
     if (!d.target) {
