@@ -73,3 +73,52 @@ test('single episode keeps its original Arabic filename across an alternate titl
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(delivered,[321,'tt0411008:1:2','فقدت 1-2']);
 });
+
+test('batch ZIP reads only the selected episode tracks and includes recovered episodes on the next download', async t => {
+  const { packs, downloads } = require('../telegram/tglibrary');
+  const { database } = require('../core/core');
+  const Zip = require('adm-zip');
+  const chat = 512;
+  const id = 'tt12345';
+  const rep = {title:'Lost',startId:id+':2:1',ext:'srt',track:3,eps:[
+    {kind:'ep',id:id+':2:1',season:2,ep:1,site:'subs',storageId:id+':1:25',track:1,res:false},
+    {kind:'skip',why:'filler',season:2,ep:2},
+    {kind:'ep',id:id+':2:3',season:2,ep:3,site:'subdl',track:3,result:{kind:'partial'}}
+  ]};
+  let menu, files;
+  const dbKeys = [];
+  t.mock.method(database,'loadDoc',async (_,key) => {
+    dbKeys.push(key);
+    return {content:key};
+  });
+  packs.init({slugTitle:downloads.slugTitle,fileNameOf:downloads.fileNameOf,
+    trackKey:(label,id,n)=>[label,id,n].join('/'),
+    tg:async (_,body)=>{menu=body; return {message_id:42};}, answerCb:async()=>{},logErr:()=>{},
+    sendDoc:async (_,name,data)=>{files=new Zip(data).getEntries().map(e=>e.entryName).sort();}});
+  async function wait(str) {
+    for (let i=0;i<100 && !menu?.text.includes(str);i++) await new Promise(r=>setTimeout(r,5));
+    assert.ok(menu?.text.includes(str),menu?.text);
+    await new Promise(r=>setImmediate(r));
+  }
+  async function click(label,next) {
+    const button=menu.reply_markup.inline_keyboard.flat().find(b=>b.text.includes(label));
+    await packs.callback({data:button.callback_data,message:{chat:{id:chat}}});
+    await wait(next);
+  }
+  await packs.startBatchDownload(chat,rep);
+  await click('بالأسماء الأصلية','الحلقات الناقصة');
+  assert.match(menu.text,/S02E03/);
+  await click('نزّل ZIP','تم إرسال');
+  assert.deepEqual(files,['Lost.S02E01.subs.srt']);
+  assert.deepEqual(dbKeys,['ARA-SRT/tt12345:1:25/1']);
+  rep.eps[2].result={kind:'done',targetId:id+':1:27'};
+  await packs.startBatchDownload(chat,rep);
+  await click('فيديوهاتي','ابعث مثال');
+  await packs.input(chat,'لوست 2-1.mkv');
+  await wait('لوست 2-1');
+  await click('بالأسماء المختارة','تغطية الملفات');
+  assert.doesNotMatch(menu.text,/الحلقات الناقصة/);
+  await click('نزّل ZIP','تم إرسال');
+  assert.deepEqual(files,['لوست 2-1.srt','لوست 2-3.srt']);
+  assert.equal(dbKeys.at(-1),'ARA-SRT/tt12345:1:27/3');
+});

@@ -61,16 +61,56 @@ const packs = (() => {
 
   const episodePrompt = '📥 اكتب اسم الفيديو مثل لوست 1-2.mkv حتى تستلم الترجمة بنفس الاسم، أو معرّف الحلقة مثل tt0306414:1:1';
 
-  async function start(chat, query, mode = 'pack') {
+  async function newSession(chat, mode) {
     const prev = sessions.get(chat);
-    if (prev?.busy) return H.tg('sendMessage', { chat_id: chat, text: 'جاري تجهيز البكج الحالي.' });
+    if (prev?.busy) { await H.tg('sendMessage', { chat_id: chat, text: 'جاري تجهيز البكج الحالي.' }); return null; }
     if (prev) { clearTimeout(prev.timer); await discard(prev); }
     const s = { chat, mode, input: true };
     sessions.set(chat, s);
     expire(s);
+    return s;
+  }
+
+  async function start(chat, query, mode = 'pack') {
+    const s = await newSession(chat, mode);
+    if (!s) return;
     if (mode === 'episode') return menu(s, episodePrompt);
     if (query) return input(chat, query);
     await menu(s, '📦 اكتب اسم المسلسل أو معرّف IMDb، مثلاً Naruto Shippuden أو tt0988824.');
+  }
+
+  async function startBatchDownload(chat, rep) {
+    const s = await newSession(chat, 'batch');
+    if (!s) return;
+    s.input = false;
+    s.slug = H.slugTitle(rep.title, rep.startId.split(':')[0]);
+    s.label = 'دفعة ' + (rep.title || s.slug) + ' · ' + rep.ext.toUpperCase() + ' ' + rep.track;
+    s.stored = [];
+    s.wanted = [];
+    for (const rec of rep.eps) {
+      if (rec.kind !== 'ep') continue;
+      const ep = { season: rec.season, episode: rec.ep, abs: rec.id, tag: 'S' + pad(rec.season) + 'E' + pad(rec.ep) };
+      s.wanted.push(ep);
+      if (rec.result ? rec.result.kind !== 'done' : rec.res == null) continue;
+      const id = rec.result?.targetId || rec.storageId || rec.id;
+      const n = rec.track || rep.track;
+      const label = 'ARA-' + rep.ext.toUpperCase();
+      s.stored.push({ ep, ext: rep.ext, n, key: H.trackKey(label,id,n),
+        legacyKey: rec.url && H.legacyKey(label,id,rec.url), filename: H.fileNameOf(s.slug,rec.id,rec.site,rep.ext) });
+    }
+    s.episodes = s.wanted;
+    return batchMenu(s);
+  }
+
+  async function batchMenu(s) {
+    const preview = s.names ? '\n' + [...s.names.values()].slice(0,3).join('\n') : '';
+    await menu(s, s.label + preview, [
+      [button(s.names ? '📦 جهّز بالأسماء المختارة' : '📦 جهّز بالأسماء الأصلية', () => prepare(s,true,[]))],
+      [button('✏️ سمّي الترجمات مثل فيديوهاتي', async () => {
+        s.input = 'names';
+        await menu(s,'ابعث مثال من الدفعة مثل لوست 1-10.mkv، أو قائمة أسماء كل اسم بسطر.');
+      })]
+    ]);
   }
 
   function cancelInput(chat) {
@@ -87,7 +127,7 @@ const packs = (() => {
       catch (e) { await H.tg('sendMessage', { chat_id: chat, text: e.message }); return true; }
       s.names = names;
       s.input = false;
-      run(s, () => scope(s, s.scope));
+      run(s, () => s.mode === 'batch' ? batchMenu(s) : scope(s, s.scope));
       return true;
     }
     if (s.mode === 'episode' && !s.video) {
@@ -311,10 +351,10 @@ const packs = (() => {
       size = 0;
     }
     const usedNames = new Map(), preview = [];
-    async function add(ep, suffix, data) {
+    async function add(ep, suffix, data, filename) {
       if (!data.length) return;
       if (size + data.length + 1024 > PART_BYTES) await flush();
-      let name = 'Season ' + pad(ep.season) + '/' + s.slug + '.' + ep.tag + '.EP' + ep.abs + '.' + suffix;
+      let name = filename || 'Season ' + pad(ep.season) + '/' + s.slug + '.' + ep.tag + '.EP' + ep.abs + '.' + suffix;
       const stem = s.names?.get(ep.season + ':' + ep.episode);
       if (stem) {
         const base = stem + '.' + suffix.split('.').pop();
@@ -330,9 +370,10 @@ const packs = (() => {
     }
     if (includeStored) {
       for (const item of s.stored) {
-        const doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',item.key);
+        let doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',item.key);
+        if (!doc?.content && item.legacyKey) doc = await db.loadDoc('job',item.legacyKey);
         if (!doc?.content) { failed++; continue; }
-        await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(!item.external && item.ext === 'ass' ? fixStoredAssPunctuation(doc.content) : doc.content));
+        await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(!item.external && item.ext === 'ass' ? fixStoredAssPunctuation(doc.content) : doc.content), item.filename);
         fromDb.add(item.ep.abs);
       }
     }
@@ -372,7 +413,7 @@ const packs = (() => {
       }
       coverage.push('م ' + season + ' · ' + ranges.join('، '));
     }
-    const missing = s.names ? s.wanted.filter(ep => !available.has(ep.abs)) : [];
+    const missing = s.names || s.mode === 'batch' ? s.wanted.filter(ep => !available.has(ep.abs)) : [];
     const report = [s.label, missing.length ? 'الحلقات الناقصة: ' + missing.slice(0,50).map(ep => ep.tag).join('، ') + (missing.length > 50 ? '…' : '') : '', 'تغطية الملفات: ' + available.size + ' من ' + s.wanted.length + ' حلقة · ' + files + ' ملف',
       ...preview, ...coverage, ...selectedCoverage, includeStored ? 'مصحّحة: ' + fromDb.size + ' · من المصادر: ' + (available.size-fromDb.size) : '',
       unknown ? 'تجاوزت ملفات تعذّر تحديد رقم حلقتها: ' + unknown : '', failed ? 'تعذّرت قراءة ملفات أو حزم: ' + failed : ''].filter(Boolean);
@@ -386,7 +427,7 @@ const packs = (() => {
     while (s.nextPart < s.parts.length) {
       const i = s.nextPart;
       const part = s.parts.length > 1 ? '.part' + (i+1) : '';
-      const scopeName = s.scope ? '.S' + pad(s.scope) : '.series';
+      const scopeName = s.mode === 'batch' ? '.batch' : s.scope ? '.S' + pad(s.scope) : '.series';
       await H.sendDoc(s.chat, s.slug + scopeName + part + '.zip', await fs.readFile(s.parts[i]), s.label + part);
       s.nextPart++;
     }
@@ -394,7 +435,7 @@ const packs = (() => {
     await menu(s,'✅ تم إرسال البكج · ' + s.label);
   }
 
-  return { init, start, input, callback, cancelInput };
+  return { init, start, startBatchDownload, input, callback, cancelInput };
 })();
 
 const downloads = (() => {
@@ -425,7 +466,7 @@ const downloads = (() => {
   const pack = packs;
   function init(h) {
     H = h || {};
-    pack.init({ ...H, trackKey, sendDoc, slugTitle, onGetCmd });
+    pack.init({ ...H, trackKey, legacyKey: (label,id,url) => [label,id,url].join('_') + '_' + CORRECTOR_REV + TRACKS_TAG, fileNameOf, sendDoc, slugTitle, onGetCmd });
   }
 
   const gets = new Map();

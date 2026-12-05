@@ -451,7 +451,7 @@ async function retryEpisode(targetId, ext, track, mode, rawOverride) {
   if (!t) return { state: 'notfound', cleared };
   const started = await startPath(t.path, true);
   console.log('[إعادة تجهيز] ' + targetId + ' ' + ext.toUpperCase() + ' ' + track + (mode === 'z' ? ' (من الصفر)' : ' (الناقص فقط)') + (started === null ? ': تعذر البدء' : started ? ': بدأ' : ': جاهز') + (cleared.failed ? ' | خطوة مسح فشلت' : ''));
-  return { state: started === null ? 'failed' : started ? 'started' : 'ready', cleared };
+  return { state: started === null ? 'failed' : started ? 'started' : 'ready', cleared, selected: t };
 }
 
 async function onRetryCallback(cq) {
@@ -630,7 +630,7 @@ async function onRequest(chatId, rq, count) {
     if (tracks.missingPins?.length) head.push(rtl('⚠️ ما ظهر المصدر المثبّت لـ ' + latin(tracks.missingPins.join(' / ').toUpperCase()) + ' بعد المحاولات.'));
     if (!tracks.length) { await finish(head.concat(rtl(count ? 'ما لقيت تراكات عربية لهذا العمل.' : 'ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
     const h = crypto.createHash('sha1').update(rq.targetId + ':' + Date.now()).digest('hex').slice(0, 8);
-    reqs.set(h, { targetId: rq.targetId, head, tracks, allMode, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
+    reqs.set(h, { targetId: rq.targetId, title, head, tracks, allMode, count: count || 0, model: '', gapMin: 0, lineIdx: -1 });
     while (reqs.size > MAX_REQS) reqs.delete(reqs.keys().next().value);
     const rows = trackRows(h, reqs.get(h));
     if (count) { reqs.get(h).lineIdx = head.length; head.push(rtl(batchLineText(count, 0, allMode))); }
@@ -716,7 +716,7 @@ async function onGoCallback(cq) {
     reqs.delete(m[1]);
     const opt = BATCH_MODELS.find(x => x.model === (r.model || ''));
     const head = r.model ? r.head.concat(rtl('🧠 الموديل: ' + latin(opt ? opt.label : r.model))) : r.head;
-    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, head, track: t, count: r.count, allMode: r.allMode, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
+    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, title: r.title, head, track: t, count: r.count, allMode: r.allMode, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
     return;
   }
   const started = await startPath(t.path, true);
@@ -1178,7 +1178,7 @@ const trackOfPath = path => { const m = /[?&]track=(\d+)/.exec(String(path || ''
 function newBatchRep(b) {
   return {
     key: crypto.randomBytes(4).toString('hex'), chat: b.chat, msg: null, ai: b.ai, ext: b.ext, track: b.track, allMode: b.allMode,
-    head: b.head.slice(0, 1), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
+    title: b.title, head: b.head.slice(0, 1), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
     startedAt: Date.now(), final: '', eps: [], byId: new Map(), ended: false, done: false, timer: null, retrying: false,
     durationSec: 0, slowText: undefined, retryRun: null, text: '', entities: []
   };
@@ -1375,9 +1375,11 @@ function buildBatchReport(rep) {
     .map(([a, b]) => ({ type: 'blockquote', offset: starts[a], length: starts[b] + lines[b].length - starts[a] }))
     .filter(e => e.length > 0 && e.offset + e.length <= text.length);
   const rl = retryListOf(rep);
-  const markup = rl.length
-    ? { inline_keyboard: [[withStyle({ text: '🔁 أعد المتعثرة فقط (' + arEps(rl.length) + ')', callback_data: 'bq:' + rep.key }, trackStyle(rep.ext, rep.ai))]] }
-    : null;
+  const rows = [];
+  const style = trackStyle(rep.ext, rep.ai);
+  if (rl.length) rows.push([withStyle({ text: '🔁 أعد المتعثرة فقط (' + arEps(rl.length) + ')', callback_data: 'bq:' + rep.key }, style)]);
+  rows.push([withStyle({ text: '📦 نزّل كل الدفعة', callback_data: 'bz:' + rep.key }, style)]);
+  const markup = { inline_keyboard: rows };
   return { text, entities, markup };
 }
 
@@ -1453,6 +1455,7 @@ async function runRetry(rep, rb, list) {
       rec.startedAt = Date.now();
       const tid = (prev && prev.targetId) || rec.altId || rec.id;
       const r = await retryEpisode(tid, rep.ext, rec.track || rep.track, 'm', rep.rawOverride || undefined).catch(() => ({ state: 'failed' }));
+      if (r.selected && r.state !== 'failed') Object.assign(rec, { storageId: r.selected.targetId || tid, site: r.selected.site, url: r.selected.url });
       if (r.state === 'started') { if (rec.res === null) rec.res = true; continue; }
       rec.retrying = false;
       rec.result = r.state === 'ready' ? { kind: 'done', pin: 'none', pinRetry: false, secs: 0, doneBy: '', ts: Date.now() } : prev;
@@ -1467,6 +1470,14 @@ async function runRetry(rep, rb, list) {
   rep.ended = true;
   trackRep(rep);
   checkFinalize(rep);
+}
+
+async function onBatchDownload(cq) {
+  const rep = batchReports.get(cq.data.slice(3));
+  if (!rep || rep.chat?.id !== cq.message.chat.id) return answerCb(cq, 'انتهت صلاحية تقرير الدفعة.');
+  if (rep.retrying || !rep.done) return answerCb(cq, 'انتظر تحديث التقرير بعد إعادة الناقص.');
+  await answerCb(cq);
+  return getter.pack.startBatchDownload(rep.chat.id, rep);
 }
 
 async function onBatchRetryCallback(cq) {
@@ -1494,6 +1505,7 @@ async function onBatchRetryCallback(cq) {
 async function runBatch(b) {
   let cur = b.targetId;
   let left = b.allMode ? b.count - 1 : await leftInSeason(cur);
+  let site = b.site;
   let started = 0;
   let skipRun = 0;
   const notes = [];
@@ -1538,6 +1550,7 @@ async function runBatch(b) {
         }
         skipRun = 0;
         path = pick.t.path;
+        site = pick.t.site;
         if (pick.pinned && pick.t.track !== b.track) {
           fb = ' ⟵ ' + EXT + ' ' + pick.t.track + ' 📌';
         } else if (!pick.exact) {
@@ -1552,7 +1565,8 @@ async function runBatch(b) {
           batchNotice(b, ['⏭ تجاوز حلقات الحشو', ...b.head.slice(0, 1), 'تجاوزت ' + skippedText + (nx.skipped > 1 && nx.from && nx.to ? ' (من ' + nx.from + ' إلى ' + (/^\d+$/.test(nx.to) ? +nx.to - 1 : nx.to) + ')' : ''), '➡️ التالية: ' + nxText]);
         }
       }
-      const rec = addRec(rep, { kind: 'ep', id: cur, ...parseEpId(cur), track: trackOfPath(path), startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
+      const params = new URL(path, 'http://localhost').searchParams;
+      const rec = addRec(rep, { kind: 'ep', id: cur, storageId: params.get('id') || cur, url: params.get('url'), site, ...parseEpId(cur), track: trackOfPath(path), startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
       const res = await startPath(path, true);
       rec.res = res;
       const info = await epInfo(cur);
@@ -1582,7 +1596,7 @@ async function runBatch(b) {
   attachReport(rep, endMsg);
 }
 
-async function startBatch({ chat, messageId, targetId, head, track, count, allMode, model, gapMs }) {
+async function startBatch({ chat, messageId, targetId, title, head, track, count, allMode, model, gapMs }) {
   if (activeBatch) {
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
@@ -1603,7 +1617,7 @@ async function startBatch({ chat, messageId, targetId, head, track, count, allMo
     }
     if (!firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
   }
-  const b = { chat, messageId, targetId, head, ai: !!track.sourceLang, ext: track.ext, track: track.track, pin, firstPath, count, allMode, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
+  const b = { chat, messageId, targetId, title, head, ai: !!track.sourceLang, site: track.site, ext: track.ext, track: track.track, pin, firstPath, count, allMode, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   b.rep = newBatchRep(b);
   trackRep(b.rep);
   activeBatch = b;
@@ -1875,6 +1889,7 @@ async function handleUpdate(u) {
     if (cq && /^nm:/.test(data)) return await onNamesCallback(cq);
     if (cq && /^nf:/.test(data)) return await namesFix.onCallback(cq);
     if (cq && /^rt:/.test(data)) return await onRetryCallback(cq);
+    if (cq && /^bz:/.test(data)) return await onBatchDownload(cq);
     if (cq && /^bq:/.test(data)) return await onBatchRetryCallback(cq);
     if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
     if (cq) return await answerCb(cq, 'خيار غير صالح');
