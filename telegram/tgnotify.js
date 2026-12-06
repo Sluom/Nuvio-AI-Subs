@@ -25,7 +25,9 @@ function trackStyle(ext, ai = false) {
 const styledByData = b => {
   if (!b || typeof b.callback_data !== 'string') return b;
   const [action, first, second] = b.callback_data.split(':');
-  const s = ['dl', 'pn', 'pu'].includes(action) ? trackStyle(first)
+  const s = action === 'dl' ? 'primary'
+    : action === 'pn' ? 'danger'
+    : action === 'pu' ? 'success'
     : ['rt', 'pd'].includes(action) ? trackStyle(second) : undefined;
   return s ? withStyle(b, s) : b;
 };
@@ -532,7 +534,7 @@ const notify = (() => {
     if (ev.kind === 'done' && slot && ev.targetId && /^\d+$/.test(String(ev.trackNum))) {
       const dl = 'dl:' + slot + ':' + ev.trackNum + ':' + ev.targetId;
       if (Buffer.byteLength(dl) <= 64) {
-        const rows = [[withStyle({ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }, trackStyle(slot))]];
+        const rows = [[withStyle({ text: '📥 تحميل ' + kindName + ' تراك ' + ev.trackNum, callback_data: dl }, 'primary')]];
         if (pinSt.state === 'none' || pinSt.state === 'on') {
           const button = pins.noticeButton(slot, ev.trackNum, ev.targetId, pinSt.pin, pinSt.retry);
           if (Buffer.byteLength(button.callback_data) <= 64) rows.push([button]);
@@ -856,9 +858,9 @@ const pins = (() => {
   function noticeButton(slot, track, targetId, pin, retry) {
     const tail = [slot, track, targetId];
     return pin
-      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: trackStyle(slot),
+      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: 'success',
           callback_data: ['pu', ...tail, pin.track, srcpins.tokenOf(pin)].join(':') }
-      : { text: '📌 ثبّت هذا المصدر', style: trackStyle(slot), callback_data: ['pn', ...tail].join(':') };
+      : { text: '📌 ثبّت هذا المصدر', style: 'danger', callback_data: ['pn', ...tail].join(':') };
   }
 
   function pinCmd(text) {
