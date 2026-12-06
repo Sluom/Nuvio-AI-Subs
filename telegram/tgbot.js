@@ -579,6 +579,8 @@ async function startPath(path, nopf) {
   }
 }
 
+const rerequesting = new Set();
+
 async function onRequest(chatId, rq, count) {
   const send = (text, codes) => tg('sendMessage', { chat_id: chatId, text, ...(codes && codes.length ? { entities: codeIn(text, codes) } : {}), disable_web_page_preview: true });
   try {
@@ -658,12 +660,96 @@ function trackRows(h, r) {
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
   }
+  if (!r.count && /^tt\d+:\d+:\d+$/.test(r.targetId)) rows.push([{ text: '🔁 إعادة الطلب', callback_data: 'rr:' + h }]);
   if (r.count) {
     const models = BATCH_MODELS.map(m => ({ text: ((r.model || '') === m.model ? '✅ ' : '') + '🧠 ' + m.label, callback_data: 'bm:' + h + ':' + m.code }));
     rows.push(models.slice(0, 2), models.slice(2));
   }
   if (r.count) rows.push(GAP_CHOICES_MIN.map(min => ({ text: (gapMinOf(r.count, r.gapMin) === min ? '✅ ' : '') + '⏱ ' + min + ' دقائق', callback_data: 'bg:' + h + ':' + min })));
   return rows;
+}
+
+const orderKeyOf = id => 'corr_pins_' + id + TRACKS_TAG;
+
+async function dropListAndOrder(targetId) {
+  const ids = await idsOf(targetId);
+  const res = { ids, old: new Map(), pins: 0, lists: 0, failed: 0 };
+  for (const id of ids) {
+    const key = orderKeyOf(id);
+    const old = await withTimeout(db.loadDoc('job', key), STEP_TIMEOUT_MS);
+    if (old) res.old.set(id, old);
+    for (const fn of memDrops) { try { fn(key); } catch (e) {} }
+    const n = await withTimeout(db.deleteDoc('job', key), STEP_TIMEOUT_MS);
+    if (typeof n !== 'number' || n < 0) res.failed++; else res.pins += n;
+  }
+  const l = await withTimeout(db.deleteLists(ids), STEP_TIMEOUT_MS);
+  if (typeof l !== 'number' || l < 0) res.failed++; else res.lists = l;
+  return res;
+}
+
+async function newOrderOf(id) {
+  for (let i = 0; i < 4; i++) {
+    const doc = await withTimeout(db.loadDoc('job', orderKeyOf(id)), STEP_TIMEOUT_MS);
+    if (doc && (Array.isArray(doc.srt) || Array.isArray(doc.ass))) return doc;
+    await sleep(400);
+  }
+  return null;
+}
+
+// Corrected tracks are stored per slot number, so a slot whose source changed must be cleared.
+async function clearChangedSlots(cleared, fetched) {
+  const dropped = [];
+  for (const [id, old] of cleared.old) {
+    const fresh = fetched ? await newOrderOf(id) : null;
+    for (const ext of ['srt', 'ass']) {
+      const before = Array.isArray(old[ext]) ? old[ext] : [];
+      for (let i = 0; i < before.length && i < MAX_TRACK; i++) {
+        const oldUrl = before[i] && before[i].url;
+        if (!oldUrl) continue;
+        const now = fresh && Array.isArray(fresh[ext]) && fresh[ext][i] && fresh[ext][i].url;
+        if (now === oldUrl) continue;
+        const r = await clearTrack(id, ext, i + 1, false);
+        if (r.tracks > 0) dropped.push(ext.toUpperCase() + ' ' + (i + 1));
+      }
+    }
+  }
+  return [...new Set(dropped)];
+}
+
+async function onRerequestCallback(cq) {
+  const m = /^rr:([0-9a-f]{8})$/.exec(String(cq.data || ''));
+  const r = m && reqs.get(m[1]);
+  const chatId = cq.message && cq.message.chat && cq.message.chat.id;
+  const rq = r && parseRequest(r.targetId);
+  if (!r || !rq || !rq.season || r.count || !chatId) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
+  if (rerequesting.has(r.targetId)) { await answerCb(cq, 'إعادة الطلب جارية لهذي الحلقة'); return; }
+  rerequesting.add(r.targetId);
+  try {
+    await answerCb(cq, 'جاري مسح الترتيب وإعادة الطلب...');
+    reqs.delete(m[1]);
+    await editMsg(cq.message, r.head.concat(rtl('🧹 جاري مسح ترتيب التراكات والقائمة المحفوظة...')).join('\n'));
+    const cleared = await dropListAndOrder(r.targetId);
+    try {
+      const araFetch = require('../sources/araFetch');
+      for (const id of cleared.ids) {
+        const x = /^(tt\d+):(\d+):(\d+)$/.exec(id);
+        if (x) araFetch.forgetResults(x[1], +x[2], +x[3]);
+      }
+    } catch (e) {}
+    const fetched = await fetchTracks('series', r.targetId, undefined, false, 'manual').catch(() => null);
+    const dropped = await clearChangedSlots(cleared, !!fetched);
+    console.log('[إعادة طلب] ' + cleared.ids.join(' + ') + ': ' + cleared.pins + ' ترتيب، ' + cleared.lists + ' قائمة' + (dropped.length ? '، مصحّح انمسح للخانات: ' + dropped.join(' ') : '') + (cleared.failed ? ' (' + cleared.failed + ' خطوة فشلت)' : ''));
+    const lines = [cleared.failed
+      ? '⚠️ المسح ما اكتمل (قاعدة البيانات ما ردّت بـ ' + cleared.failed + ' خطوة)، الطلب الجديد تم مع ذلك.'
+      : '🧹 انمسح ترتيب التراكات والقائمة المحفوظة وأعيد الطلب من الصفر بإعدادات الخانات الحالية.'];
+    lines.push(dropped.length
+      ? '🎞 تغيّر مصدر ' + dropped.join('، ') + ' فانمسح مصححه حتى لا يظهر محتوى المصدر القديم، وباقي المصحّح بقى.'
+      : '🎞 التراكات المصحّحة بقت كما هي.');
+    await editMsg(cq.message, r.head.concat(lines.map(x => rtl(x))).join('\n'));
+    await onRequest(chatId, rq, 0);
+  } finally {
+    rerequesting.delete(r.targetId);
+  }
 }
 
 async function onModelCallback(cq) {
@@ -1915,6 +2001,7 @@ async function handleUpdate(u) {
     }
     if (cq && /^(?:br|bi|bp|bc|bnx|bw|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
+    if (cq && /^rr:/.test(data)) return await onRerequestCallback(cq);
     if (cq && /^pk:/.test(data)) return await getter.pack.callback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);

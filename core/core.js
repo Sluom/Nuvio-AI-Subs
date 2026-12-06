@@ -13,7 +13,7 @@ const database = (() => {
   const CACHE_VERSION = 'v1';
   const TTL_DAYS = 120;
   const TRACKS_TTL_DAYS = 90;
-  const LISTS_TTL_DAYS = 7;
+  const LISTS_TTL_DAYS = 90;
   const LISTS_COLL = 'lists';
   const RAW_NS = 'rawsrt';
   const DAY_SECONDS = 24 * 60 * 60;

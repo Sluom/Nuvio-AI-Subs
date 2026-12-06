@@ -1500,7 +1500,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs, extFetched });
-        if (fromBatch && hasReadyArabic && !showAiAlways() && !arabicSubs.partial && transSubs.length > 0) {
+        const liveOpen = !isPrefetch && !fromBot;
+        const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
+        const savesList = !preview && req.query.download !== '1' && !pinGap;
+        if (savesList && hasReadyArabic && !showAiAlways() && !arabicSubs.partial && transSubs.length > 0) {
             const stored = [];
             for (const s of transSubs) {
                 if (!s || typeof s.url !== 'string' || !s.url.startsWith(urlPrefix + '/stream-')) { stored.length = 0; break; }
@@ -1508,7 +1511,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
             if (stored.length) {
                 db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, subs: stored })
-                    .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (' + db.LISTS_TTL_DAYS + ' أيام)'); })
+                    .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (' + db.LISTS_TTL_DAYS + ' يوم)'); })
                     .catch(() => {});
             }
         }

@@ -8,7 +8,12 @@ const { hasEgyptianSpelling } = require('../ai/arabic-spelling');
 const settings = require('../core/core').settings;
 const srcpins = require('../core/core').sourcePins;
 
-module.exports = { fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
+function forgetResults(imdbId, season, episode) {
+    const prefix = [imdbId, season, episode].join(':') + ':';
+    for (const key of [...resultCache.keys()]) if (key.startsWith(prefix)) resultCache.delete(key);
+}
+
+module.exports = { forgetResults, fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
 
 const cleanPath = p => String(p || '').split('?')[0];
 

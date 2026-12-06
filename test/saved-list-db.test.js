@@ -6,8 +6,9 @@ const assert = require('node:assert/strict');
 const Module = require('module');
 
 const collections = new Map();
+const indexes = [];
 const coll = name => {
-  if (!collections.has(name)) collections.set(name, { docs: [], findOne: async q => collections.get(name).docs.find(d => d._id === q._id || (q.fin && d.fin === q.fin)) || null, createIndex: async () => 'ok' });
+  if (!collections.has(name)) collections.set(name, { docs: [], findOne: async q => collections.get(name).docs.find(d => d._id === q._id || (q.fin && d.fin === q.fin)) || null, createIndex: async (key, options) => { indexes.push({ coll: name, key, options }); return 'ok'; } });
   return collections.get(name);
 };
 class FakeClient {
@@ -43,4 +44,12 @@ test('pins come back with their last change time, and 0 when the document has no
   assert.equal(none.ok, true);
   assert.equal(none.value, null);
   assert.equal(none.at, 0);
+});
+
+test('saved track lists live for 90 days', async () => {
+  assert.equal(db.LISTS_TTL_DAYS, 90);
+  await db.init();
+  const lists = indexes.find(i => i.coll === 'lists' && i.options && i.options.name === 'updatedAt_1');
+  assert.ok(lists, 'lists expiry index created');
+  assert.equal(lists.options.expireAfterSeconds, 90 * 24 * 60 * 60);
 });
