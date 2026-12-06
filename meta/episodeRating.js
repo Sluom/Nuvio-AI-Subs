@@ -116,6 +116,30 @@ function align(addonEpisodes, externalEpisodes, today) {
     return build(pairs, 'air_date');
 }
 
+// Season -> { count, eps } from the addon's own episode list.
+function layoutOf(addon) {
+    const layout = new Map();
+    for (const a of addon || []) {
+        if (!Number.isInteger(a.season) || a.season < 1 || !Number.isInteger(a.episode)) continue;
+        const item = layout.get(a.season) || layout.set(a.season, { count: 0, eps: new Set() }).get(a.season);
+        item.count++; item.eps.add(a.episode);
+    }
+    return layout;
+}
+
+// Anime requests arrive as "tt:1:N" with N counted across all seasons. This is the exact inverse of the
+// addon's own season -> absolute conversion (episodes of earlier seasons + episode), back to Nuvio's numbering.
+function fromAbsolute(n, layout) {
+    let before = 0;
+    for (const season of [...layout.keys()].sort((a, b) => a - b)) {
+        const info = layout.get(season);
+        const episode = n - before;
+        if (season >= 2 && episode >= 1 && info.eps.has(episode)) return { season, episode };
+        before += info.count;
+    }
+    return null;
+}
+
 async function cinemetaEpisodes(imdb) {
     const { data } = await deps.http.get(CINEMETA + imdb + '.json', { timeout: 3500, maxContentLength: 12 * 1024 * 1024 });
     const videos = data?.meta?.videos;
@@ -165,7 +189,7 @@ async function loadShow(imdb, tmdbKey, trace) {
         const { map, mode } = align(addon || [], episodes, Math.floor(deps.now() / DAY_MS));
         trace.align = mode;
         trace.result = 'ok';
-        return done(map, TTL_OK_MS);
+        return done(map, TTL_OK_MS, { layout: layoutOf(addon) });
     } catch (e) {
         if (e?.response?.status === 404) { trace.result = 'no_ratings_for_show'; return done(null, TTL_EMPTY_MS); }
         failure(trace, e);
@@ -216,7 +240,11 @@ async function getEpisodeRating(target, tmdbKey, diagnostic) {
     if (value === late) { Object.assign(trace, entry.trace, { cacheHit, result: 'still_loading' }); return null; }
     Object.assign(trace, entry.trace, { cacheHit });
     if (!value.map) return null;
-    const hit = value.map.get(key(+season, +episode));
+    let hit = value.map.get(key(+season, +episode));
+    if (!hit && +season === 1 && +episode > 1 && value.layout && !value.layout.get(1)?.eps.has(+episode)) {
+        const real = fromAbsolute(+episode, value.layout);
+        if (real) { trace.absolute = key(real.season, real.episode); hit = value.map.get(trace.absolute); }
+    }
     if (!hit) { trace.result = 'no_rating_for_episode'; return null; }
     trace.score = hit.score; trace.votes = hit.votes;
     return { score: hit.score, votes: hit.votes };
@@ -224,6 +252,6 @@ async function getEpisodeRating(target, tmdbKey, diagnostic) {
 
 module.exports = {
     getEpisodeRating, warm,
-    _test: { align, parseSeasons, airDay, normalizeBase, deps, TARGET, base: BASE, setWait(ms) { waitMs = ms; },
+    _test: { align, parseSeasons, airDay, normalizeBase, layoutOf, fromAbsolute, deps, TARGET, base: BASE, setWait(ms) { waitMs = ms; },
         reset() { shows.clear(); failures = 0; breakerUntil = 0; waitMs = 2800; } }
 };

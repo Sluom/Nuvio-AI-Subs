@@ -7,7 +7,7 @@ const { externalTracks, database, prefetch } = require('../core/core');
 const { _test } = require('../meta/episodeRating');
 const { shared } = require('../ai/ai');
 
-test('the rating badge is added only to the live ASS playback copy', async t => {
+test('the rating badge is added only to the live playback copy of ASS and SRT tracks', async t => {
   _test.reset();
   t.mock.method(express.application, 'listen', () => ({}));
   t.mock.method(prefetch, 'scheduleNextEpisodePrefetch', () => {});
@@ -33,11 +33,12 @@ test('the rating badge is added only to the live ASS playback copy', async t => 
   const header = shared.ASS_DEFAULT_HEADER.replace('PlayDepth: 0', 'PlayResX: 1920\nPlayResY: 1080');
   const original = header + 'Dialogue: 0,0:01:31.00,0:03:31.00,Default,,0,0,0,,مثال على الحوار\n' +
     'Dialogue: 0,0:23:55.00,0:24:00.00,Default,,0,0,0,,النهاية\n';
+  const srtOriginal = '1\n00:00:05,000 --> 00:00:06,000\nمثال\n\n2\n00:01:31,000 --> 00:01:33,500\nسطر ثان\nبسطرين\n\n3\n00:23:55,000 --> 00:24:00,000\nالنهاية\n';
   rawBody = original;
   t.mock.method(externalTracks, 'authorized', async () => true);
-  let content = original, target = 'tt0306414:1:1';
-  t.mock.method(externalTracks, 'get', async () => ({ target, value: { ext: 'ass', content } }));
-  t.mock.method(database, 'loadDoc', async () => ({ content: original }));
+  let content = original, target = 'tt0306414:1:1', kind = 'ass';
+  t.mock.method(externalTracks, 'get', async () => ({ target, value: { ext: kind, content } }));
+  t.mock.method(database, 'loadDoc', async (ns, key) => ({ content: /SRT/.test(String(key)) ? srtOriginal : original }));
   t.mock.method(database, 'loadList', async () => null);
   t.mock.method(database, 'saveList', async () => true);
   const logs = [];
@@ -46,7 +47,7 @@ test('the rating badge is added only to the live ASS playback copy', async t => 
   const external = route('/:config/external-sub/:track');
   async function display() {
     const res = respond();
-    await external({ params: { config, track: 'a'.repeat(24) + '.ass' }, shortId: 'x' }, res);
+    await external({ params: { config, track: 'a'.repeat(24) + '.' + kind }, shortId: 'x' }, res);
     return res.content;
   }
 
@@ -75,6 +76,12 @@ test('the rating badge is added only to the live ASS playback copy', async t => 
   target = 'tt0306414';
   assert.equal(await display(), original);
 
+  target = 'tt0306414:1:1'; kind = 'srt'; content = srtOriginal;
+  assert.match(await display(), /00:01:00,000 --> 00:03:00,000\n\{\\an7\}<font color="#F5C818"><b>IMDb<\/b><\/font> /);
+  kind = 'vtt'; content = 'WEBVTT\n\n00:00:05.000 --> 00:00:06.000\nمثال\n';
+  assert.equal(await display(), content, 'WebVTT is not touched');
+  kind = 'ass'; content = original;
+
   const req = tweak => ({ method: 'GET', params: { config }, headers: {}, query: { id: 'tt0306414:1:1', url: 'https://dl.subdl.com/subtitle/fixture.zip', ...tweak } });
   const hasBadge = res => /,NuvioIMDb,/.test(res.content);
 
@@ -89,10 +96,44 @@ test('the rating badge is added only to the live ASS playback copy', async t => 
     }
   }
 
-  rawBody = '1\n00:00:05,000 --> 00:00:06,000\nمثال\n';
+  rawBody = srtOriginal;
+  for (const path of ['/stream-ara.srt', '/stream-ai.srt', '/stream-raw.srt']) {
+    const res = respond();
+    await route(path)(req(), res);
+    assert.ok(res.content.includes('{\\an7}<font color="#F5C818"><b>IMDb</b></font>'), path + ' live playback');
+    for (const quiet of [{ prefetch: '1' }, { nopf: '1' }]) {
+      const copy = respond();
+      await route(path)(req(quiet), copy);
+      assert.ok(!copy.content.includes('IMDb'), path + ' ' + JSON.stringify(quiet) + ' stays untouched');
+    }
+  }
   const srt = respond();
   await route('/stream-raw.srt')(req(), srt);
-  assert.equal(srt.content, rawBody);
+  const badge = '{\\an7}<font color="#F5C818"><b>IMDb</b></font> <font color="#FFFFFF"><b>8.7</b></font> <font color="#FFFFFF">12k</font>';
+  assert.equal(srt.content, [
+    '1\n00:00:05,000 --> 00:00:06,000\nمثال',
+    '2\n00:01:00,000 --> 00:03:00,000\n' + badge,
+    '3\n00:01:31,000 --> 00:01:33,500\nسطر ثان\nبسطرين',
+    '4\n00:12:00,000 --> 00:14:00,000\n' + badge,
+    '5\n00:23:55,000 --> 00:24:00,000\nالنهاية'
+  ].join('\n\n') + '\n\n');
+  // Windows-style files keep their line endings and byte order mark; a badge is never added twice.
+  rawBody = '\uFEFF' + srtOriginal.replace(/\n/g, '\r\n');
+  const crlf = respond();
+  await route('/stream-raw.srt')(req(), crlf);
+  assert.ok(crlf.content.startsWith('\uFEFF1\r\n00:00:05,000'));
+  assert.ok(!/[^\r]\n/.test(crlf.content.slice(1)), 'only CRLF line breaks');
+  assert.equal((crlf.content.match(/IMDb<\/b>/g) || []).length, 2);
+  rawBody = crlf.content;
+  const twice = respond();
+  await route('/stream-raw.srt')(req(), twice);
+  assert.equal(twice.content, crlf.content);
+  // Not recognisable as SRT: left exactly as it is.
+  rawBody = 'WEBVTT\n\n00:00:05.000 --> 00:00:06.000\nمثال\n';
+  const vtt = respond();
+  await route('/stream-raw.srt')(req(), vtt);
+  assert.equal(vtt.content, rawBody);
+  rawBody = original;
 
   _test.reset();
   const noKey = respond();

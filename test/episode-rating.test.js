@@ -98,7 +98,7 @@ function mockHttp({ ratings = fixture(), addon, tmdbId = 1396, failRatings } = {
 const ratingCalls = calls => calls.filter(c => c.includes('season-ratings'));
 
 test('one lookup serves every episode of a show and later requests come from the cache', async () => {
-    const calls = mockHttp({ addon: [{ season: 1, episode: 1, released: '2002-06-02' }, { season: 1, episode: 2 }, { season: 2, episode: 1 }] });
+    const calls = mockHttp({ addon: [{ season: 1, episode: 1, released: '2002-06-02' }, { season: 1, episode: 2 }, { season: 1, episode: 3 }, { season: 2, episode: 1 }] });
     const t1 = {};
     assert.deepEqual(await getEpisodeRating('tt0306414:1:1', 'k'.repeat(32), t1), { score: 9.1, votes: 12000 });
     assert.equal(t1.cacheHit, false);
@@ -204,4 +204,31 @@ test('the service address can be overridden but must be a web address', () => {
     assert.equal(_test.normalizeBase('javascript:alert(1)'), '');
     assert.equal(_test.normalizeBase(''), '');
     assert.equal(_test.base, 'https://seriesgraph.com/api');
+});
+
+test('anime asked by absolute number is mapped back to the numbering Nuvio shows', async () => {
+    // Nuvio shows 3 seasons (3 + 3 + 2 episodes); the addon asks "tt:1:N" with N counted over all seasons.
+    const addon = [];
+    for (const [s, n] of [[1, 3], [2, 3], [3, 2]]) for (let e = 1; e <= n; e++) addon.push({ season: s, episode: e, released: '2020-0' + s + '-0' + e });
+    const layout = _test.layoutOf(addon);
+    assert.deepEqual(_test.fromAbsolute(5, layout), { season: 2, episode: 2 });
+    assert.deepEqual(_test.fromAbsolute(7, layout), { season: 3, episode: 1 });
+    assert.deepEqual(_test.fromAbsolute(8, layout), { season: 3, episode: 2 });
+    assert.equal(_test.fromAbsolute(9, layout), null);
+    assert.equal(_test.fromAbsolute(2, layout), null, 'a real season-one number is never remapped');
+
+    // The rating service keeps one long season of 8 episodes, rated 1..8 in order.
+    const ratings = [{ season_number: 1, episodes: Array.from({ length: 8 }, (_, i) => ({ season_number: 1, episode_number: i + 1, vote_average: 6 + i / 10, air_date: '2020-01-0' + (i + 1) })) }];
+    mockHttp({ ratings, addon });
+    const nuvio = {};
+    assert.deepEqual(await getEpisodeRating('tt0000040:2:2', 'k', nuvio), { score: 6.4, votes: null });
+    assert.equal(nuvio.align, 'order');
+    const abs = {};
+    assert.deepEqual(await getEpisodeRating('tt0000040:1:5', 'k', abs), { score: 6.4, votes: null }, 'absolute 5 is the same episode as S2E2');
+    assert.equal(abs.absolute, '2:2');
+    assert.deepEqual(await getEpisodeRating('tt0000040:1:8', 'k', {}), { score: 6.7, votes: null });
+    assert.deepEqual(await getEpisodeRating('tt0000040:1:2', 'k', {}), { score: 6.1, votes: null }, 'a real S1E2 stays S1E2');
+    const none = {};
+    assert.equal(await getEpisodeRating('tt0000040:1:30', 'k', none), null);
+    assert.equal(none.result, 'no_rating_for_episode');
 });

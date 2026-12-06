@@ -1150,7 +1150,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
         const track = await externalSubs.get(match[1]);
         if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
         res.set('Access-Control-Allow-Origin','*');
-        const content = match[2] === 'ass' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey) : track.value.content;
+        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt') : track.value.content;
         return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(content);
     } catch { return res.sendStatus(503); }
 });
@@ -1620,15 +1620,54 @@ function addEpisodeBadge(body, info, trace) {
     return body.slice(0,at) + nl + rows.join(nl) + nl + body.slice(at);
 }
 
-async function playbackAss(body, target, tmdbKey) {
+const SRT_BADGE_MARK = '{\\an7}<font color="#F5C818"><b>IMDb</b></font>';
+
+// SRT has no coordinates of its own, so the badge is a cue pinned to the top-left with the widespread {\an7} tag;
+// colors come from <font>. Cues are kept in time order and renumbered.
+function addEpisodeBadgeSrt(body, info, trace) {
+    if (!info || typeof body !== 'string' || body.includes(SRT_BADGE_MARK)) return body;
+    const bom = body.startsWith('\uFEFF') ? '\uFEFF' : '';
+    const nl = body.includes('\r\n') ? '\r\n' : '\n';
+    const timing = /^\s*(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{1,3})/;
+    const secs = (h, m, sec, ms) => +h * 3600 + +m * 60 + +sec + +('0.' + ms.padEnd(3, '0'));
+    const cues = [];
+    let last = 0;
+    for (const raw of body.replace(/^\uFEFF/, '').split(/\r?\n[ \t]*\r?\n/)) {
+        const lines = raw.replace(/^[\r\n]+|[\r\n]+$/g, '').split(/\r?\n/);
+        const at = /^\s*\d+\s*$/.test(lines[0]) ? 1 : 0;
+        const m = timing.exec(lines[at] || '');
+        if (!m) { if (lines.join('').trim()) return body; continue; }
+        const start = secs(m[1], m[2], m[3], m[4]), end = secs(m[5], m[6], m[7], m[8]);
+        last = Math.max(last, end);
+        cues.push({ start, lines: lines.slice(at) });
+    }
+    if (!cues.length || !last) return body;
+    const duration = last;
+    const middle = Math.floor(duration / 2);
+    const starts = [60, middle].filter((t, i) => t + 120 <= duration && (i || t + 120 <= middle));
+    if (!starts.length) return body;
+    const votes = info.votes >= 1e6 ? Math.floor(info.votes / 1e6) + 'm' : info.votes >= 1000 ? Math.floor(info.votes / 1000) + 'k' : String(info.votes);
+    const text = SRT_BADGE_MARK + ' <font color="#FFFFFF"><b>' + info.score.toFixed(1) + '</b></font>' +
+        (info.votes ? ' <font color="#FFFFFF">' + votes + '</font>' : '');
+    const stamp = n => String(Math.floor(n / 3600)).padStart(2, '0') + ':' + String(Math.floor(n / 60) % 60).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0') + ',000';
+    for (const t of starts) {
+        const at = cues.findIndex(c => c.start > t);
+        cues.splice(at < 0 ? cues.length : at, 0, { start: t, lines: [stamp(t) + ' --> ' + stamp(t + 120), text] });
+    }
+    trace.windows = starts.map(t => stamp(t).slice(0, -4) + '–' + stamp(t + 120).slice(0, -4));
+    return bom + cues.map((c, i) => (i + 1) + nl + c.lines.join(nl)).join(nl + nl) + nl + nl;
+}
+
+async function playbackAss(body, target, tmdbKey, srt) {
     const trace = {};
     try {
         const info = await getEpisodeRating(target, tmdbKey, trace);
-        const output = addEpisodeBadge(body, info, trace);
+        const output = srt ? addEpisodeBadgeSrt(body, info, trace) : addEpisodeBadge(body, info, trace);
         if (!trace.target) trace.delivery = 'not_an_episode_id';
         else if (output !== body) trace.delivery = 'badge_added';
-        else if (typeof body === 'string' && body.includes(',NuvioIMDb,')) trace.delivery = 'badge_already_present';
-        else trace.delivery = info ? 'ASS_format_or_timing_unsuitable' : 'no_rating';
+        else if (typeof body === 'string' && (body.includes(',NuvioIMDb,') || body.includes(SRT_BADGE_MARK))) trace.delivery = 'badge_already_present';
+        else trace.delivery = info ? 'format_or_timing_unsuitable' : 'no_rating';
+        if (srt) trace.format = 'srt';
         return output;
     } catch {
         trace.delivery = 'badge_processing_failed';
@@ -1695,7 +1734,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
         const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
-        const display = ext === 'ass' && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey) : content;
+        const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt') : content;
         return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
     } catch (e) {
         console.error('[Raw Sub Error] Track ' + trackNum + ':', e.message);
@@ -1808,7 +1847,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     }
     if (isReady) {
         const content = label === 'ARA-ASS' ? fixStoredAssPunctuation(cached.content) : cached.content;
-        const display = ext === 'ass' && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey) : content;
+        const display = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt') : content;
         return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display);
     }
     if (altWaitBody && cached && cached.status === 'pending' && cached.phase === 'alt') {
