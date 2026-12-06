@@ -673,11 +673,9 @@ const orderKeyOf = id => 'corr_pins_' + id + TRACKS_TAG;
 
 async function dropListAndOrder(targetId) {
   const ids = await idsOf(targetId);
-  const res = { ids, old: new Map(), pins: 0, lists: 0, failed: 0 };
+  const res = { ids, pins: 0, lists: 0, failed: 0 };
   for (const id of ids) {
     const key = orderKeyOf(id);
-    const old = await withTimeout(db.loadDoc('job', key), STEP_TIMEOUT_MS);
-    if (old) res.old.set(id, old);
     for (const fn of memDrops) { try { fn(key); } catch (e) {} }
     const n = await withTimeout(db.deleteDoc('job', key), STEP_TIMEOUT_MS);
     if (typeof n !== 'number' || n < 0) res.failed++; else res.pins += n;
@@ -685,35 +683,6 @@ async function dropListAndOrder(targetId) {
   const l = await withTimeout(db.deleteLists(ids), STEP_TIMEOUT_MS);
   if (typeof l !== 'number' || l < 0) res.failed++; else res.lists = l;
   return res;
-}
-
-async function newOrderOf(id) {
-  for (let i = 0; i < 4; i++) {
-    const doc = await withTimeout(db.loadDoc('job', orderKeyOf(id)), STEP_TIMEOUT_MS);
-    if (doc && (Array.isArray(doc.srt) || Array.isArray(doc.ass))) return doc;
-    await sleep(400);
-  }
-  return null;
-}
-
-// Corrected tracks are stored per slot number, so a slot whose source changed must be cleared.
-async function clearChangedSlots(cleared, fetched) {
-  const dropped = [];
-  for (const [id, old] of cleared.old) {
-    const fresh = fetched ? await newOrderOf(id) : null;
-    for (const ext of ['srt', 'ass']) {
-      const before = Array.isArray(old[ext]) ? old[ext] : [];
-      for (let i = 0; i < before.length && i < MAX_TRACK; i++) {
-        const oldUrl = before[i] && before[i].url;
-        if (!oldUrl) continue;
-        const now = fresh && Array.isArray(fresh[ext]) && fresh[ext][i] && fresh[ext][i].url;
-        if (now === oldUrl) continue;
-        const r = await clearTrack(id, ext, i + 1, false);
-        if (r.tracks > 0) dropped.push(ext.toUpperCase() + ' ' + (i + 1));
-      }
-    }
-  }
-  return [...new Set(dropped)];
 }
 
 async function onRerequestCallback(cq) {
@@ -736,15 +705,11 @@ async function onRerequestCallback(cq) {
         if (x) araFetch.forgetResults(x[1], +x[2], +x[3]);
       }
     } catch (e) {}
-    const fetched = await fetchTracks('series', r.targetId, undefined, false, 'manual').catch(() => null);
-    const dropped = await clearChangedSlots(cleared, !!fetched);
-    console.log('[إعادة طلب] ' + cleared.ids.join(' + ') + ': ' + cleared.pins + ' ترتيب، ' + cleared.lists + ' قائمة' + (dropped.length ? '، مصحّح انمسح للخانات: ' + dropped.join(' ') : '') + (cleared.failed ? ' (' + cleared.failed + ' خطوة فشلت)' : ''));
+    console.log('[إعادة طلب] ' + cleared.ids.join(' + ') + ': ' + cleared.pins + ' ترتيب، ' + cleared.lists + ' قائمة' + (cleared.failed ? ' (' + cleared.failed + ' خطوة فشلت)' : ''));
     const lines = [cleared.failed
-      ? '⚠️ المسح ما اكتمل (قاعدة البيانات ما ردّت بـ ' + cleared.failed + ' خطوة)، الطلب الجديد تم مع ذلك.'
-      : '🧹 انمسح ترتيب التراكات والقائمة المحفوظة وأعيد الطلب من الصفر بإعدادات الخانات الحالية.'];
-    lines.push(dropped.length
-      ? '🎞 تغيّر مصدر ' + dropped.join('، ') + ' فانمسح مصححه حتى لا يظهر محتوى المصدر القديم، وباقي المصحّح بقى.'
-      : '🎞 التراكات المصحّحة بقت كما هي.');
+      ? '⚠️ المسح ما اكتمل (قاعدة البيانات ما ردّت بـ ' + cleared.failed + ' خطوة)، جاري إعادة الطلب.'
+      : '🧹 انمسح ترتيب التراكات والقائمة المحفوظة. جاري إعادة الطلب بإعدادات الخانات الحالية.',
+      '🎞 التراكات المصحّحة ما انمسحت.'];
     await editMsg(cq.message, r.head.concat(lines.map(x => rtl(x))).join('\n'));
     await onRequest(chatId, rq, 0);
   } finally {
