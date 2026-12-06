@@ -808,7 +808,20 @@ const tmdb = (() => {
       return String(matches && matches[0] && matches[0].original_language || '').toLowerCase();
     } catch (e) { return ''; }
   }
-  return { getTmdbCast, parseStremioId, getOriginalLanguage };
+  const showIds = new Map();
+  // IMDb series id -> TMDB show id (the mapping does not depend on whose key asked).
+  async function findShowId(imdbId, userKey) {
+    if (!/^tt\d{5,12}$/.test(imdbId || '')) return null;
+    const hit = showIds.get(imdbId);
+    if (hit && Date.now() - hit.t < 24 * 3600 * 1000) return hit.id;
+    const found = await tmdbGet('/find/' + imdbId, { external_source: 'imdb_id' }, userKey);
+    const id = Number((found.tv_results || [])[0]?.id ?? (found.tv_episode_results || [])[0]?.show_id);
+    if (!Number.isSafeInteger(id) || id < 1) return null;
+    if (showIds.size >= 500) showIds.delete(showIds.keys().next().value);
+    showIds.set(imdbId, { id, t: Date.now() });
+    return id;
+  }
+  return { getTmdbCast, parseStremioId, getOriginalLanguage, findShowId };
 })();
 
 module.exports = { anilist, animeCast, ceeMap, filler, tmdb };
