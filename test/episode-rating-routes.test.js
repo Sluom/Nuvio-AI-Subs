@@ -77,7 +77,7 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   assert.equal(await display(), original);
 
   target = 'tt0306414:1:1'; kind = 'srt'; content = srtOriginal;
-  assert.match(await display(), /00:01:00,000 --> 00:03:00,000\n\{\\an7\}<font color="#F5C818"><b>IMDb<\/b><\/font> /);
+  assert.match(await display(), /00:01:00,000 --> 00:03:00,000\n\{\\an7\}\{\\fscx67\\fscy67\}<font color="#F5C818"><b>IMDb<\/b><\/font> /);
   kind = 'vtt'; content = 'WEBVTT\n\n00:00:05.000 --> 00:00:06.000\nمثال\n';
   assert.equal(await display(), content, 'WebVTT is not touched');
   kind = 'ass'; content = original;
@@ -100,7 +100,7 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   for (const path of ['/stream-ara.srt', '/stream-ai.srt', '/stream-raw.srt']) {
     const res = respond();
     await route(path)(req(), res);
-    assert.ok(res.content.includes('{\\an7}<font color="#F5C818"><b>IMDb</b></font>'), path + ' live playback');
+    assert.ok(res.content.includes('{\\an7}{\\fscx67\\fscy67}<font color="#F5C818"><b>IMDb</b></font>'), path + ' live playback');
     for (const quiet of [{ prefetch: '1' }, { nopf: '1' }]) {
       const copy = respond();
       await route(path)(req(quiet), copy);
@@ -109,14 +109,40 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   }
   const srt = respond();
   await route('/stream-raw.srt')(req(), srt);
-  const badge = '{\\an7}<font color="#F5C818"><b>IMDb</b></font> <font color="#FFFFFF"><b>8.7</b></font> <font color="#FFFFFF">12k</font>';
-  assert.equal(srt.content, [
+  const tail = '<font color="#F5C818"><b>IMDb</b></font> <font color="#FFFFFF"><b>8.7</b></font> <font color="#FFFFFF">12k</font>';
+  const expected = badge => [
     '1\n00:00:05,000 --> 00:00:06,000\nمثال',
     '2\n00:01:00,000 --> 00:03:00,000\n' + badge,
     '3\n00:01:31,000 --> 00:01:33,500\nسطر ثان\nبسطرين',
     '4\n00:12:00,000 --> 00:14:00,000\n' + badge,
     '5\n00:23:55,000 --> 00:24:00,000\nالنهاية'
-  ].join('\n\n') + '\n\n');
+  ].join('\n\n') + '\n\n';
+  const badge = '{\\an7}{\\fscx67\\fscy67}' + tail;
+  assert.equal(srt.content, expected(badge));
+  // The scale tag stays in its own group: merged with {\an7} it would break the top-left position.
+  assert.ok(!/\{\\an7\\/.test(srt.content));
+  // Players with their own renderer drop every {\...} group and keep {\an7} for the position (Media3 behaviour).
+  const dropped = srt.content.replace(/\{\\an7\}/, '').replace(/\{\\.*?\}/g, '');
+  assert.ok(!dropped.includes('fsc') && dropped.includes('IMDb</b></font> <font color="#FFFFFF"><b>8.7'));
+  assert.ok(logs.some(l => l.startsWith('[IMDb] ') && l.includes('"format":"srt"') && l.includes('"scale":67')));
+  // One switch gives back exactly the previous badge: off, 100, empty-invalid values, or out of range.
+  for (const value of ['100', 'off', '0', 'abc', '10']) {
+    process.env.EPISODE_RATING_SRT_SCALE = value;
+    const plain = respond();
+    await route('/stream-raw.srt')(req(), plain);
+    assert.equal(plain.content, expected('{\\an7}' + tail), 'EPISODE_RATING_SRT_SCALE=' + value);
+  }
+  process.env.EPISODE_RATING_SRT_SCALE = '50';
+  const half = respond();
+  await route('/stream-raw.srt')(req(), half);
+  assert.equal(half.content, expected('{\\an7}{\\fscx50\\fscy50}' + tail));
+  delete process.env.EPISODE_RATING_SRT_SCALE;
+  // A badge from the previous format is recognised too and never doubled.
+  rawBody = expected('{\\an7}' + tail);
+  const old = respond();
+  await route('/stream-raw.srt')(req(), old);
+  assert.equal(old.content, rawBody);
+  rawBody = srtOriginal;
   // Windows-style files keep their line endings and byte order mark; a badge is never added twice.
   rawBody = '\uFEFF' + srtOriginal.replace(/\n/g, '\r\n');
   const crlf = respond();

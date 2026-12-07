@@ -1620,7 +1620,16 @@ function addEpisodeBadge(body, info, trace) {
     return body.slice(0,at) + nl + rows.join(nl) + nl + body.slice(at);
 }
 
-const SRT_BADGE_MARK = '{\\an7}<font color="#F5C818"><b>IMDb</b></font>';
+const SRT_BADGE_MARK = '<font color="#F5C818"><b>IMDb</b></font>';
+
+// Experiment: a libass-based player honours the ASS scale tag inside an SRT cue and draws the badge smaller, while a
+// player with its own renderer simply drops the tag. The tag must sit in its own {} group after {\an7}: merged into
+// one group it breaks the top-left position. EPISODE_RATING_SRT_SCALE=100 (or off) gives exactly the previous output.
+function srtBadgeScale() {
+    const raw = process.env.EPISODE_RATING_SRT_SCALE;
+    const n = raw === undefined || raw === '' ? 67 : Number(raw);
+    return Number.isFinite(n) && n >= 30 && n < 100 ? Math.round(n) : 0;
+}
 
 // SRT has no coordinates of its own, so the badge is a cue pinned to the top-left with the widespread {\an7} tag;
 // colors come from <font>. Cues are kept in time order and renumbered.
@@ -1647,7 +1656,10 @@ function addEpisodeBadgeSrt(body, info, trace) {
     const starts = [60, middle].filter((t, i) => t + 120 <= duration && (i || t + 120 <= middle));
     if (!starts.length) return body;
     const votes = info.votes >= 1e6 ? Math.floor(info.votes / 1e6) + 'm' : info.votes >= 1000 ? Math.floor(info.votes / 1000) + 'k' : String(info.votes);
-    const text = SRT_BADGE_MARK + ' <font color="#FFFFFF"><b>' + info.score.toFixed(1) + '</b></font>' +
+    const scale = srtBadgeScale();
+    if (scale) trace.scale = scale;
+    const text = '{\\an7}' + (scale ? '{\\fscx' + scale + '\\fscy' + scale + '}' : '') + SRT_BADGE_MARK +
+        ' <font color="#FFFFFF"><b>' + info.score.toFixed(1) + '</b></font>' +
         (info.votes ? ' <font color="#FFFFFF">' + votes + '</font>' : '');
     const stamp = n => String(Math.floor(n / 3600)).padStart(2, '0') + ':' + String(Math.floor(n / 60) % 60).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0') + ',000';
     for (const t of starts) {
