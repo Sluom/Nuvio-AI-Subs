@@ -1150,7 +1150,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
         const track = await externalSubs.get(match[1]);
         if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
         res.set('Access-Control-Allow-Origin','*');
-        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt') : track.value.content;
+        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt', req) : track.value.content;
         return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(content);
     } catch { return res.sendStatus(503); }
 });
@@ -1670,7 +1670,7 @@ function addEpisodeBadgeSrt(body, info, trace) {
     return bom + cues.map((c, i) => (i + 1) + nl + c.lines.join(nl)).join(nl + nl) + nl + nl;
 }
 
-async function playbackAss(body, target, tmdbKey, srt) {
+async function playbackAss(body, target, tmdbKey, srt, req) {
     const trace = {};
     try {
         const info = await getEpisodeRating(target, tmdbKey, trace);
@@ -1685,6 +1685,9 @@ async function playbackAss(body, target, tmdbKey, srt) {
         trace.delivery = 'badge_processing_failed';
         return body;
     } finally {
+        // The player's own User-Agent, to learn from real logs which app and device fetched the track.
+        const ua = req && req.headers && req.headers['user-agent'];
+        if (ua) trace.ua = String(ua).replace(/\s+/g, ' ').slice(0, 120);
         console.log('[IMDb] ' + JSON.stringify(trace));
     }
 }
@@ -1746,7 +1749,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
         const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
-        const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt') : content;
+        const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
     } catch (e) {
         console.error('[Raw Sub Error] Track ' + trackNum + ':', e.message);
@@ -1859,7 +1862,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     }
     if (isReady) {
         const content = label === 'ARA-ASS' ? fixStoredAssPunctuation(cached.content) : cached.content;
-        const display = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt') : content;
+        const display = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display);
     }
     if (altWaitBody && cached && cached.status === 'pending' && cached.phase === 'alt') {

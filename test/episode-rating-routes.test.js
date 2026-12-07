@@ -161,6 +161,21 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   assert.equal(vtt.content, rawBody);
   rawBody = original;
 
+  // The log line names the player that fetched the track (trimmed), and has no ua key when there is no header.
+  const tvUa = 'Mozilla/5.0 (Linux; Android 13; Android TV)   AppleWebKit/537.36 ' + 'x'.repeat(200);
+  const before = logs.length;
+  await route('/stream-raw.ass')({ ...req(), headers: { 'user-agent': tvUa } }, respond());
+  const withUa = logs.slice(before).find(l => l.startsWith('[IMDb] '));
+  const uaValue = JSON.parse(withUa.slice(7)).ua;
+  assert.equal(uaValue.length, 120);
+  assert.ok(uaValue.startsWith('Mozilla/5.0 (Linux; Android 13; Android TV) AppleWebKit/537.36 xxx'), 'spaces are collapsed');
+  const mark = logs.length;
+  await route('/stream-raw.ass')(req(), respond());
+  assert.ok(!('ua' in JSON.parse(logs.slice(mark).find(l => l.startsWith('[IMDb] ')).slice(7))));
+  const markExternal = logs.length;
+  await external({ params: { config, track: 'a'.repeat(24) + '.ass' }, headers: { 'user-agent': 'Nuvio/1.2 test' }, shortId: 'x' }, respond());
+  assert.equal(JSON.parse(logs.slice(markExternal).find(l => l.startsWith('[IMDb] ')).slice(7)).ua, 'Nuvio/1.2 test');
+
   _test.reset();
   const noKey = respond();
   rawBody = original;
