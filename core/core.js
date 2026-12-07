@@ -1044,10 +1044,15 @@ const prefetch = (() => {
           const videos = (res.data && res.data.meta && Array.isArray(res.data.meta.videos)) ? res.data.meta.videos : [];
           const counts = new Map();
           const rel = new Map();
+          const episodes = new Map();
           for (const v of videos) {
               const vs = parseInt(v.season, 10);
               const ve = parseInt(v.episode != null ? v.episode : v.number, 10);
-              if (!isNaN(vs) && vs > 0 && !isNaN(ve) && ve > 0 && ve > (counts.get(vs) || 0)) counts.set(vs, ve);
+              if (Number.isInteger(vs) && vs > 0 && Number.isInteger(ve) && ve > 0) {
+                  if (ve > (counts.get(vs) || 0)) counts.set(vs, ve);
+                  if (!episodes.has(vs)) episodes.set(vs, new Set());
+                  episodes.get(vs).add(ve);
+              }
               if (!isNaN(vs) && vs > 0 && !isNaN(ve) && ve > 0 && v.released) {
                   const t = Date.parse(v.released);
                   if (!isNaN(t)) rel.set(vs + ':' + ve, t);
@@ -1058,12 +1063,34 @@ const prefetch = (() => {
               const oldest = seasonCountsCache.keys().next().value;
               if (oldest) seasonCountsCache.delete(oldest);
           }
-          const entry = { counts, rel, at: Date.now() };
+          const entry = { counts, rel, episodes, at: Date.now() };
           seasonCountsCache.set(imdbId, entry);
           return entry;
       } catch (e) {
           return null;
       }
+  }
+
+  async function alternateEpisodeListId(targetId) {
+      const match = /^(tt\d+):([1-9]\d*):([1-9]\d*)$/.exec(String(targetId));
+      if (!match) return null;
+      const [, imdb, s, e] = match;
+      const season = Number(s), episode = Number(e);
+      if (!Number.isSafeInteger(season) || !Number.isSafeInteger(episode)) return null;
+      const info = await getSeasonInfo(imdb);
+      if (!info || info.counts.size < 2 || !info.counts.has(1)) return null;
+      const first = info.counts.get(1);
+      if (season === 1 && episode <= first) return null;
+      if (season > 1 && !info.episodes.get(season)?.has(episode)) return null;
+      let before = 0;
+      for (let n = 1; n <= info.counts.size; n++) {
+          const count = info.counts.get(n);
+          if (!count || info.episodes.get(n)?.size !== count) return null;
+          if (season > 1 && n === season) return imdb + ':1:' + (before + episode);
+          if (season === 1 && n > 1 && episode <= before + count) return imdb + ':' + n + ':' + (episode - before);
+          before += count;
+      }
+      return null;
   }
 
   function episodeExists(counts, season, ep) {
@@ -1273,6 +1300,7 @@ const prefetch = (() => {
 
   return {
       episodeExists,
+      alternateEpisodeListId,
       getReleaseMs,
       getNextEpisodeTargetId,
       resolveNextEpisodeTargetId,

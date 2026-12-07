@@ -11,6 +11,7 @@ const { setWyzieKey } = require('./sources/wyzie');
 const { fixStoredAssPunctuation, handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
 const {
     cancelNextEpisodePrefetch,
+    alternateEpisodeListId,
     scheduleNextEpisodePrefetch,
     activatePendingNextEpTimer
 } = require('./core/core').prefetch;
@@ -1242,46 +1243,58 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8)
             + (aiAlways ? ':ai' : '');
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
-        if (canReuseList && !wantsFresh) {
-            const saved = await Promise.race([db.loadList(targetId, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
-            if (saved && saved.v === 1 && (!aiAlways || saved.aiAlways === true) && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
-                finalTargetId = saved.finalTargetId || targetId;
-                console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
-                const preferred = srcpins.firstSlots(pins).filter(pin => pin.track === 1);
-                const matchedPreferred = new Set();
-                const counts = new Map();
-                const subtitles = saved.subs.map(s => {
-                    let path = s.path;
-                    if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
-                        path += '&ratingId=' + encodeURIComponent(targetId);
+        const lookedUp = new Set();
+        const readSaved = async id => {
+            if (!canReuseList || wantsFresh || !id || lookedUp.has(id)) return null;
+            lookedUp.add(id);
+            const saved = await Promise.race([db.loadList(id, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
+            return saved && saved.v === 1 && (!aiAlways || saved.aiAlways === true) &&
+                Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-')) ? saved : null;
+        };
+        const readEpisodeList = async id => {
+            const saved = await readSaved(id);
+            if (saved || !canReuseList || wantsFresh) return saved;
+            return readSaved(await alternateEpisodeListId(id));
+        };
+        const serveSaved = async saved => {
+            finalTargetId = saved.finalTargetId || targetId;
+            console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
+            const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
+            const preferred = srcpins.firstSlots(pins).filter(pin => pin.track === 1);
+            const matchedPreferred = new Set();
+            const counts = new Map();
+            const subtitles = saved.subs.map(s => {
+                let path = s.path;
+                if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
+                    path += '&ratingId=' + encodeURIComponent(targetId);
+                }
+                const track = { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player };
+                if (fromBot) {
+                    if (s.rel) track.rel = s.rel;
+                    if (s.source) track.source = s.source;
+                }
+                const corrected = /\/stream-ara\.(srt|ass)\?/.exec(path);
+                if (corrected && pins.length) {
+                    const url = new URL(track.url);
+                    const site = s.source || /^trans-(.+)-ara-/.exec(track.id)?.[1];
+                    const item = { url: url.searchParams.get('url'), _site: site, name: s.rel };
+                    const matches = pin => pin.kind === corrected[1] && !!site && srcpins.matches({ ...pin, strictPack: true }, item);
+                    if (fromBot && pins.some(matches)) track.pinned = true;
+                    if (preferred.some(matches)) {
+                        matchedPreferred.add(corrected[1]);
+                        if (isPrefetch) track.sourcePinned = true;
                     }
-                    const track = { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player };
-                    if (fromBot) {
-                        if (s.rel) track.rel = s.rel;
-                        if (s.source) track.source = s.source;
-                    }
-                    const corrected = /\/stream-ara\.(srt|ass)\?/.exec(path);
-                    if (corrected && pins.length) {
-                        const url = new URL(track.url);
-                        const site = s.source || /^trans-(.+)-ara-/.exec(track.id)?.[1];
-                        const item = { url: url.searchParams.get('url'), _site: site, name: s.rel };
-                        const matches = pin => pin.kind === corrected[1] && !!site && srcpins.matches({ ...pin, strictPack: true }, item);
-                        if (fromBot && pins.some(matches)) track.pinned = true;
-                        if (preferred.some(matches)) {
-                            matchedPreferred.add(corrected[1]);
-                            if (isPrefetch) track.sourcePinned = true;
-                        }
-                    }
-                    if (!bgQuality) track.player = savedPlayerLabel(track, counts);
-                    return track;
-                });
-                const missingPins = priorityPins && fromBot && saved.pinMeta
-                    ? preferred.filter(pin => !matchedPreferred.has(pin.kind)).map(pin => pin.kind)
-                    : [];
-                return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
-            }
-        }
+                }
+                if (!bgQuality) track.player = savedPlayerLabel(track, counts);
+                return track;
+            });
+            const missingPins = priorityPins && fromBot && saved.pinMeta
+                ? preferred.filter(pin => !matchedPreferred.has(pin.kind)).map(pin => pin.kind)
+                : [];
+            return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
+        };
+        const savedAtEntry = await readEpisodeList(targetId);
+        if (savedAtEntry) return serveSaved(savedAtEntry);
         const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
         let subtitlesData = [];
 
@@ -1310,12 +1323,18 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 finalType = 'series';
             }
         }
+        if (finalTargetId !== targetId) {
+            const mappedList = await readEpisodeList(finalTargetId);
+            if (mappedList) return serveSaved(mappedList);
+        }
         const ratingId = finalTargetId;
         if (!originalKitsuId && /^tt\d+:\d+:\d+$/.test(finalTargetId)) {
             const alt = await resolveAbsoluteTtId(finalTargetId);
             if (alt) {
                 finalTargetId = alt;
                 finalType = 'series';
+                const mappedList = await readSaved(alt);
+                if (mappedList) return serveSaved(mappedList);
             }
         }
         if (/^tt\d+/.test(finalTargetId) && finalType !== 'movie' && finalType !== 'series') {

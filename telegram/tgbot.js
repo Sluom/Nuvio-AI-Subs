@@ -675,6 +675,8 @@ const orderKeyOf = id => 'corr_pins_' + id + TRACKS_TAG;
 
 async function dropListAndOrder(targetId) {
   const ids = await idsOf(targetId);
+  const alt = await withTimeout(require('../core/core').prefetch.alternateEpisodeListId(targetId), STEP_TIMEOUT_MS);
+  if (alt && !ids.includes(alt)) ids.push(alt);
   const res = { ids, pins: 0, lists: 0, failed: 0 };
   for (const id of ids) {
     const key = orderKeyOf(id);
