@@ -557,7 +557,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode) {
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
-      out.push({ ext, track, site, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai ? s.displayNumber : track, pinned: s.pinned === true, path: u.pathname + u.search,
+      out.push({ ext, track, site, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai ? s.displayNumber : track, pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
         source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
@@ -657,7 +657,7 @@ function trackRows(h, r) {
   // Group corrected ARA before AI while preserving each button's original index.
   for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
     const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
-      text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : ''),
+      text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
       style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));

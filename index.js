@@ -1187,14 +1187,18 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 track.sourceLang = player.sourceLang || 'ai';
                 track.displayNumber = player.number;
             }
-            if (fromBot && req.query.download === '1' && player) {
+            const download = fromBot && req.query.download === '1' && player;
+            const manual = fromBot && req.query.manual === '1';
+            if (download || manual) {
                 const url = new URL(track.url);
                 const route = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(url.pathname);
                 if (route) {
-                    if (route[1] === 'raw') track.siteNumber = player.number;
-                    track.site = player.site;
-                    track.sourceId = player.sourceId;
-                    if (player.sourceLang) track.sourceLang = player.sourceLang;
+                    if (download) {
+                        if (route[1] === 'raw') track.siteNumber = player.number;
+                        track.site = player.site;
+                        track.sourceId = player.sourceId;
+                        if (player.sourceLang) track.sourceLang = player.sourceLang;
+                    }
                     if (route[1] !== 'raw') {
                         const label = (route[1] === 'ara' ? 'ARA-' : '') + route[2].toUpperCase();
                         try {
