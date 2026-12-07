@@ -1178,6 +1178,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
         body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
+            if (!fromBot) {
+                delete track.rel;
+                delete track.source;
+            }
             if (!bgQuality) {
                 const { id, title } = player || track;
                 return id ? { ...track, id, title } : track;
@@ -1232,32 +1236,53 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         return res.json(body);
     }
     try {
-        const wantsFresh = String(req.query.bgq || '') === '1';
-        const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
+        const canReuseList = !preview && req.query.download !== '1';
+        const wantsFresh = fromBot && req.query.manual === '1' && req.query.refresh === '1';
+        const aiAlways = showAiAlways();
+        const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8)
+            + (aiAlways ? ':ai' : '');
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
-        const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
-        if (!wantsFresh && !showAiAlways()) {
+        if (canReuseList && !wantsFresh) {
             const saved = await Promise.race([db.loadList(targetId, listKeyHash), sleep(LIST_READ_MS).then(() => null)]).catch(() => null);
-            if (saved && saved.v === 1 && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
-                const pinsMoved = needsPinSearch && await srcpins.changedSince(saved.finalTargetId || targetId, saved.savedAt);
-                if (!pinsMoved) {
-                    finalTargetId = saved.finalTargetId || targetId;
-                    console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
-                    const counts = new Map();
-                    const subtitles = saved.subs.map(s => {
-                        let path = s.path;
-                        if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
-                            path += '&ratingId=' + encodeURIComponent(targetId);
+            if (saved && saved.v === 1 && (!aiAlways || saved.aiAlways === true) && Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-'))) {
+                finalTargetId = saved.finalTargetId || targetId;
+                console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
+                const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
+                const preferred = srcpins.firstSlots(pins).filter(pin => pin.track === 1);
+                const matchedPreferred = new Set();
+                const counts = new Map();
+                const subtitles = saved.subs.map(s => {
+                    let path = s.path;
+                    if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
+                        path += '&ratingId=' + encodeURIComponent(targetId);
+                    }
+                    const track = { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player };
+                    if (fromBot) {
+                        if (s.rel) track.rel = s.rel;
+                        if (s.source) track.source = s.source;
+                    }
+                    const corrected = /\/stream-ara\.(srt|ass)\?/.exec(path);
+                    if (corrected && pins.length) {
+                        const url = new URL(track.url);
+                        const site = s.source || /^trans-(.+)-ara-/.exec(track.id)?.[1];
+                        const item = { url: url.searchParams.get('url'), _site: site, name: s.rel };
+                        const matches = pin => pin.kind === corrected[1] && !!site && srcpins.matches({ ...pin, strictPack: true }, item);
+                        if (fromBot && pins.some(matches)) track.pinned = true;
+                        if (preferred.some(matches)) {
+                            matchedPreferred.add(corrected[1]);
+                            if (isPrefetch) track.sourcePinned = true;
                         }
-                        const track = { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player };
-                        if (!bgQuality) track.player = savedPlayerLabel(track, counts);
-                        return track;
-                    });
-                    return respond({ subtitles });
-                }
-                console.log('[قائمة محفوظة ↻] ' + targetId + ' ⟵ التثبيت تغيّر بعد حفظها أو تعذر التحقق منه، بحث جديد (خلفية)');
+                    }
+                    if (!bgQuality) track.player = savedPlayerLabel(track, counts);
+                    return track;
+                });
+                const missingPins = priorityPins && fromBot && saved.pinMeta
+                    ? preferred.filter(pin => !matchedPreferred.has(pin.kind)).map(pin => pin.kind)
+                    : [];
+                return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
             }
         }
+        const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
         let subtitlesData = [];
 
         let finalType = req.params.type;
@@ -1322,10 +1347,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 subdlKey: addonCfg.subdlKey,
                 subsourceKey: addonCfg.subsourceKey,
                 sharedOsPromise,
-                isPrefetch: bgQuality, preview, priorityPins
+                isPrefetch: bgQuality, preview, priorityPins, noCache: wantsFresh
             }).catch(err => {
                 console.error('[لوغ الفحص] خطأ أثناء جلب الترجمات العربية:', err.message);
-                return { srt: [], ass: [], correctorSrt: [] };
+                return { srt: [], ass: [], correctorSrt: [], partial: true };
             }),
             sharedOsPromise,
             getOpenSubtitlesEnglish({
@@ -1365,7 +1390,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             osHi = srtOnly.filter(s => isHearingImpairedSub(s)).sort(byEng);
         }
         const hasReadyArabic = (arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0;
-        const priSubs = (hasReadyArabic && !showAiAlways()) ? [] : await getHebHindiSubs({
+        const priSubs = (hasReadyArabic && !aiAlways) ? [] : await getHebHindiSubs({
             type: finalType, targetId: finalTargetId,
             imdbId: assImdbId, season: assSeason, episode: assEpisode,
             osList: subtitlesData,
@@ -1374,7 +1399,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }).catch(() => []);
         const hebrewSubs = priSubs.filter(sub => srcOf(sub) === 'he');
         let extClean = [], extHi = [], subdlSubs = [], subsourceSubs = [], extFetched = false;
-        const skipForeignExt = hasReadyArabic && !showAiAlways();
+        const skipForeignExt = hasReadyArabic && !aiAlways;
         if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS + ALT_MAX_CANDIDATES) {
             extFetched = true;
             [subdlSubs, subsourceSubs] = await Promise.all([
@@ -1462,7 +1487,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source } : {}),
+                    rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source,
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
@@ -1478,13 +1503,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(fromBot ? { rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source } : {}),
+                    rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source,
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
             }
         }
-        const hasArabic = !showAiAlways() && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
+        const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
         if (!hasArabic && srtPool.length > 0) {
             const srtSubs = await aiSlots.list(aiSlotKey(finalTargetId, 'srt', addonCfg), srtPool);
             for (let i = 0; i < srtSubs.length; i++) {
@@ -1516,15 +1541,15 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs, extFetched });
         const liveOpen = !isPrefetch && !fromBot;
         const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
-        const savesList = !preview && req.query.download !== '1' && !pinGap;
-        if (savesList && hasReadyArabic && !showAiAlways() && !arabicSubs.partial && transSubs.length > 0) {
+        const savesList = canReuseList && !pinGap;
+        if (savesList && !arabicSubs.partial && transSubs.length > 0) {
             const stored = [];
             for (const s of transSubs) {
                 if (!s || typeof s.url !== 'string' || !s.url.startsWith(urlPrefix + '/stream-')) { stored.length = 0; break; }
-                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, path: s.url.slice(urlPrefix.length) });
+                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, path: s.url.slice(urlPrefix.length) });
             }
             if (stored.length) {
-                db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, subs: stored })
+                db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, aiAlways, pinMeta: true, subs: stored })
                     .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (' + db.LISTS_TTL_DAYS + ' يوم)'); })
                     .catch(() => {});
             }

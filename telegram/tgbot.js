@@ -528,11 +528,11 @@ function parseRequest(text) {
   return m[2] ? { imdb, season: +m[2], episode: +m[3], targetId: imdb + ':' + +m[2] + ':' + +m[3] } : { imdb, targetId: imdb };
 }
 
-async function fetchTracks(type, targetId, rawOverride, batch, mode) {
+async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = false) {
   const rawCfg = rawOverride || ctx.rawConfig;
   const path = (rawCfg ? '/' + encodeURIComponent(rawCfg) : '')
     + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1' + (batch ? '&batch=1' : '')
-    + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : '');
+    + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : '') + (refresh ? '&refresh=1' : '');
   const hdrs = { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto };
   if (rawOverride) hdrs['x-nuvio-nonote'] = '1';
   const r = await axios.get('http://127.0.0.1:' + PORT + path, {
@@ -581,7 +581,7 @@ async function startPath(path, nopf) {
 
 const rerequesting = new Set();
 
-async function onRequest(chatId, rq, count) {
+async function onRequest(chatId, rq, count, refresh = false) {
   const send = (text, codes) => tg('sendMessage', { chat_id: chatId, text, ...(codes && codes.length ? { entities: codeIn(text, codes) } : {}), disable_web_page_preview: true });
   try {
     const isEp = !!rq.season;
@@ -619,7 +619,7 @@ async function onRequest(chatId, rq, count) {
       allMode = plan.mode;
     }
     const wait = await send(rtl('🔎 جاري جلب التراكات لـ ' + latin(title) + '... (جودة التجهيز بالخلفية، قد ياخذ حتى دقيقة)'));
-    const tracks = await fetchTracks(type, rq.targetId, undefined, !!count, count ? undefined : 'manual');
+    const tracks = await fetchTracks(type, rq.targetId, undefined, !!count, count ? undefined : 'manual', refresh);
     const head = [rtl('🎬 ' + latin(title) + ' ' + latin('(' + rq.imdb + ')'))];
     if (isEp) {
       let ep = null;
@@ -662,7 +662,7 @@ function trackRows(h, r) {
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
   }
-  if (!r.count && /^tt\d+:\d+:\d+$/.test(r.targetId)) rows.push([{ text: '🔁 إعادة الطلب', callback_data: 'rr:' + h }]);
+  if (!r.count && /^tt\d+(?::\d+:\d+)?$/.test(r.targetId)) rows.push([{ text: '🔁 إعادة الطلب', callback_data: 'rr:' + h }]);
   if (r.count) {
     const models = BATCH_MODELS.map(m => ({ text: ((r.model || '') === m.model ? '✅ ' : '') + '🧠 ' + m.label, callback_data: 'bm:' + h + ':' + m.code }));
     rows.push(models.slice(0, 2), models.slice(2));
@@ -692,7 +692,7 @@ async function onRerequestCallback(cq) {
   const r = m && reqs.get(m[1]);
   const chatId = cq.message && cq.message.chat && cq.message.chat.id;
   const rq = r && parseRequest(r.targetId);
-  if (!r || !rq || !rq.season || r.count || !chatId) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
+  if (!r || !rq || r.count || !chatId) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
   if (rerequesting.has(r.targetId)) { await answerCb(cq, 'إعادة الطلب جارية لهذي الحلقة'); return; }
   rerequesting.add(r.targetId);
   try {
@@ -713,7 +713,7 @@ async function onRerequestCallback(cq) {
       : '🧹 انمسح ترتيب التراكات والقائمة المحفوظة. جاري إعادة الطلب بإعدادات الخانات الحالية.',
       '🎞 التراكات المصحّحة ما انمسحت.'];
     await editMsg(cq.message, r.head.concat(lines.map(x => rtl(x))).join('\n'));
-    await onRequest(chatId, rq, 0);
+    await onRequest(chatId, rq, 0, true);
   } finally {
     rerequesting.delete(r.targetId);
   }
