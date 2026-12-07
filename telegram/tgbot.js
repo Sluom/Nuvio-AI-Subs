@@ -653,8 +653,10 @@ const BATCH_MODELS = [
 
 function trackRows(h, r) {
   const rows = [];
-  for (const ext of ['srt', 'ass']) {
-    const row = r.tracks.map((t, i) => ({ t, i })).filter(x => x.t.ext === ext).map(x => ({
+  const indexed = r.tracks.map((t, i) => ({ t, i }));
+  // Group corrected ARA before AI while preserving each button's original index.
+  for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
+    const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
       text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : ''),
       style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
