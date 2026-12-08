@@ -10,7 +10,7 @@ const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araF
 
 const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
-  TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
+  TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
   describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity,
   bookKey
@@ -738,7 +738,7 @@ Rules:
 2. Keep every \\N line break exactly where it is. NEVER merge lines, split lines or add lines.
 3. Keep every dash "-" exactly at the start of its line. Never add a dash to a line that has none.
 4. Sentence marks: end each sentence with . or ! or ؟ as the meaning requires, and use ، and ؛ where natural. Keep every existing "..." exactly where it is. Use the read-only context to see whether a sentence continues in the next entry or continues from the previous one: do NOT end an entry with a full stop if its sentence continues in the next entry. Any line that already ends with "؟", "!" or ":" keeps it EXACTLY; never remove it, never change it, never add another mark after it.
-5. PERSON NAMES (names of people or characters, even when a prefix such as ل ب و ك ف is attached to the word): wrap the whole name in quotation marks ONLY, like "سالي". NEVER use parentheses () for people.
+5. PERSON NAMES (names of people or characters): wrap only the bare name in quotation marks ONLY, like "سالي". When a prefix such as و ف ب ل ك is attached to the name, keep the prefix OUTSIDE the quotes, glued to the opening quotation mark with no space and no tatweel: وسالي becomes و"سالي", لسالي becomes ل"سالي". NEVER use parentheses () for people.
 6. ENTITIES & PLACES (companies, brands, cities, countries, institutions, organizations, dishes): wrap them in parentheses ONLY, like (لندن) or (أبل). NEVER use quotation marks "" for them. If you are not sure that a word is a name, leave it with no mark.
 7. "q" tells you how the original entry was quoted. "whole" = the whole entry is ONE quotation: put one opening quotation mark right before the first word of the first line and one closing quotation mark right after the last word of the last line, and add NO other quotation marks inside this entry. "open" = the quotation continues in the next entry: put only one opening quotation mark right before the first word, and no other quotation marks. "close" = the quotation began in an earlier entry: put only one closing quotation mark right after the last word, and no other quotation marks. An entry without "q" is not quoted as a whole.If "q" is an array, it has one value per line, in order: apply each value to its own line only; null means that line is not quoted.
 8. NEVER output square brackets [ ].
@@ -1146,6 +1146,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     const blocked = new Set((Array.isArray(pins?.blocked) ? pins.blocked : []).map(bookKey));
     let tflags = null;
+    const prefixStats = { split: 0 };
     if (TRANSLATOR_MODE) {
       cues.forEach((c, i) => { if (eligible[i]) finalTexts[i] = splitGluedPrefixes(c.text, finalTexts[i]); });
       tflags = cues.map((c, i) => (eligible[i] ? translatorFlags(c.text, finalTexts[i]) : null));
@@ -1170,7 +1171,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
       book = applyPins(book, pins);
-      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags);
+      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags, prefixStats);
     } else {
       if (!namesLoadedFromCache && book) {
         try {
@@ -1187,7 +1188,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       outTexts = applyNameBook(propagateNames(finalTexts, eligible, kinds, book), eligible, book);
     }
     
-    outTexts = outTexts.map((t, i) => (eligible[i] ? keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t), book) : t));
+    outTexts = outTexts.map((t, i) => (eligible[i] ? joinSplitPrefixes(cues[i].text, keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t, prefixStats), book), book, prefixStats) : t));
+    if (prefixStats.split) console.log(`\u200F[الأسماء ✂] فصلت السابقة خارج التنصيص في ${prefixStats.split} موضع`);
 
     const changed = [];
     outTexts.forEach((t, i) => {

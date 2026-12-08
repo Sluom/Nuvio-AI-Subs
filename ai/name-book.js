@@ -400,9 +400,27 @@ function splits(k) {
     if (!PRE_OK.test(pre)) continue;
     const base = k.slice(n);
     out.push({ n, pre, base });
-    if (pre.endsWith('ل') && base[0] === 'ل') out.push({ n, pre, base: 'ا' + base });
+    if (pre.endsWith('ل') && base[0] === 'ل') out.push({ n, pre, base: 'ا' + base, elided: true });
   }
   return out;
+}
+// A confirmed person name that carries a glued prefix is written PREFIX + "name", never "PREFIXname".
+// Kashida (U+0640) joins the prefix to the opening quote, except after a lone و or أ.
+const MARK_CHARS = /[ً-ٰٟـ]/;
+// Whole words that are names or ordinary words by themselves: a prefix is never peeled off these on a guess.
+const standsAlone = k => DENY_COMBINED.has(k) || ALWAYS_AMBIG.has(k);
+// Length of the first n letters of a raw token, with the marks and kashida that belong to them.
+function rawPrefixLength(raw, n) {
+  let letters = 0, i = 0;
+  for (; i < raw.length; i++) {
+    if (!MARK_CHARS.test(raw[i])) { if (letters === n) break; letters++; }
+  }
+  return i;
+}
+function shapePrefix(rawPrefix) {
+  const bare = rawPrefix.replace(/ـ/g, '');
+  const letters = bare.replace(/[ً-ٰٟ]/g, '');
+  return letters === 'و' || letters === 'أ' ? bare : bare + 'ـ';
 }
 function makeBook(map) {
   let strong = new Set();
@@ -421,9 +439,19 @@ function makeBook(map) {
           if (!okShort) continue;
         }
       }
-      return { key, e, pre: sp.pre };
+      // peel: the prefix may be written outside the quotes. Never when the whole word is a name or word on its own,
+      // or when dropping only the first of two prefix letters leaves one (بسام / وبسام), or for the lam-lam elision.
+      const peel = sp.n > 0 && !sp.elided && !standsAlone(keys[0]) && !(sp.n > 1 && standsAlone(keys[0].slice(1)));
+      return { key, e, pre: sp.pre, peel };
     }
     return null;
+  }
+  // A raw أ in front of a name the translator marked, with a base of four letters or more and an unambiguous entry.
+  function alefSplit(raw, keys, marked) {
+    if (!marked || raw[0] !== 'أ' || keys[0].length < 5 || standsAlone(keys[0])) return null;
+    const key = [keys[0].slice(1), ...keys.slice(1)].join(' ');
+    const e = map.get(key);
+    return e && !e.ambig && e.kind === 'person' ? { key, e, pre: 'ا', peel: true } : null;
   }
   function findMatches(s) {
     const prot = [];
@@ -447,7 +475,8 @@ function makeBook(map) {
           if (!ok) continue;
           if (n === 1 && FUNC_RAW.has(rawNorm(toks[i].t))) continue;
           const marked = inRange(unw, toks[i].a);
-          const r = lookupKeys(toks.slice(i, i + n).map(x => x.k), marked);
+          const keys = toks.slice(i, i + n).map(x => x.k);
+          const r = lookupKeys(keys, marked) || alefSplit(toks[i].t, keys, marked);
           if (!r || (crossesLine && !(r.e.pinned && r.e.kind === 'entity'))) continue;
           const prev = toks[i - 1];
           const next = toks[i + n];
@@ -458,7 +487,7 @@ function makeBook(map) {
             (prevAdj && CTX_BEFORE_AMBIG.has(prev.k)) ||
             (nextAdj && CTX_AFTER_AMBIG.has(next.k))
           );
-          hit = { a: toks[i].a, b: toks[i + n - 1].b, n, key: r.key, e: r.e, marked, voc, badCtx };
+          hit = { a: toks[i].a, b: toks[i + n - 1].b, n, key: r.key, e: r.e, marked, voc, badCtx, preLen: r.peel ? rawPrefixLength(toks[i].t, r.pre.length) : 0 };
         }
       }
       if (hit) { out.push(hit); i += hit.n; } else i++;
@@ -516,14 +545,21 @@ function makeBook(map) {
     }
     return m.marked;
   };
-  function apply(text, fl = null, allowUnwrap = true) {
+  function apply(text, fl = null, allowUnwrap = true, stats = null) {
     const { s, tags } = prepare(String(text));
     const runs = TRANSLATOR_MODE && fl ? [...s.matchAll(TOKEN_RE)].map(r => [r.index, r.index + r[0].length]) : null;
     const idxAt = pos => (runs ? runs.findIndex(r => pos >= r[0] && pos < r[1]) : -1);
     let out = '', pos = 0;
     for (const m of findMatches(s)) {
       if (!(TRANSLATOR_MODE ? allowedNew(m, fl, idxAt(m.a), idxAt(m.b - 1), allowUnwrap) : allowedOld(m))) continue;
-      out += s.slice(pos, m.a) + wrap(s.slice(m.a, m.b).replace(MARK_RE, ''), m.e.kind);
+      const raw = s.slice(m.a, m.b);
+      if (m.preLen > 0 && m.e.kind === 'person') {
+        // The prefix stays outside the quotes; only the bare name is quoted.
+        out += s.slice(pos, m.a) + shapePrefix(raw.slice(0, m.preLen)) + wrap(raw.slice(m.preLen).replace(MARK_RE, ''), 'person');
+        if (stats) stats.split++;
+      } else {
+        out += s.slice(pos, m.a) + wrap(raw.replace(MARK_RE, ''), m.e.kind);
+      }
       pos = m.b;
     }
     out += s.slice(pos);
@@ -563,11 +599,11 @@ function describeBook(book) {
     return `\u200F[قاموس الأسماء 📝] ${list.length}: ${list.join('، ')} | ★=غامض (يتنصص فقط لو علّمه المترجم) (م)=مكان/جهة (ذ)=من ذاكرة المسلسل`;
   } catch (e) { return ''; }
 }
-function applyNameBook(texts, eligible, book, flagsArr = null) {
+function applyNameBook(texts, eligible, book, flagsArr = null, stats = null) {
   if (!book || !book.size) return texts;
   if (!TRANSLATOR_MODE) book.prime(texts, eligible);
   const allowUnwrap = book.complete !== false;
-  return texts.map((t, i) => (eligible[i] ? book.apply(t, flagsArr ? flagsArr[i] : null, allowUnwrap) : t));
+  return texts.map((t, i) => (eligible[i] ? book.apply(t, flagsArr ? flagsArr[i] : null, allowUnwrap, stats) : t));
 }
 // Work in the visible text, but apply edits at the original positions so ASS and HTML tags survive.
 function nameMarkSpans(text) {
@@ -669,6 +705,7 @@ function applyNameExclusions(original, corrected, blocked) {
   const edits = [];
   const remove = p => {
     edits.push([p.open, 1, ''], [p.close, 1, '']);
+    if (corrected[p.open - 1] === '\u0640') edits.push([p.open - 1, 1, '']);
   };
   const neutralMarks = new Map();
   for (const p of out.pairs) {
@@ -882,7 +919,11 @@ const ARW = '[\\u0621-\\u065F\\u0670-\\u06D3]+';
 const ARW_G = new RegExp(ARW, 'g');
 const ARP = ARW + '(?: ' + ARW + '){0,2}';
 const QCH = '["\\u201C\\u201D\\u00AB\\u00BB]';
-const T_SPAN = new RegExp('(?<![\\p{L}\\p{N}])' + QCH + '(' + ARP + ')[.,\\u060C\\u061B\\u2026!\\u061F?:]{0,3}' + QCH + '(?![\\p{L}\\p{N}])|\\((' + ARP + ')\\)|\\)(' + ARP + ')\\(', 'gu');
+// An opening quote counts when it follows a non-letter, or a lone prefix (و ف ب ل ك أ and their pairs) that starts a word.
+const T_MARKS = '[\\u064B-\\u065F\\u0670\\u0640]*';
+const T_PREFIX = '(?:\\u0623' + T_MARKS + '|[\\u0648\\u0641]' + T_MARKS + '(?:[\\u0628\\u0644\\u0643]' + T_MARKS + ')?|[\\u0628\\u0644\\u0643]' + T_MARKS + ')';
+const T_OPEN_OK = '(?:(?<![\\p{L}\\p{N}])|(?<=(?<![\\p{L}\\p{N}])' + T_PREFIX + '))';
+const T_SPAN = new RegExp(T_OPEN_OK + QCH + '(' + ARP + ')[.,\\u060C\\u061B\\u2026!\\u061F?:]{0,3}' + QCH + '(?![\\p{L}\\p{N}])|\\((' + ARP + ')\\)|\\)(' + ARP + ')\\(', 'gu');
 function scanTranslator(text) {
   const { masked } = maskTags(text);
   const toks = [...masked.matchAll(ARW_G)].map(m => ({ k: nameKey(m[0]), a: m.index, b: m.index + m[0].length }));
@@ -924,13 +965,27 @@ function translatorFlags(orig, fin) {
   pos = 0;
   return ft.map(k => {
     const a = pos, b = pos + k.length; pos = b;
-    let f = 0;
-    spans.forEach(([x, y], j) => { if (x < b && y > a) f = Math.max(f, o.flags[j]); });
-    return f;
+    let f = 0, whole = 0;
+    spans.forEach(([x, y], j) => { if (x < b && y > a) { f = Math.max(f, o.flags[j]); whole = Math.max(whole, y - x); } });
+    // A prefix already split off a longer marked word (و"ساسكي" from "وساسكي") is not itself marked.
+    return f > 0 && whole > k.length && PRE_SHAPED.test(k) ? 0 : f;
   });
 }
 const PRE_ONLY = /^(?:[وف][بلك]?|[بلك])$/;
-const DIACRITIC_CHAR = /[\u064B-\u065F\u0670\u0640]/;
+const PRE_SHAPED = /^(?:[وف][بلك]?|[بلك]|ا)$/;
+const DIACRITIC_CHAR = /[ً-ٰٟـ]/;
+// A lone prefix token: one of the eleven, or a raw أ (its key equals a bare alif, so the raw text decides).
+const isPrefixRaw = raw => PRE_ONLY.test(nameKey(raw)) || raw.replace(/[ً-ٰٟـ]/g, '') === 'أ';
+// Key positions (letters counted without marks) of names the translator wrote right behind a glued prefix: و"X" ب(X).
+function gluedAfterPrefix(o, om) {
+  const need = new Set();
+  let pos = 0;
+  o.toks.forEach((t, j) => {
+    if (j > 0 && o.flags[j] >= 1 && o.flags[j] <= 3 && isPrefixRaw(om.slice(o.toks[j - 1].a, o.toks[j - 1].b)) && /^["(“«]$/.test(om.slice(o.toks[j - 1].b, t.a))) need.add(pos);
+    pos += t.k.length;
+  });
+  return need;
+}
 function splitGluedPrefixes(orig, fin) {
   const o = scanTranslator(orig);
   const { masked, tags } = maskTags(fin);
@@ -938,12 +993,7 @@ function splitGluedPrefixes(orig, fin) {
   if (o.toks.length === ftoks.length) return fin;
   if (o.toks.map(t => t.k).join('') !== ftoks.map(m => nameKey(m[0])).join('')) return fin;
   const om = maskTags(orig).masked;
-  const need = new Set();
-  let pos = 0;
-  o.toks.forEach((t, j) => {
-    if (j > 0 && o.flags[j] >= 1 && o.flags[j] <= 3 && PRE_ONLY.test(o.toks[j - 1].k) && /^["(\u201C\u00AB]$/.test(om.slice(o.toks[j - 1].b, t.a))) need.add(pos);
-    pos += t.k.length;
-  });
+  const need = gluedAfterPrefix(o, om);
   if (!need.size) return fin;
   let out = '', last = 0, cum = 0;
   for (const m of ftoks) {
@@ -961,6 +1011,51 @@ function splitGluedPrefixes(orig, fin) {
   }
   return unmaskTags(out + masked.slice(last), tags);
 }
+const PREFIX_TEN = new Set(['ب', 'ل', 'ك', 'ف', 'وب', 'ول', 'وك', 'فب', 'فل', 'فك']);
+const JOIN_INNER = /^[ء-ٰٟ-ۓ ]+$/;
+// Final tidy of a prefix standing in front of a quoted person name:  و "ساسكي" | "ب ساسكي" | بـــ"ساسكي"  =>  بـ"ساسكي".
+// It acts only where the name is a confirmed person, or where the translator himself wrote the prefix glued to the mark.
+function joinSplitPrefixes(orig, out, book, stats = null) {
+  if (typeof out !== 'string' || !out.includes('"')) return out;
+  const { masked, tags } = maskTags(out);
+  const toks = [...masked.matchAll(ARW_G)];
+  if (toks.length < 2) return out;
+  const keys = toks.map(m => nameKey(m[0]));
+  const start = [];
+  keys.reduce((n, k, i) => { start[i] = n; return n + k.length; }, 0);
+  const o = scanTranslator(orig);
+  const proven = o.toks.map(t => t.k).join('') === keys.join('') ? gluedAfterPrefix(o, maskTags(orig).masked) : new Set();
+  const quotesBefore = at => (masked.slice(0, at).match(/"/g) || []).length;
+  const confirmed = words => {
+    const e = book && book.lookup(words);
+    return !!e && e.kind === 'person';
+  };
+  const edits = [];
+  for (let i = 0; i < toks.length - 1; i++) {
+    const P = toks[i], N = toks[i + 1];
+    if (!isPrefixRaw(P[0])) continue;
+    const pEnd = P.index + P[0].length;
+    const gap = masked.slice(pEnd, N.index);
+    const newP = shapePrefix(P[0]);
+    const isProven = proven.has(start[i + 1]);
+    const close = masked.indexOf('"', N.index);
+    if (close < 0) continue;
+    const inner = masked.slice(N.index, close).replace(/[.,،؛…!؟?:\s]+$/, '');
+    if (!JOIN_INNER.test(inner) || (inner.match(TOKEN_RE) || []).length > 3) continue;
+    if (gap === '"' && quotesBefore(pEnd) % 2 === 0) {
+      if (newP !== P[0] && (isProven || confirmed(inner))) edits.push([P.index, pEnd, newP]);
+    } else if (gap === ' "' && quotesBefore(pEnd + 1) % 2 === 0) {
+      if (isProven || (PREFIX_TEN.has(keys[i]) && confirmed(inner))) edits.push([P.index, N.index, newP + '"']);
+    } else if (gap === ' ' && masked[P.index - 1] === '"' && quotesBefore(P.index - 1) % 2 === 0 && isProven) {
+      edits.push([P.index - 1, N.index, newP + '"']);
+    }
+  }
+  if (!edits.length) return out;
+  let res = masked;
+  for (const [a, b, value] of edits.sort((x, y) => y[0] - x[0])) res = res.slice(0, a) + value + res.slice(b);
+  if (stats) stats.split += edits.length;
+  return unmaskTags(res, tags);
+}
 const MADDA_NAMES = new Set('آنا آني آمي آبي آلي آدم آليس آلان آشر آيا آري آدي آرن آلف آلا'.split(' '));
 const MADDA_PRE = /^(?:[وف][بلك]?|[بلك])$/;
 function maddaSplit(rawTok) {
@@ -971,7 +1066,7 @@ function maddaSplit(rawTok) {
   }
   return -1;
 }
-function wrapMaddaNames(orig, out) {
+function wrapMaddaNames(orig, out, stats = null) {
   if (!/\u0622/.test(orig)) return out;
   const o = scanTranslator(orig);
   const om = maskTags(orig).masked;
@@ -985,7 +1080,7 @@ function wrapMaddaNames(orig, out) {
     const n = maddaSplit(m[0]);
     if (n < 0) return;
     const nameRaw = m[0].replace(/[\u064B-\u065F\u0670\u0640]/g, '').slice(n);
-    hits.push({ ls: start + n, le: start + o.toks[j].k.length, nameRaw });
+    hits.push({ ls: start + n, le: start + o.toks[j].k.length, nameRaw, n });
   });
   if (!hits.length) return out;
   const { masked, tags } = maskTags(out);
@@ -1003,6 +1098,13 @@ function wrapMaddaNames(orig, out) {
     while (b < res.length && DIACRITIC_CHAR.test(res[b])) b++;
     const before = res[a - 1] || '', after = res[b] || '';
     if (before === '"' || before === '(' || after === '"' || after === ')') continue;
+    const ps = h.n > 0 ? posOf[h.ls - h.n] : -1;
+    if (ps >= 0 && !/[\p{L}\p{N}]/u.test(res[ps - 1] || '')) {
+      // The prefix stays outside the quotes, joined to the opening quote.
+      res = res.slice(0, ps) + shapePrefix(res.slice(ps, a)) + '"' + h.nameRaw + '"' + res.slice(b);
+      if (stats) stats.split++;
+      continue;
+    }
     res = res.slice(0, a) + (/[\p{L}\p{N}]/u.test(before) ? ' ' : '') + '"' + h.nameRaw + '"' + res.slice(b);
   }
   return unmaskTags(res, tags);
@@ -1215,5 +1317,5 @@ module.exports = {
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,
-  fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, tidyQuotes, tidyParens, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT
+  fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, tidyQuotes, tidyParens, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT
 };
