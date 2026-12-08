@@ -176,6 +176,53 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   await external({ params: { config, track: 'a'.repeat(24) + '.ass' }, headers: { 'user-agent': 'Nuvio/1.2 test' }, shortId: 'x' }, respond());
   assert.equal(JSON.parse(logs.slice(markExternal).find(l => l.startsWith('[IMDb] ')).slice(7)).ua, 'Nuvio/1.2 test');
 
+  // The TV player (desktop Chrome User-Agent) gets 4-minute windows at minute 1, the middle and 80%; the phone app and
+  // any unknown player keep the default two 2-minute windows. Same rules for ASS and SRT.
+  const TV_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  const asWindows = text => [...text.matchAll(/,(\d+:\d\d:\d\d)\.00,(\d+:\d\d:\d\d)\.00,Default,NuvioIMDb,/g)].map(m => m[1] + '-' + m[2]);
+  const srtWindows = text => [...text.matchAll(/(\d\d:\d\d:\d\d),000 --> (\d\d:\d\d:\d\d),000\n\{\\an7\}/g)].map(m => m[1] + '-' + m[2]);
+  const twoWindows = ['0:01:00-0:03:00', '0:12:00-0:14:00'];
+  const fourMinutes = ['0:01:00-0:05:00', '0:12:00-0:16:00', '0:19:12-0:23:12'];
+  const as = async (ua, path, body) => {
+    rawBody = body;
+    const res = respond();
+    await route(path)({ ...req(), headers: ua ? { 'user-agent': ua } : {} }, res);
+    return res.content;
+  };
+  const padSrt = list => list.map(w => w.replace(/(^|-)(\d):/g, '$10$2:'));
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), fourMinutes);
+  assert.deepEqual(srtWindows(await as(TV_UA, '/stream-raw.srt', srtOriginal)), padSrt(fourMinutes));
+  for (const ua of ['Nuvio/1.1.0-beta.6', 'okhttp/5.3.2', 'Mozilla/5.0 (Linux; Android 13) Chrome/120.0.0.0 Mobile', '']) {
+    assert.deepEqual(asWindows(await as(ua, '/stream-raw.ass', original)), twoWindows, 'ASS ' + ua);
+    assert.deepEqual(srtWindows(await as(ua, '/stream-raw.srt', srtOriginal)), padSrt(twoWindows), 'SRT ' + ua);
+  }
+  assert.ok(logs.some(l => l.startsWith('[IMDb] ') && l.includes('"plan":"tv"') && l.includes('"0:19:12.00–0:23:12.00"')));
+  assert.ok(!logs.filter(l => l.includes('"ua":"Nuvio/1.1.0-beta.6"')).some(l => l.includes('"plan":"tv"')));
+  // Prefetch and no-prefetch copies stay untouched for the TV too, and the stored badge is never doubled.
+  assert.equal(await as(TV_UA, '/stream-raw.ass', original).then(c => asWindows(c).length), 3);
+  const tvCopy = await as(TV_UA, '/stream-raw.ass', original);
+  assert.equal(await as(TV_UA, '/stream-raw.ass', tvCopy), tvCopy);
+  rawBody = original;
+  const quietTv = respond();
+  await route('/stream-raw.ass')({ ...req({ nopf: '1' }), headers: { 'user-agent': TV_UA } }, quietTv);
+  assert.equal(quietTv.content, original);
+  // Short files: only the windows that fit completely and do not run into the next one are shown.
+  const short = shared.ASS_DEFAULT_HEADER.replace('PlayDepth: 0', 'PlayResX: 1920\nPlayResY: 1080') + 'Dialogue: 0,0:00:05.00,0:12:00.00,Default,,0,0,0,,قصير\n';
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', short)), ['0:01:00-0:05:00', '0:06:00-0:10:00']);
+  assert.deepEqual(asWindows(await as('Nuvio/1.1.0-beta.6', '/stream-raw.ass', short)), ['0:01:00-0:03:00', '0:06:00-0:08:00']);
+  // EPISODE_RATING_TV_UA: "off" gives the TV the default schedule; another pattern selects another player; Nuvio is never a TV.
+  process.env.EPISODE_RATING_TV_UA = 'off';
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), twoWindows);
+  process.env.EPISODE_RATING_TV_UA = 'MyTV/\\d';
+  assert.deepEqual(asWindows(await as('MyTV/2.0', '/stream-raw.ass', original)), fourMinutes);
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), twoWindows);
+  assert.deepEqual(asWindows(await as('Nuvio/1.1.0 MyTV/2', '/stream-raw.ass', original)), twoWindows);
+  process.env.EPISODE_RATING_TV_UA = '(broken';
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), twoWindows, 'an invalid pattern never breaks playback');
+  delete process.env.EPISODE_RATING_TV_UA;
+  assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), fourMinutes);
+  rawBody = original;
+
   _test.reset();
   const noKey = respond();
   rawBody = original;

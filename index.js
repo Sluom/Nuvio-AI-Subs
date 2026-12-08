@@ -1612,8 +1612,29 @@ function fixAssDirection(content) {
     });
 }
 
+// When the badge shows. Default: 2 minutes, at minute 1 and at the middle of the file.
+// TV player: 4 minutes, at minute 1, at the middle and at 80% of the file.
+const BADGE_DEFAULT = { len: 120, fractions: [.5] };
+const BADGE_TV = { len: 240, fractions: [.5, .8] };
+// The TV fetches subtitles with a desktop Chrome User-Agent, the phone app with "Nuvio/<version>".
+// EPISODE_RATING_TV_UA replaces the pattern (a regular expression); "off" gives everybody the default schedule.
+const TV_UA = /Windows NT 10\.0.*Chrome\/\d+/i;
+function isTvPlayer(req) {
+    const ua = String(req && req.headers && req.headers['user-agent'] || '');
+    if (!ua || /^Nuvio\//i.test(ua)) return false;
+    const raw = String(process.env.EPISODE_RATING_TV_UA || '').trim();
+    if (/^(off|0)$/i.test(raw)) return false;
+    if (!raw) return TV_UA.test(ua);
+    try { return new RegExp(raw, 'i').test(ua); } catch { return false; }
+}
+// Only windows that fit inside the file and do not run into the next one are kept.
+function badgeStarts(duration, plan) {
+    const fit = [60, ...plan.fractions.map(f => Math.floor(duration * f))].filter(t => t + plan.len <= duration);
+    return fit.filter((t, i) => i === fit.length - 1 || t + plan.len <= fit[i + 1]);
+}
+
 // Insert the badge only in the playback copy, in the script's own coordinate system.
-function addEpisodeBadge(body, info, trace) {
+function addEpisodeBadge(body, info, trace, plan = BADGE_DEFAULT) {
     if (!info || typeof body !== 'string' || body.includes(',NuvioIMDb,')) return body;
     const section = /^\[Events\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/im.exec(body);
     if (!section) return body;
@@ -1629,9 +1650,7 @@ function addEpisodeBadge(body, info, trace) {
         if (t) last = Math.max(last, +t[1] * 3600 + +t[2] * 60 + +t[3]);
     }
     if (!last) return body;
-    const duration = last;
-    const middle = Math.floor(duration / 2);
-    const starts = [60, middle].filter((t, i) => t + 120 <= duration && (i || t + 120 <= middle));
+    const starts = badgeStarts(last, plan);
     if (!starts.length) return body;
     const resX = Number(/^PlayResX:\s*(\d+)/im.exec(body)?.[1]);
     const resY = Number(/^PlayResY:\s*(\d+)/im.exec(body)?.[1]);
@@ -1658,11 +1677,11 @@ function addEpisodeBadge(body, info, trace) {
     const rows = [];
     for (const t of starts) {
         texts.forEach((text,i) => {
-            const event = { layer: i ? 101 : 100, start: time(t), end: time(t+120), style: 'Default', name:'NuvioIMDb', text };
+            const event = { layer: i ? 101 : 100, start: time(t), end: time(t+plan.len), style: 'Default', name:'NuvioIMDb', text };
             rows.push('Dialogue: ' + fields.map(k => event[k] ?? (k.startsWith('margin') ? '0' : '')).join(','));
         });
     }
-    trace.windows = starts.map(t => time(t) + '–' + time(t + 120));
+    trace.windows = starts.map(t => time(t) + '–' + time(t + plan.len));
     const at = section.index + section[0].length;
     const nl = body.includes('\r\n') ? '\r\n' : '\n';
     return body.slice(0,at) + nl + rows.join(nl) + nl + body.slice(at);
@@ -1681,7 +1700,7 @@ function srtBadgeScale() {
 
 // SRT has no coordinates of its own, so the badge is a cue pinned to the top-left with the widespread {\an7} tag;
 // colors come from <font>. Cues are kept in time order and renumbered.
-function addEpisodeBadgeSrt(body, info, trace) {
+function addEpisodeBadgeSrt(body, info, trace, plan = BADGE_DEFAULT) {
     if (!info || typeof body !== 'string' || body.includes(SRT_BADGE_MARK)) return body;
     const bom = body.startsWith('\uFEFF') ? '\uFEFF' : '';
     const nl = body.includes('\r\n') ? '\r\n' : '\n';
@@ -1699,9 +1718,7 @@ function addEpisodeBadgeSrt(body, info, trace) {
         cues.push({ start, lines: lines.slice(at) });
     }
     if (!cues.length || !last) return body;
-    const duration = last;
-    const middle = Math.floor(duration / 2);
-    const starts = [60, middle].filter((t, i) => t + 120 <= duration && (i || t + 120 <= middle));
+    const starts = badgeStarts(last, plan);
     if (!starts.length) return body;
     const votes = info.votes >= 1e6 ? Math.floor(info.votes / 1e6) + 'm' : info.votes >= 1000 ? Math.floor(info.votes / 1000) + 'k' : String(info.votes);
     const scale = srtBadgeScale();
@@ -1712,17 +1729,19 @@ function addEpisodeBadgeSrt(body, info, trace) {
     const stamp = n => String(Math.floor(n / 3600)).padStart(2, '0') + ':' + String(Math.floor(n / 60) % 60).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0') + ',000';
     for (const t of starts) {
         const at = cues.findIndex(c => c.start > t);
-        cues.splice(at < 0 ? cues.length : at, 0, { start: t, lines: [stamp(t) + ' --> ' + stamp(t + 120), text] });
+        cues.splice(at < 0 ? cues.length : at, 0, { start: t, lines: [stamp(t) + ' --> ' + stamp(t + plan.len), text] });
     }
-    trace.windows = starts.map(t => stamp(t).slice(0, -4) + '–' + stamp(t + 120).slice(0, -4));
+    trace.windows = starts.map(t => stamp(t).slice(0, -4) + '–' + stamp(t + plan.len).slice(0, -4));
     return bom + cues.map((c, i) => (i + 1) + nl + c.lines.join(nl)).join(nl + nl) + nl + nl;
 }
 
 async function playbackAss(body, target, tmdbKey, srt, req) {
     const trace = {};
     try {
+        const plan = isTvPlayer(req) ? BADGE_TV : BADGE_DEFAULT;
+        if (plan === BADGE_TV) trace.plan = 'tv';
         const info = await getEpisodeRating(target, tmdbKey, trace);
-        const output = srt ? addEpisodeBadgeSrt(body, info, trace) : addEpisodeBadge(body, info, trace);
+        const output = srt ? addEpisodeBadgeSrt(body, info, trace, plan) : addEpisodeBadge(body, info, trace, plan);
         if (!trace.target) trace.delivery = 'not_an_episode_id';
         else if (output !== body) trace.delivery = 'badge_added';
         else if (typeof body === 'string' && (body.includes(',NuvioIMDb,') || body.includes(SRT_BADGE_MARK))) trace.delivery = 'badge_already_present';
