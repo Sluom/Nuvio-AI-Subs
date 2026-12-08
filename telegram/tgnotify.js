@@ -1035,12 +1035,6 @@ const simkl = (() => {
   const validImdb = id => /^tt\d{5,10}$/.test(id || '');
   const types = ['shows', 'anime', 'movies'];
 
-  function explicitHD(release) {
-    const quality = [release.quality, release.resolution, release.note].filter(Boolean).join(' ');
-    return /\b(?:hd|full[ -]?hd|uhd|4k|720p|1080[pi]|2160p|blu[ -]?ray)\b/i.test(quality)
-      && !/\b(?:trailer|teaser|cam|upscale|hdcam|dvd rip|no hd)\b/i.test(quality);
-  }
-
   function createSimkl({ chat, send, clientId = process.env.SIMKL_CLIENT_ID }) {
     clientId = clientId?.trim();
     let timer, working = false, wakeAt = 0;
@@ -1061,7 +1055,7 @@ const simkl = (() => {
             const items = Object.values(s.items);
             const films = items.filter(i => i.type === 'movies').length;
             return message('✅ حساب Simkl مربوط\n📺 مسلسلات وأنمي تحت المتابعة: ' + (items.length - films) +
-              '\n🎬 أفلام أخطط لمشاهدتها: ' + films + '\nتنبيهات الحلقات بموعد Simkl، والأفلام عند تأكيد HD.');
+              '\n🎬 أفلام أخطط لمشاهدتها: ' + films + '\nتنبيهات الحلقات بموعد Simkl، والأفلام عند حلول موعد الإصدار الرقمي/المنزلي حسب Simkl.');
           }
           if (!link) return message('اربط Simkl لمتابعة الحلقات وأفلام «أخطط للمشاهدة».', linkButton);
           if (!s.pin?.device || s.pin.until <= Date.now()) {
@@ -1158,40 +1152,97 @@ const simkl = (() => {
       s.nextSync = now + 15 * MIN;
     }
 
-    let releasesIndex, releasesChecked = 0;
+    let releasesIndex, releasesChecked = 0, releasesRetryAt = 0;
+
+    function releaseDay(value) {
+      if (typeof value !== 'string') return null;
+      const text = value.trim();
+      const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+      const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text);
+      if (!iso && !us) return null;
+      const [y, m, d] = iso ? iso.slice(1).map(Number) : [Number(us[3]), Number(us[1]), Number(us[2])];
+      if (y < 1800 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+      const at = Date.UTC(y, m - 1, d);
+      const date = new Date(at);
+      return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d ? at : null;
+    }
+
+    const utcDay = at => Math.floor(at / DAY) * DAY;
+    const dateText = at => at == null ? '-' : new Date(at).toISOString().slice(0, 10);
+    const tentative = r => r.estimated === true || r.is_estimated === true ||
+      /expected|estimated|predicted|tentative|cancelled|canceled|postponed|trailer|teaser|pre[ -]?order/i.test(String(r.note || '') + ' ' + String(r.status || ''));
+    const errorStatus = e => e?.response?.status || e?.status || '-';
+
     async function releasedMovies(now) {
-      if (!releasesChecked || now >= releasesChecked + 15 * MIN) {
+      if (releasesIndex && now < releasesChecked + DAY) return releasesIndex;
+      if (now < releasesRetryAt) return null;
+      try {
         const { data } = await axios.get('https://data.simkl.in/discover/dvd/releases_500.json', {
-          headers: { 'User-Agent': 'Nuvio-AI-Subs/1.0' }, timeout: 10000, maxRedirects: 0
+          params: { client_id: clientId, 'app-name': 'Nuvio-AI-Subs', 'app-version': '1.0' },
+          headers: { 'User-Agent': 'Nuvio-AI-Subs/1.0', Accept: 'application/json' },
+          timeout: 10000, maxRedirects: 0
         });
         const rows = Array.isArray(data) ? data : data?.movies;
-        if (!Array.isArray(rows)) throw new Error('invalid Simkl releases');
-        releasesIndex = new Map();
+        if (!Array.isArray(rows)) throw new Error('invalid Simkl DVD list');
+        const index = new Map();
         for (const row of rows) {
-          const film = row.movie || row;
-          const id = Number(film.ids?.simkl ?? film.ids?.simkl_id);
-          if (id > 0) releasesIndex.set(id, film);
+          const film = row?.movie || row;
+          const id = Number(film?.ids?.simkl_id ?? film?.ids?.simkl);
+          if (Number.isSafeInteger(id) && id > 0) index.set(id, film);
         }
+        if (rows.length && !index.size) throw new Error('invalid Simkl DVD IDs');
+        releasesIndex = index;
         releasesChecked = now;
+        releasesRetryAt = 0;
+        console.log('[Simkl Movie] DVD index refreshed | movies=' + index.size);
+        return index;
+      } catch (e) {
+        const retry = Number(e?.response?.headers?.['retry-after']);
+        releasesRetryAt = now + Math.max(15 * MIN, Number.isFinite(retry) ? retry * 1000 : 0);
+        console.warn('[Simkl Movie] DVD index failed | HTTP=' + errorStatus(e) + ' | fallback=movie details');
+        return null;
       }
-      return releasesIndex;
     }
-    async function refreshMovie(item, movie, now) {
-      const editions = (movie.release_dates || []).flatMap(group => group.results || [])
-        .filter(r => [4, 5].includes(Number(r.type)) && explicitHD(r) && !r.estimated && !r.is_estimated &&
-          !/expected|estimated|predicted|tentative|trailer|pre.order/i.test(String(r.note || '')));
-      let confirmed = editions.some(r => (r.available === true || r.status === 'available') &&
-        !(Date.parse(r.release_date) > now));
-      if (!confirmed) {
-        const released = (await releasedMovies(now)).get(item.id);
-        if (released && !released.estimated) {
-          confirmed = explicitHD(released) && !released.is_estimated;
+
+    function detailReleaseDay(movie) {
+      let earliest = null;
+      for (const group of Array.isArray(movie.release_dates) ? movie.release_dates : []) {
+        for (const r of Array.isArray(group?.results) ? group.results : []) {
+          if (!r || ![4, 5].includes(Number(r.type)) || tentative(r)) continue;
+          const at = releaseDay(r.release_date);
+          if (at != null && (earliest == null || at < earliest)) earliest = at;
         }
       }
-      if (confirmed && item.hadHD === false) item.events = [{ key: 'hd', at: now }];
-      if (!confirmed) item.events = [];
-      item.hadHD = confirmed;
+      return earliest;
+    }
+
+    async function refreshMovie(item, movie, now) {
+      const index = await releasedMovies(now);
+      const listed = index?.get(item.id);
+      let at = null, source = 'none';
+      if (listed && !tentative(listed)) {
+        at = releaseDay(listed.dvd_date);
+        if (at != null) source = 'dvd_date';
+      }
+      if (at == null && !(listed && tentative(listed))) {
+        at = detailReleaseDay(movie);
+        if (at != null) source = 'release_dates';
+      }
+      const today = utcDay(now);
+      const since = Number.isFinite(item.since) && item.since > 0 ? utcDay(item.since) : today;
+      const due = at != null && at <= today;
+      const eligible = due && at >= since && !item.sent.includes('hd');
+      const pending = item.events.find(e => e.key === 'hd');
+      item.events = eligible ? [pending || { key: 'hd', at: now }] : [];
+      item.hadHD = due;
       item.check = now + 15 * MIN;
+      const state = item.sent.includes('hd') ? 'sent' : eligible ? 'queued' :
+        at == null ? 'no-home-date' : at > today ? 'upcoming' : 'before-watchlist';
+      const diagnostic = [source, dateText(at), dateText(since), state].join(' | ');
+      if (item.homeReleaseDiagnostic !== diagnostic) {
+        item.homeReleaseDiagnostic = diagnostic;
+        console.log('[Simkl Movie] ' + item.id + ' | ' + item.title + ' | ' + diagnostic);
+      }
     }
 
     async function refresh(item, now) {
@@ -1281,8 +1332,9 @@ const simkl = (() => {
                 'sk:lookup:' + section + ':' + item.id + (event.episode ? ':' + event.key : '');
               const rows = [[{ text: '📥 اجلب الترجمات', callback_data: callback }]];
               rows.push([{ text: 'عرض في Simkl', url: 'https://simkl.com/' + section + '/' + item.id }]);
-              const what = event.episode ? '📺 حان موعد الموسم ' + event.season + ' الحلقة ' + event.episode + ' حسب Simkl' : '🎬 توفّر الفيلم بدقة HD';
+              const what = event.episode ? '📺 حان موعد الموسم ' + event.season + ' الحلقة ' + event.episode + ' حسب Simkl' : '🎬 صدر الفيلم رقمياً/منزلياً حسب Simkl';
               await message(item.title + '\n' + what, rows);
+              if (item.type === 'movies') console.log('[Simkl Movie] ' + item.id + ' | Telegram sent');
               item.sent.push(event.key);
               await save();
               return;
@@ -1293,6 +1345,7 @@ const simkl = (() => {
             try { await refresh(next, now); }
             catch (e) {
               next.check = now + 10 * MIN;
+              if (next.type === 'movies') console.warn('[Simkl Movie] ' + next.id + ' | refresh failed | HTTP=' + errorStatus(e) + ' | retry=10m');
               if (e.response?.status === 429) wakeAt = now + Math.max(60, Number(e.response.headers?.['retry-after']) || 60) * 1000;
             }
             await save();
