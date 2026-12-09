@@ -24,17 +24,24 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
         pool: state.pool, slots: state.slots, rejected: state.rejected, repairs: state.repairs
     });
 
-    async function list(key, candidates) {
+    async function list(key, candidates, preferred = [], unavailable = new Set()) {
         const pool = [];
         const seen = new Set();
         for (const item of candidates) {
             let url;
             try { url = new URL(item.url).href; } catch { continue; }
-            if (seen.has(url)) continue;
+            if (seen.has(url) || unavailable.has(url)) continue;
             seen.add(url);
             pool.push({ url, lang: item.lang, _site: item._site, _source: item._source,
-                _osFileId: item._osFileId, _sig: item._sig });
+                _osFileId: item._osFileId, _sig: item._sig, name: item.name || item.fileName || item.subtitleFileName || item.title || item.origName });
             if (pool.length >= maxCandidates + limit) break;
+        }
+        // Explicitly pinned hits may be past the normal backup-pool cap.
+        for (const { item } of preferred) {
+            if (unavailable.has(item.url) || pool.some(s => s.url === item.url)) continue;
+            pool.push({ url: item.url, lang: item.lang, _site: item._site, _source: item._source,
+                _osFileId: item._osFileId, _sig: item._sig, name: item.name });
+            seen.add(item.url);
         }
         return withState(key, async state => {
             const before = JSON.stringify([state.pool, state.slots]);
@@ -48,6 +55,18 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
                     selected[i] = item;
                     reserved.add(i);
                 }
+            }
+            for (const { track, item } of preferred) {
+                const i = track - 1;
+                const hit = pool.find(s => s.url === item.url);
+                if (i < 0 || i >= limit || !hit) continue;
+                if (state.rejected.includes(hit.url)) continue;
+                for (let j = 0; j < selected.length; j++) if (j !== i && selected[j]?.url === hit.url) {
+                    selected[j] = null;
+                    reserved.delete(j);
+                }
+                selected[i] = hit;
+                reserved.add(i);
             }
             const used = new Set([...reserved].map(i => selected[i].url));
             for (let i = 0; i < selected.length; i++) {
@@ -104,7 +123,31 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
         });
     }
 
-    return { list, replace, resolve };
+  const describe = (key, url) => withState(key, state => state.pool.find(item => item.url === url) || null);
+  async function findUsablePin(key, candidates, context, { unavailable, checked, deadline, retry }) {
+    const rejected = await withState(key, state => new Set(state.rejected));
+    const seen = new Set();
+    for (const item of candidates) {
+      let url;
+      try { url = new URL(item.url).href; } catch { continue; }
+      if (seen.has(url)) continue;
+      seen.add(url);
+      if (rejected.has(url) || item._bad) { unavailable.add(url); continue; }
+      const ms = Math.min(itemMs, deadline - Date.now());
+      if (ms <= 0) { unavailable.add(url); continue; }
+      if (!checked.has(url)) checked.set(url, Promise.resolve()
+        .then(() => raceMs(validate({ ...item, url }, { ...context, fresh: retry && unavailable.has(url) }), ms))
+        .then(text => typeof text === 'string' && !!text, () => false));
+      if (await checked.get(url)) {
+        unavailable.delete(url);
+        return { ...item, url };
+      }
+      unavailable.add(url);
+    }
+    return null;
+  }
+
+  return { list, replace, resolve, describe, findUsablePin };
 }
 
 module.exports = { createAiSlots };

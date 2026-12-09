@@ -1,4 +1,5 @@
 'use strict';
+const { alternate: alternateAiModel, raceTranslation } = require('./translation-race');
 const axios = require('axios');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
@@ -47,6 +48,15 @@ const DROP_DRAWINGS = true;
 const DRAWING_RE = /\{[^}]*\\p0*[1-9][^}]*\}/;
 const CONTEXT_LINES = 4;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+function delayUnlessAborted(ms, signal) {
+  if (!signal) return delay(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
 const secs = ms => `${(ms / 1000).toFixed(1)} ثانية`;
 const keyCooldowns = new Map();
 const deadKeys = new Set();
@@ -91,9 +101,9 @@ function getDynamicChunkSize(modelName) {
 function aliveKeyCount(keysArray) {
   return (keysArray || []).filter(k => !deadKeys.has(k)).length;
 }
-async function acquireKey(keysArray, maxWaitMs = Infinity) {
+async function acquireKey(keysArray, maxWaitMs = Infinity, signal = undefined) {
   if (!keysArray || keysArray.length === 0) return null;
-  while (true) {
+  while (!signal?.aborted) {
     const now = Date.now();
     for (let i = 0; i < keysArray.length; i++) {
       const key = keysArray[currentKeyIndex % keysArray.length];
@@ -110,9 +120,10 @@ async function acquireKey(keysArray, maxWaitMs = Infinity) {
     if (wait > maxWaitMs) return null;
     if (wait > 0) {
       console.log(`[تبريد جماعي] كل المفاتيح الحية بالتبريد. انتظار ${Math.ceil(wait / 1000)}s...`);
-      await delay(wait + (Math.random() * 3000));
+      await delayUnlessAborted(wait + (Math.random() * 3000), signal);
     }
   }
+  return null;
 }
 function noteApiError(status, model) {
   try { require('../telegram/tgnotify').notify.apiError(status, model); } catch (e) {}
@@ -463,7 +474,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
   }
   return { status: 'api_exhausted', text: '' };
 }
-async function translateChunkStrict(items, keysArray, modelName, castPromptBlock = '', ctx = null, srcLang = '') {
+async function translateChunkStrict(items, keysArray, modelName, castPromptBlock = '', ctx = null, srcLang = '', hooks = {}) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   const isGemini3 = isGemini3Model(cleanModel);
   const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
@@ -510,10 +521,13 @@ Output ONLY A VALID JSON ARRAY OF OBJECTS {"id","text"}, nothing else.
 Content to translate:
 ${JSON.stringify(items)}`;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const activeKey = await acquireKey(keysArray);
+    if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
+    const activeKey = await acquireKey(keysArray, hooks.signal ? 60000 : Infinity, hooks.signal);
+    if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
     if (!activeKey) return { status: 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
+    hooks.onAttempt?.(cleanModel);
     try {
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
@@ -522,6 +536,7 @@ ${JSON.stringify(items)}`;
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
         timeout: 60000,
+        ...(hooks.signal ? { signal: hooks.signal } : {}),
         httpAgent, httpsAgent,
         maxContentLength: MAX_AI_RESPONSE_BYTES
       });
@@ -534,37 +549,43 @@ ${JSON.stringify(items)}`;
         for (const id of map.keys()) if (!allowedIds.has(id)) extraIds++;
         if (extraIds > Math.max(3, Math.floor(items.length * 0.02))) {
           console.log(`[حارس الأرقام] الرد فيه ${extraIds} رقم ما طلبته (من ${items.length}). أرفضه.`);
+          hooks.onFailure?.();
           return { status: 'bad_ids', map: new Map() };
         }
         if (items.length >= 80) console.log(`[Success] chunk ${items.length} via ...${cleanKey.slice(-4)} (${map.size} رجعت)`);
         return { status: 'ok', map };
       }
+      hooks.onFailure?.();
       return { status: 'bad_format', map: new Map() };
     } catch (e) {
+      if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
       const status = e.response?.status || 0;
       if (isGeminiAuthFailure(e)) {
         deadKeys.add(activeKey);
+        hooks.onFailure?.();
         console.log(`[مفتاح ميت] ...${cleanKey.slice(-4)} (status:${status}) ${shortErr(e)}`);
         continue;
       }
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
+      hooks.onFailure?.();
       console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
       noteApiError(status, cleanModel);
       if (attempt < 3) {
         const backoffDelay = 2000 + (Math.random() * 2000);
-        await delay(backoffDelay);
+        await delayUnlessAborted(backoffDelay, hooks.signal);
       }
     }
   }
   return { status: 'api_exhausted', map: new Map() };
 }
-async function translateItemsWithRecovery(items, keysArray, modelName, castPromptBlock = '', ctx = null, srcLang = '') {
+async function translateItemsWithRecovery(items, keysArray, modelName, castPromptBlock = '', ctx = null, srcLang = '', hooks = {}) {
   const done = new Map();
   if (!items || items.length === 0) return done;
   let pending = items;
-  for (let round = 0; round <= MAX_MISSING_RETRIES && pending.length > 0; round++) {
-    const result = await translateChunkStrict(pending, keysArray, modelName, castPromptBlock, ctx, srcLang);
+  for (let round = 0; round <= MAX_MISSING_RETRIES && pending.length > 0 && !hooks.signal?.aborted; round++) {
+    const result = await translateChunkStrict(pending, keysArray, modelName, castPromptBlock, ctx, srcLang, hooks);
+    if (result.status === 'aborted') break;
     if (result.status === 'api_exhausted' || result.status === 'no_keys') {
       console.log(`[تجاوز طارئ] السيرفرات مختنقة. تم تجاوز (${pending.length}) سطر للحفاظ على تزامن الفلم.`);
       break;
@@ -572,18 +593,20 @@ async function translateItemsWithRecovery(items, keysArray, modelName, castPromp
     if ((result.status === 'bad_ids' || result.status === 'bad_format') && pending.length > 60) {
       const mid = Math.ceil(pending.length / 2);
       console.log(`[حارس الأرقام] أقسم الدفعة (${pending.length}) لنصفين وأعيد.`);
-      const left = await translateItemsWithRecovery(pending.slice(0, mid), keysArray, modelName, castPromptBlock, ctx, srcLang);
-      const right = await translateItemsWithRecovery(pending.slice(mid), keysArray, modelName, castPromptBlock, ctx, srcLang);
+      const left = await translateItemsWithRecovery(pending.slice(0, mid), keysArray, modelName, castPromptBlock, ctx, srcLang, hooks);
+      const right = await translateItemsWithRecovery(pending.slice(mid), keysArray, modelName, castPromptBlock, ctx, srcLang, hooks);
       for (const [id, text] of left) done.set(id, text);
       for (const [id, text] of right) done.set(id, text);
       pending = pending.filter(it => !done.has(it.id));
       break;
     }
     if (result.status === 'ok') {
+      const delta = new Map();
       const wanted = new Set(pending.map(it => it.id));
       for (const [id, text] of result.map) {
-        if (wanted.has(id) && text) done.set(id, text);
+        if (wanted.has(id) && text) { done.set(id, text); delta.set(id, text); }
       }
+      hooks.onProgress?.(delta);
     }
     const before = pending.length;
     pending = pending.filter(it => !done.has(it.id));
@@ -781,13 +804,13 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function subtitlePayload(decodedUrl, subsourceKey) {
+async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
   const ssKey = String(subsourceKey || '').trim();
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
   const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
-  return downloadShared(decodedUrl, async () => {
+  const download = async () => {
     let res = null;
     let lastErr = null;
     for (let i = 0; i < agents.length; i++) {
@@ -810,7 +833,8 @@ async function subtitlePayload(decodedUrl, subsourceKey) {
     }
     if (!res) throw lastErr;
     return res;
-  });
+  };
+  return fresh ? download() : downloadShared(decodedUrl, download);
 }
 async function subtitleEntryNames(url, key) {
   const bytes = await subtitlePayload(subtitleUrl(url).href, key);
@@ -822,12 +846,12 @@ async function subtitleArchiveMember(url, key, name) {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '') {
+async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
-  if (hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
-  const payload = await subtitlePayload(decodedUrl, subsourceKey);
+  if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
+  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh);
   const buffer = unpackSubtitle(payload, epInfo);
   const text = (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   subTextCache.set(memKey, { time: Date.now(), text });
@@ -868,7 +892,10 @@ function needsTranslation(text, anyScript = false) {
   if (anyScript) return /\p{L}/u.test(t);
   return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t);
 }
-async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false) {
+async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false, managed = false) {
+  const attemptedModels = new Set();
+  let lastModel = null;
+  const other = managed && alternateAiModel(normalizeGeminiModelId(modelName));
   const tStart = Date.now();
   const CHUNK = getDynamicChunkSize(modelName);
   if (GENDER_SOURCE_LANGS.has(srcLang)) cacheKey += '|' + srcLang + SRC_CACHE_VER;
@@ -904,6 +931,30 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const tTrans = Date.now();
   let pendingChunks = [];
   for (let i = 0; i < toDo.length; i += CHUNK) pendingChunks.push(toDo.slice(i, i + CHUNK));
+  const work = async (chunks, active, hedge, workers) => {
+    const tasks = chunks.map(chunk => async () => {
+      const ctx = buildChunkContext(cues, chunk);
+      const recover = (items, model, hooks) => translateItemsWithRecovery(items, keysArray, model, enhancedCastPrompt, ctx, srcLang,
+        { ...hooks, onAttempt: name => attemptedModels.add(name) });
+      const map = hedge ? await raceTranslation(chunk, active, recover,
+        (primary, backup) => console.log(`[AI hedge] ${primary} -> ${backup} | ${chunk.length} lines`))
+        : await recover(chunk, active, {});
+      const fresh = [];
+      for (const [id, text] of map) {
+        if (results[id] != null) continue;
+        results[id] = text;
+        cache.set(id, text);
+        fresh.push([id, text]);
+      }
+      if (fresh.length > 0) {
+        lastModel = map.lastModel || active;
+        if (other) console.log(`[AI batch] ${lastModel} | ${fresh.length} lines`);
+        db.saveMap('line', cacheKey, fresh);
+      }
+    });
+    await runConcurrentPool(tasks, workers);
+    return chunks.map(ch => ch.filter(it => results[it.id] == null)).filter(ch => ch.length > 0);
+  };
   for (let pass = 0; pass <= MAX_RETRY_PASSES && pendingChunks.length > 0; pass++) {
     if (pass > 0) {
       const left = pendingChunks.reduce((n, ch) => n + ch.length, 0);
@@ -914,21 +965,17 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       console.log(`[جولة إعادة ${pass}/${MAX_RETRY_PASSES} 🔁] باقي ${left} سطر انتجاوزوا بسبب الخنق. راحة ثم أعيدهم...`);
       await delay(5000 + Math.random() * 3000);
     }
-    const tasks = pendingChunks.map(chunk => async () => {
-      const ctx = buildChunkContext(cues, chunk);
-      const map = await translateItemsWithRecovery(chunk, keysArray, modelName, enhancedCastPrompt, ctx, srcLang);
-      const fresh = [];
-      for (const [id, text] of map) {
-        results[id] = text;
-        cache.set(id, text);
-        fresh.push([id, text]);
-      }
-      if (fresh.length > 0) db.saveMap('line', cacheKey, fresh);
-    });
-    await runConcurrentPool(tasks, pass === 0 ? concurrency : Math.min(2, concurrency));
-    pendingChunks = pendingChunks
-      .map(ch => ch.filter(it => results[it.id] == null))
-      .filter(ch => ch.length > 0);
+    pendingChunks = await work(pendingChunks, normalizeGeminiModelId(modelName), !!other && pass === 0,
+      pass === 0 ? concurrency : Math.min(2, concurrency));
+    if (pass === 0 && other && pendingChunks.length && aliveKeyCount(keysArray)) {
+      const missingItems = pendingChunks.flat();
+      const dynamicSize = getDynamicChunkSize(other);
+      const rescue = [];
+      for (let i = 0; i < missingItems.length; i += dynamicSize) rescue.push(missingItems.slice(i, i + dynamicSize));
+      console.log(`[AI rescue] ${other} | ${missingItems.length} lines | 10s`);
+      await delay(10000);
+      pendingChunks = await work(rescue, other, false, concurrency);
+    }
   }
   logGenderDebug({ cues, toDo, results, regIndex });
   const missing = results.filter(r => r == null).length;
@@ -943,6 +990,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       return (results[i] != null && needsTranslation(c.text, anyScript)) ? wrapLongSubtitleLine(t) : t;
     }),
     missing,
+    lastModel, attemptedModels: [...attemptedModels],
     translatable: toDo.length + fromCache
   };
 }
@@ -1044,7 +1092,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio] ${cues.length} cues -> CHUNK=${getDynamicChunkSize(modelName)} | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
-  const { texts: finalTranslations, missing, translatable } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi);
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
@@ -1060,7 +1108,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     srtOutput += `${counter}\n${sTime} --> ${eTime}\n${text.trim()}\n\n`;
     counter++;
   });
-  return { content: srtOutput, missing, translatable, total: cues.length, failed: false };
+  return { content: srtOutput, missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
 }
 async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
@@ -1079,13 +1127,13 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
-  const { texts: finalTranslations, missing, translatable } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang);
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi);
   if (isRealAss) {
     const texts = cues.map((c, i) => {
       const t = finalTranslations[i];
       return (!needsTranslation(c.text) || t === normalizeLineBreakArtifacts(c.text)) ? c.text : t;
     });
-    return { content: rebuildAss(parsed, texts) + '\n', missing, translatable, total: cues.length, failed: false };
+    return { content: rebuildAss(parsed, texts) + '\n', missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
   }
   const assLines = [];
   cues.forEach((c, idx) => {
@@ -1094,7 +1142,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     if (text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0) return;
     assLines.push(`Dialogue: 0,${c.start},${c.end},Default,,0,0,0,,${text.trim().replace(/\n/g, '\\N')}`);
   });
-  return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, translatable, total: cues.length, failed: false };
+  return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
 }
 async function handleTranslationSrt(subUrl, keysArray, modelName) {
   return (await handleTranslationSrtDetailed(subUrl, keysArray, modelName)).content;

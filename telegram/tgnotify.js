@@ -396,6 +396,40 @@ const notify = (() => {
     return st;
   }
 
+  const aiActionId = (d, kind) => require('../core/ai-jobs').digest(d.key, d.track, kind, d.pinToken || '');
+  const aiMissingSeen = new Map();
+  async function aiMissingPin({ id, pin }) {
+    if (!ENABLED) return;
+    const key = [id, pin.kind, pin.track, pin.revision].join('|');
+    if ((aiMissingSeen.get(key) || 0) > Date.now() - 30 * 60000) return;
+    aiMissingSeen.set(key, Date.now());
+    if (aiMissingSeen.size > 200) aiMissingSeen.delete(aiMissingSeen.keys().next().value);
+    const title = await titleOf(id, 'series').catch(() => null);
+    enqueue([rtl('⚠️ مصدر AI المثبّت ما ظهر بعد إعادة البحث'),
+      rtl('🎬 ' + latin((title ? title + ' · ' : '') + id)),
+      rtl('📌 ' + latin(pin.kind.toUpperCase() + ' ' + pin.track + ' · ' + pin.site + ' · ' + (pin.name || pin.pack)))].join('\n'), null, null, true);
+  }
+  async function aiNoticeMarkup(ev, enabled = ENABLED) {
+    if (!enabled || !ev.aiJob) return null;
+    const { database: db, aiSourcePins: pins, settings } = require('../core/core');
+    const d = { ...ev.aiJob };
+    let active;
+    if (ev.kind === 'done' && settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id)) {
+      const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' };
+      active = (await pins.forSeries(d.id)).find(p => p.kind === d.ext && pins.matches(p, item));
+      if (active) d.pinToken = pins.tokenOf(active);
+    }
+    const token = aiActionId(d, ev.kind);
+    if (!await db.saveDoc('ai-action', token, d)) return null;
+    const btn = (action, text) => ({ text, callback_data: 'aj:' + action + ':' + token });
+    if (ev.kind !== 'done') return { inline_keyboard: [[btn('r', ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة')]] };
+    const rows = [[btn('d', '📥 تحميل ' + d.ext.toUpperCase() + ' تراك ' + d.n)]];
+    if (settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id) && d.site && d.name) {
+      rows.push([active ? btn('u', '📌 مثبّت ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر')]);
+    }
+    return { inline_keyboard: rows };
+  }
+
   async function report(ev) {
     const isAi = !!AI_KIND[ev.label];
     if (!isAi) statTrack(ev);
@@ -423,7 +457,7 @@ const notify = (() => {
     let detail = [];
     let retryKinds = null;
 
-    const tgHead = isAi ? 'ترجمة ' + latin('AI ' + kindName) + (/^\d+$/.test(String(ev.trackNum)) ? ' تراك ' + ev.trackNum : '') : 'تراك ' + ev.trackNum + ' ' + latin(kindName);
+    const tgHead = isAi ? 'ترجمة ' + latin('AI ' + kindName) + (/^\d+$/.test(String(ev.trackNum)) ? ' تراك ' + (ev.aiJob?.n || ev.trackNum) : '') : 'تراك ' + ev.trackNum + ' ' + latin(kindName);
 
     const pinSlot = ev.label === 'ARA-ASS' ? 'a' : ev.label === 'ARA-SRT' ? 's' : '';
     let pinSt = { state: 'off', pin: null };
@@ -431,6 +465,16 @@ const notify = (() => {
       try { pinSt = await pinStatus(ev, pinSlot); } catch (e) { pinSt = { state: 'none', pin: null }; }
     }
 
+    if (isAi && ev.aiJob && ev.kind === 'done') {
+      const { aiSourcePins: pins, settings } = require('../core/core');
+      if (settings.get('show_ai_always')) {
+        const d = ev.aiJob;
+        try {
+          await pins.forSeries(d.id);
+          pinSt = pins.statusFor(d.id, d.ext, d.n, { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' });
+        } catch {}
+      }
+    }
     let loud = ev.kind === 'done' || ev.kind === 'failed';
     if (ev.kind === 'done') {
       line = head + ' | ' + ep.text + ' | ' + src + ' | ' + secs + ' ثانية | ' + (ev.total || 0) + ' سطر'
@@ -549,9 +593,9 @@ const notify = (() => {
     } else {
       ents = codeEntities(lines, [{ mark: '🎬', needle: shownId }]);
     }
-    if (pinSlot && ev.targetId) {
+    if ((pinSlot || isAi) && ev.targetId) {
       emitResult({
-        targetId: idStr, altId: ep.alt && ep.alt.id ? String(ep.alt.id) : '', label: ev.label, trackNum: Number(ev.trackNum) || 0,
+        jobKey: ev.cacheKey, requestedKey: ev.requestedKey, linkKey: ev.aiJob?.linkKey, targetId: idStr, altId: ep.alt && ep.alt.id ? String(ep.alt.id) : '', label: ev.label, trackNum: Number(ev.trackNum) || 0,
         kind: ev.kind === 'done' || ev.kind === 'partial' || ev.kind === 'failed' ? ev.kind : 'error',
         pin: pinSt.state, pinRetry: !!pinSt.retry, at: Number(pinSt.at) || 0,
         secs, doneBy: doneBy || '', missing: Number(ev.missing) || 0, total: Number(ev.total) || 0, rounds: Number(ev.rounds) || 0,
@@ -561,6 +605,7 @@ const notify = (() => {
         isPrefetch: !!ev.isPrefetch, ts: Date.now()
       });
     }
+    if (isAi) markup = await aiNoticeMarkup(ev).catch(() => null);
     enqueue(lines.join('\n'), markup, ents, !loud);
   }
 
@@ -569,14 +614,14 @@ const notify = (() => {
   async function modelReport(ev) {
     if (!ENABLED) return;
     const kind = String(ev && ev.kind || '');
-    statModel(kind, ev && ev.model);
+    if (!AI_KIND[ev.label]) statModel(kind, ev && ev.model);
     if (kind === 'choke' || kind === 'fallback-won' || kind === 'provider-won') return;
     const key = [kind, ev.label, ev.targetId, ev.trackNum, ...(Array.isArray(ev.models) ? ev.models.slice().sort() : [])].join('|');
     const now = Date.now();
     const last = modelSeen.get(key);
     if (last && now - last < MODEL_EVENT_GAP_MS) return;
     modelSeen.set(key, now);
-    if (modelSeen.size > 200) modelSeen.clear();
+    if (modelSeen.size > 200) modelSeen.delete(modelSeen.keys().next().value);
 
     let ep = null;
     try { ep = await describeEpisode(ev.targetId); } catch (e) { ep = null; }
@@ -601,7 +646,7 @@ const notify = (() => {
       out.push('🚑 إنقاذ تلقائي');
       out.push('🧠 حوّلت الباقي من الموديل ' + latin(shortModelName(ev.model)) + ' إلى ' + latin(shortModelName(ev.other)));
     } else if (kind === 'both-failed') {
-      out.push('❌ الموديلان ' + m1 + ' و' + m2 + ' فشلا');
+      out.push((AI_KIND[ev.label] ? '❌ ترجمة AI: الموديلان ' : '❌ الموديلان ') + m1 + ' و' + m2 + ' فشلا');
     } else if (kind === 'rescue') {
       out.push('🚑 إنقاذ تلقائي');
       out.push('🧠 حوّلت الباقي من الموديل ' + m1 + ' إلى ' + m2);
@@ -827,12 +872,19 @@ const notify = (() => {
     console.log('[إشعار] تيليغرام غير مفعّل (أحد المتغيرين غير موجود) ⟵ أكتفي بسطر الملخص في اللوغ.');
   }
 
-  return { trackEvent, modelEvent, mistralKeyEvent, sourcesEvent, onResult, apiError, apiErrorsBetween, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };
+  return { trackEvent, modelEvent, aiMissingPin, mistralKeyEvent, sourcesEvent, onResult, apiError, apiErrorsBetween, enabled: ENABLED, describeEpisode, siteOfUrl, titleOf, arSeconds, _t: { aiNoticeMarkup, codeEntities, copyIdOf, sourcesText, sendDailySummary, summaryText, baghdadDay, msToNextBaghdadMidnight } };
 })();
 
 const pins = (() => {
   const db = require('../core/core').database;
   const srcpins = require('../core/core').sourcePins;
+  const aiPins = require('../core/core').aiSourcePins;
+  const listEngines = async () => {
+    const snapshot = await db.listSrcPins();
+    const [ara, ai] = await Promise.all([srcpins.listAll(snapshot), aiPins.listAll(snapshot)]);
+    if (!ara) return null;
+    return ara.concat((ai || []).map(row => ({ ...row, engine: 'ai' })));
+  };
   const { TRACKS_TAG } = require('../ai/corrector');
 
 
@@ -879,7 +931,7 @@ const pins = (() => {
 
   function listView(rows) {
     const flat = [];
-    for (const r of rows || []) for (const p of r.pins) flat.push({ imdb: r.imdb, pin: p });
+    for (const r of rows || []) for (const p of r.pins) flat.push({ imdb: r.imdb, pin: p, engine: r.engine });
     if (!flat.length) {
       return { text: [rtl('📌 ما عندك تثبيتات حالياً.'), rtl('اضغط 📌 ثبّت هذا المصدر تحت إشعار «اكتمل» لتثبيت مصدر لمسلسل.')].join('\n'), markup: null };
     }
@@ -890,10 +942,10 @@ const pins = (() => {
       const n = KEYCAPS[i] || String(i + 1);
       lines.push('');
       lines.push(rtl(n + ' 🎬 ' + latin((x.pin.title || x.imdb) + ' (' + x.imdb + ')')));
-      lines.push(rtl('   ' + latin(kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
+      lines.push(rtl('   ' + latin((x.engine === 'ai' ? 'AI ' : '') + kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
       if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
       const short = String(x.pin.title || x.imdb).slice(0, 14);
-      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: trackStyle(x.pin.kind), callback_data: deleteData(x.imdb, x.pin, 'l') });
+      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: trackStyle(x.pin.kind), callback_data: x.engine === 'ai' ? ['pa', x.imdb, slotOf(x.pin.kind), x.pin.track, aiPins.tokenOf(x.pin)].join(':') : deleteData(x.imdb, x.pin, 'l') });
     });
     if (flat.length > shown.length) lines.push('', rtl('+' + (flat.length - shown.length) + ' تثبيت آخر ما انعرض'));
     const kb = [];
@@ -903,7 +955,7 @@ const pins = (() => {
 
   async function onPinCmd(chatId) {
     try {
-      const rows = await H.withTimeout(srcpins.listAll(), STEP_TIMEOUT_MS);
+      const rows = await H.withTimeout(listEngines(), STEP_TIMEOUT_MS);
       if (!rows) {
         await H.tg('sendMessage', { chat_id: chatId, text: rtl('⚠️ ما قدرت أقرأ التثبيتات (قاعدة البيانات ما ردّت). جرّب بعد شوي.') }).catch(() => {});
         return;
@@ -996,7 +1048,7 @@ const pins = (() => {
     const msg = cq.message;
     if (!msg || !msg.chat) return;
     if (from === 'l') {
-      const rows = await H.withTimeout(srcpins.listAll(), STEP_TIMEOUT_MS);
+      const rows = await H.withTimeout(listEngines(), STEP_TIMEOUT_MS);
       if (!rows) return;
       const v = listView(rows);
       await H.tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: v.text, disable_web_page_preview: true, ...(v.markup ? { reply_markup: v.markup } : {}) }).catch(() => {});
@@ -1009,7 +1061,18 @@ const pins = (() => {
   async function onPinCallback(cq) {
     const data = String((cq && cq.data) || '');
     try {
-      let m = /^pn:([sa]):(\d+):(.+)$/.exec(data);
+      let m = /^pa:(tt\d+):([sa]):([1-4]):([0-9a-f]{16})$/.exec(data);
+      if (m) {
+        const r = await aiPins.remove(m[1], m[2], +m[3], m[4]);
+        await H.answerCb(cq, r.ok ? 'أُلغي تثبيت مصدر AI.' : FAIL_TEXT[r.reason]);
+        if (r.ok) {
+          const view = listView(await listEngines() || []);
+          await H.tg('editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+            text: view.text, reply_markup: view.markup || {inline_keyboard: []} });
+        }
+        return;
+      }
+      m = /^pn:([sa]):(\d+):(.+)$/.exec(data);
       if (m) return await onPin(cq, m);
       m = /^pu:([sa]):(\d+):(tt\d+:\d+:\d+):([1-4]):([0-9a-f]{16})$/.exec(data);
       if (m) return await onUnpinFromNotice(cq, m);

@@ -4,7 +4,7 @@ const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText } } = require('./ai/ai');
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
-const { getHebHindiSubs } = require('./sources/hebHindi');
+const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
 const { setWyzieKey } = require('./sources/wyzie');
@@ -17,6 +17,11 @@ const {
 } = require('./core/core').prefetch;
 const db = require('./core/core').database;
 const srcpins = require('./core/core').sourcePins;
+const aiPins = require('./core/core').aiSourcePins;
+const aiJobs = require('./core/ai-jobs');
+const { AI_MODELS, selectAiModel, bothModelsFailed } = require('./ai/translation-race');
+const aiGate = aiJobs.createJobGate();
+const aiLive = new Map();
 const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
 const tgbot = require('./telegram/tgbot');
@@ -182,8 +187,8 @@ function aiSlotKey(id, ext, config) {
 
 const aiSlots = require('./core/ai-slots').createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
-    async validate(item, { subsourceKey, targetId, label }) {
-        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item));
+    async validate(item, { subsourceKey, targetId, label, fresh }) {
+        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh);
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
         return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
     }
@@ -311,8 +316,60 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     return { url: found.item.url, text: found.text };
 }
 
+async function clearAiJobs(ids, onlyKey = null) {
+    return aiGate.clear(ids, async () => {
+        const found = await aiJobs.discover(db, ids);
+        if (!found) return { deleted: 0, failed: 1 };
+        const keys = new Set(found.map(d => d.key));
+        for (const d of aiLive.values()) if (ids.includes(d.id)) keys.add(d.key);
+        if (onlyKey) {
+            keys.clear();
+            keys.add(aiLive.get(onlyKey)?.key || found.find(d => d.requestedKey === onlyKey)?.key || onlyKey);
+        }
+        let deleted = 0, failed = 0;
+        for (const key of keys) {
+            const n = await db.deleteDoc('job', key);
+            if (n < 0) { failed++; continue; }
+            deleted += n;
+            const cached = translationCache[key];
+            for (const [alias, d] of aiLive) {
+                if (d.key !== key && alias !== key && (!cached || translationCache[alias] !== cached)) continue;
+                delete translationCache[alias];
+                aiLive.delete(alias);
+            }
+            delete translationCache[key];
+        }
+        return { deleted, failed };
+    });
+}
+tgbot.registerAiClear(clearAiJobs);
+
+const aiPinLang = item => playerLabel(item, 'ai', 'srt', 1).sourceLang || 'eng';
+const aiSourceSite = item => item._site || item._source ||
+    (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : '');
+const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang(item), name: String(nameOf(item) || item.subtitleFileName || '').slice(0, 200) });
+function findUsableAiPin(pin, pool, id, config, checks) {
+    return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
+        pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
+        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
+}
+const retryAiPin = require('./core/ai-pin-retry').createPinRetry({
+    waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
+});
+function aiTrackMeta(item) {
+    const d = item ? aiPinItem(item) : {};
+    return { site: d._site || d._source || '', name: d.name || '', pinLang: d.lang || '' };
+}
+
 function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false }) {
     const requestedKey = cacheKey;
+    const aiTask = extraKeys?.aiTask;
+    if (aiTask && !aiGate.begin(aiTask)) return;
+    let aiDoc = aiTask && { ...aiTask, requestedKey };
+    if (aiDoc) {
+        aiLive.set(requestedKey, aiDoc);
+        while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
+    }
     translationCache[cacheKey] = { status: 'pending' };
     const dropIfNotDone = () => {
         const cur = translationCache[cacheKey];
@@ -351,7 +408,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
             if (!healKind && !isAiLabel) return;
             try {
                 notify.trackEvent({
-                    kind, label, trackNum, targetId, url: curUrl, isPrefetch, cacheKey, model: lastCompletedModel || (isAiLabel ? activeModel : null), actualModel: true,
+                    kind, label, trackNum, targetId, url: curUrl, isPrefetch, cacheKey, aiJob: aiDoc, requestedKey, model: lastCompletedModel || (isAiLabel ? activeModel : null), actualModel: true,
                     ms: Date.now() - t0, total: r && r.total, missing: r && r.missing, namesComplete: r && r.namesComplete, rejected: r && r.rejected, failInfo: isAiLabel ? aiFailInfo(r) : (r && r.failInfo),
                     spell: spellAcc.size ? [...spellAcc.entries()].sort((a, b) => b[1] - a[1]) : null,
                     healTried, healed, rounds: roundsRun,
@@ -392,7 +449,24 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         healed = true;
                         curUrl = subtitleUrl(alt.item.url).href;
                         curExtra = { ...curExtra, srcLang: srcOf(alt.item), preloadedText: alt.text };
-                        cacheKey = streamCacheKeys(label, targetId, curUrl, trackNum, curExtra.srcLang).primaryCacheKey;
+                        const replacementKey = streamCacheKeys(label, targetId, curUrl, trackNum, curExtra.srcLang).primaryCacheKey;
+                        if (aiTask && !aiGate.alias(aiTask, replacementKey)) {
+                            delete translationCache[requestedKey];
+                            return;
+                        }
+                        cacheKey = replacementKey;
+                        if (aiDoc) aiDoc = { ...aiDoc, key: cacheKey, url: curUrl, lang: curExtra.srcLang, ...aiTrackMeta(alt.item) };
+                        const completeMemory = translationCache[cacheKey];
+                        const completeDoc = completeMemory?.status === 'done' && completeMemory.complete !== false
+                            ? completeMemory : await db.loadDoc('job', cacheKey);
+                        if (completeDoc?.content) {
+                            const entry = { status: 'done', content: completeDoc.content, complete: true };
+                            translationCache[cacheKey] = translationCache[requestedKey] = entry;
+                            if (aiDoc) aiLive.set(requestedKey, aiDoc);
+                            activatePendingNextEpTimer(targetId, label, trackNum);
+                            note('done', { total: extractCuesUniversal(completeDoc.content).length, missing: 0 }, { actualModel: false, model: null });
+                            return;
+                        }
                         translationCache[cacheKey] = translationCache[requestedKey];
                         r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round });
                     }
@@ -413,7 +487,12 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (requestedKey !== cacheKey) translationCache[requestedKey] = translationCache[cacheKey];
                 activatePendingNextEpTimer(targetId, label, trackNum);
                 if (complete) {
-                    const saved = await db.saveDoc('job', cacheKey, { content: r.content });
+                    if (aiDoc) {
+                        aiLive.set(requestedKey, aiDoc);
+                        aiLive.set(cacheKey, aiDoc);
+                        while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
+                    }
+                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(aiDoc ? { ai: aiDoc } : {}) });
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
@@ -431,6 +510,10 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (lastR.namesComplete === false && translationCache[cacheKey]?.complete === false) {
                     translationCache[cacheKey].retryAfter = Date.now() + ROUND_PAUSE_MS;
                 }
+                if (isAiLabel && curExtra.managedAi && bothModelsFailed(lastR, attemptedModels)) {
+                    notify.modelEvent({ kind: 'both-failed', label, trackNum: aiDoc?.n || trackNum, targetId,
+                        model: roundPlan[0].model, other: AI_MODELS.find(m => m !== roundPlan[0].model), models: AI_MODELS });
+                }
                 note('partial', lastR);
             }
         } catch (e) {
@@ -438,7 +521,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
             dropIfNotDone();
             if (requestedKey !== cacheKey && !translationCache[cacheKey]) delete translationCache[requestedKey];
             note('error', null, { error: e && e.message });
-        }
+        } finally { if (aiTask) aiGate.end(aiTask); }
     });
 }
 
@@ -1162,6 +1245,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     res.setHeader('Content-Type', 'application/json');
     const configParam = req.shortId ? req.shortId : (req.params.config ? encodeURIComponent(req.params.config) : '');
     const addonCfg = parseConfig(req.params.config);
+    const pinSearchStarted = Date.now();
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const fromBot = !isPrefetch && String(req.query.bgq || '') === '1';
     const preview = fromBot && req.query.best === '1';
@@ -1187,13 +1271,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const { id, title } = player || track;
                 return id ? { ...track, id, title } : track;
             }
-            if (fromBot && req.query.manual === '1' && track.id.startsWith('nuvio-ai-') && player) {
+            if (fromBot && (req.query.manual === '1' || fromBatch) && track.id.startsWith('nuvio-ai-') && player) {
                 track.site = player.site;
                 track.sourceLang = player.sourceLang || 'ai';
                 track.displayNumber = player.number;
             }
             const download = fromBot && req.query.download === '1' && player;
-            const manual = fromBot && req.query.manual === '1';
+            const manual = fromBot && (req.query.manual === '1' || fromBatch);
             if (download || manual) {
                 const url = new URL(track.url);
                 const route = /\/stream-(ara|ai|raw)\.(srt|ass)$/.exec(url.pathname);
@@ -1207,10 +1291,16 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (route[1] !== 'raw') {
                         const label = (route[1] === 'ara' ? 'ARA-' : '') + route[2].toUpperCase();
                         try {
-                            const keys = streamCacheKeys(label, url.searchParams.get('id'), subtitleUrl(url.searchParams.get('url')).href,
-                                url.searchParams.get('track'), url.searchParams.get('src'));
+                            const id = url.searchParams.get('id'), trackNum = url.searchParams.get('track');
+                            let source = subtitleUrl(url.searchParams.get('url')).href, src = url.searchParams.get('src');
+                            if (route[1] === 'ai') {
+                                const index = aiJobs.numberOf(route[2], trackNum) - 1;
+                                const replacement = id && await aiSlots.resolve(aiSlotKey(id, route[2], addonCfg), index, source);
+                                if (replacement) { source = subtitleUrl(replacement.url).href; src = srcOf(replacement); }
+                            }
+                            const keys = streamCacheKeys(label, id, source, trackNum, src);
                             const cached = translationCache[keys.primaryCacheKey] || translationCache[keys.legacyUrlCacheKey];
-                            track.ready = cached ? cached.status === 'done' : false;
+                            track.ready = cached ? cached.status === 'done' && (route[1] !== 'ai' || cached.complete !== false) : false;
                             if (!cached) {
                                 for (const key of new Set(Object.values(keys))) {
                                     if ((await db.loadDoc('job', key))?.content) { track.ready = true; break; }
@@ -1240,8 +1330,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const canReuseList = !preview && req.query.download !== '1';
         const wantsFresh = fromBot && req.query.manual === '1' && req.query.refresh === '1';
         const aiAlways = showAiAlways();
-        const listKeyHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8)
-            + (aiAlways ? ':ai' : '');
+        const legacyListHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
+        const listKeyHash = aiAlways ? legacyListHash + ':ai:' + crypto.createHash('sha256')
+            .update(JSON.stringify([addonCfg.oscomKey, addonCfg.wyzieKey, settings.get('ass_slots'), settings.get('srt_slots')]))
+            .digest('hex').slice(0, 16) : legacyListHash;
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
         const lookedUp = new Set();
         const readSaved = async id => {
@@ -1260,6 +1352,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             finalTargetId = saved.finalTargetId || targetId;
             console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
             const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
+            const cachedAiPins = aiAlways ? await aiPins.forSeries(finalTargetId) : [];
             const preferred = srcpins.firstSlots(pins).filter(pin => pin.track === 1);
             const matchedPreferred = new Set();
             const counts = new Map();
@@ -1285,6 +1378,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                         if (isPrefetch) track.sourcePinned = true;
                     }
                 }
+                if (aiAlways && /\/stream-ai\./.test(path)) {
+                    const d = aiJobs.fromPath(path);
+                    if (d && cachedAiPins.some(p => p.kind === d.ext && aiPins.matches(p,
+                        { url: d.url, _site: s.source, name: s.rel, lang: s.player?.sourceLang || 'eng' }))) {
+                        track.pinned = track.sourcePinned = true;
+                    }
+                }
                 if (!bgQuality) track.player = savedPlayerLabel(track, counts);
                 return track;
             });
@@ -1294,7 +1394,22 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
         };
         const savedAtEntry = await readEpisodeList(targetId);
-        if (savedAtEntry) return serveSaved(savedAtEntry);
+        const validSaved = async saved => {
+            if (!saved || !aiAlways) return saved;
+            const id = saved.finalTargetId || targetId;
+            if (!saved.aiPinMeta || await aiPins.changedSince(id, saved.savedAt)) return false;
+            const pins = aiPins.firstSlots(await aiPins.forSeries(id));
+            if (!pins.length) return true;
+            const tracks = { ass: [], srt: [] };
+            for (const sub of saved.subs) {
+                const d = aiJobs.fromPath(sub.path);
+                if (d) tracks[d.ext].push({ url: d.url, _site: sub.source, name: sub.rel, lang: sub.player?.sourceLang || 'eng' });
+            }
+            const checks = { unavailable: new Set(), checked: new Map(), deadline: Date.now() + ALT_SEARCH_MS };
+            const hits = await Promise.all(pins.map(pin => findUsableAiPin(pin, tracks[pin.kind], id, addonCfg, checks)));
+            return hits.every(Boolean) && !checks.unavailable.size;
+        };
+        if (await validSaved(savedAtEntry)) return serveSaved(savedAtEntry);
         const needsPinSearch = isPrefetch && (!targetId.startsWith('tt') || (await srcpins.forSeries(targetId)).length > 0);
         let subtitlesData = [];
 
@@ -1325,7 +1440,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }
         if (finalTargetId !== targetId) {
             const mappedList = await readEpisodeList(finalTargetId);
-            if (mappedList) return serveSaved(mappedList);
+            if (await validSaved(mappedList)) return serveSaved(mappedList);
         }
         const ratingId = finalTargetId;
         if (!originalKitsuId && /^tt\d+:\d+:\d+$/.test(finalTargetId)) {
@@ -1334,7 +1449,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 finalTargetId = alt;
                 finalType = 'series';
                 const mappedList = await readSaved(alt);
-                if (mappedList) return serveSaved(mappedList);
+                if (await validSaved(mappedList)) return serveSaved(mappedList);
             }
         }
         if (/^tt\d+/.test(finalTargetId) && finalType !== 'movie' && finalType !== 'series') {
@@ -1351,9 +1466,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }
         const osUrl = 'https://opensubtitles-v3.strem.io/subtitles/' + finalType + '/' + finalTargetId + '.json';
         logRequestLine(targetId, finalTargetId, finalType, isPrefetch, fromBot);
+        let foreignLookupFailed = false;
         const sharedOsPromise = axios.get(osUrl, { timeout: bgQuality ? 6500 : 3800 })
             .then(res => (res && res.data && Array.isArray(res.data.subtitles)) ? res.data.subtitles : [])
             .catch(e => {
+                foreignLookupFailed = true;
                 console.log('[Fetch] OpenSubtitles فشل لـ ' + finalTargetId + ': ' + e.message);
                 return [];
             });
@@ -1415,15 +1532,15 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             osList: subtitlesData,
             subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey,
             want: WANTED_TRACKS
-        }).catch(() => []);
+        }).catch(() => { foreignLookupFailed = true; return []; });
         const hebrewSubs = priSubs.filter(sub => srcOf(sub) === 'he');
         let extClean = [], extHi = [], subdlSubs = [], subsourceSubs = [], extFetched = false;
         const skipForeignExt = hasReadyArabic && !aiAlways;
         if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS + ALT_MAX_CANDIDATES) {
             extFetched = true;
             [subdlSubs, subsourceSubs] = await Promise.all([
-                getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey }).catch(() => []),
-                getSubSource({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subsourceKey, language: 'english' }).catch(() => [])
+                getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey }).catch(() => { foreignLookupFailed = true; return []; }),
+                getSubSource({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subsourceKey, language: 'english' }).catch(() => { foreignLookupFailed = true; return []; })
             ]);
             const extSubs = [];
             for (let i = 0; i < Math.max(subdlSubs.length, subsourceSubs.length); i++) {
@@ -1529,28 +1646,115 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
-        if (!hasArabic && srtPool.length > 0) {
-            const srtSubs = await aiSlots.list(aiSlotKey(finalTargetId, 'srt', addonCfg), srtPool);
+        const managedPins = aiAlways && !preview ? aiPins.firstSlots(await aiPins.forSeries(finalTargetId)) : [];
+        const pools = { ass: assOnly, srt: srtPool };
+        const unavailable = { ass: new Set(), srt: new Set() };
+        const makeChecks = (ext, deadline, retry) => ({ unavailable: unavailable[ext], checked: new Map(), deadline, retry });
+        async function verifyPins(pins, deadline, candidatePools = pools, retry = false) {
+            const checks = { ass: makeChecks('ass', deadline, retry), srt: makeChecks('srt', deadline, retry) };
+            return (await Promise.all(pins.map(async pin => {
+                const item = await findUsableAiPin(pin, candidatePools[pin.kind], finalTargetId, addonCfg, checks[pin.kind]);
+                return item ? { ...item, ext: pin.kind } : null;
+            }))).filter(Boolean);
+        }
+        async function selectAiTracks(verified) {
+            const selected = {};
+            const missing = [];
+            for (const ext of ['srt', 'ass']) {
+                const pins = managedPins.filter(pin => pin.kind === ext);
+                const items = verified.filter(item => item.ext === ext);
+                const rest = pins.length ? pools[ext].map(aiPinItem).filter(item => !pins.some(pin => aiPins.matches(pin, item))) : [];
+                const { placed } = aiPins.applyPins([...items, ...rest], pins, ext);
+                const tracks = !hasArabic && pools[ext].length
+                    ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext]) : [];
+                const urls = new Set(tracks.filter(Boolean).map(item => item.url));
+                const available = placed.filter(p => urls.has(p.item.url));
+                const found = new Set(available.map(p => p.pin));
+                missing.push(...pins.filter(pin => !found.has(pin)));
+                selected[ext] = { tracks, pinned: new Set(available.map(p => p.item.url)) };
+            }
+            return { selected, missing };
+        }
+        const verified = await verifyPins(managedPins, Date.now() + ALT_SEARCH_MS);
+        let { selected, missing: aiMissing } = await selectAiTracks(verified);
+        function appendRecovered(items) {
+            for (const item of items) {
+                unavailable[item.ext].delete(item.url);
+                const pool = pools[item.ext];
+                if (!pool.some(s => s.url === item.url)) pool.push(item);
+            }
+        }
+        if (aiMissing.length && bgQuality && !preview) {
+            const recovered = [];
+            const jobKey = [finalTargetId, listKeyHash, ...aiMissing.map(aiPins.tokenOf)].join('|');
+            const candidates = await retryAiPin(jobKey, aiMissing, async (wanted, ms) => {
+                if (ms <= 0 || !showAiAlways()) return [];
+                const deadline = Date.now() + ms;
+                console.log('[AI تثبيت] إعادة جلب ' + finalTargetId + ' | ' + [...new Set(wanted.map(p => p.site))].join(', '));
+                const id = { imdbId: assImdbId, season: assSeason, episode: assEpisode, type: finalType };
+                const opts = { ...id, targetId: finalTargetId, subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey };
+                let os;
+                const readOs = () => os ||= axios.get(osUrl, { timeout: 6500 }).then(r => r.data?.subtitles || []).catch(() => []);
+                const requests = [];
+                for (const { site, lang } of new Map(wanted.map(p => [p.site + '|' + p.lang, p])).values()) {
+                    if (lang === 'heb' || lang === 'hin') requests.push(getHebHindiPinSources(opts, site, lang, readOs));
+                    else if (site === 'subdl') requests.push(getSubDL({ ...id, apiKey: addonCfg.subdlKey }));
+                    else if (site === 'subsource') requests.push(getSubSource({ ...id, apiKey: addonCfg.subsourceKey, language: 'english' }));
+                    else if (/^(?:os|opensubtitles)/.test(site)) requests.push(readOs(),
+                        getOpenSubtitlesEnglish({ ...id, sharedOsPromise: readOs() }));
+                }
+                const result = await raceMs(Promise.allSettled(requests), ms);
+                if (result === ALT_TIMEOUT) return [];
+                const fresh = { ass: [], srt: [] };
+                for (const item of result.flatMap(r => r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : [])) {
+                    if (!item?.url) continue;
+                    const ext = item.format === 'ass' || item.format === 'ssa' ||
+                        assExtRe.test(item.subtitleFileName || item.name || '') || assExtRe.test(item.url) ? 'ass' : 'srt';
+                    fresh[ext].push(item);
+                }
+                const verifiedNow = await verifyPins(wanted, deadline, fresh, true);
+                if (!verifiedNow.length) return [];
+                appendRecovered(verifiedNow);
+                const attempt = await selectAiTracks([...verified, ...recovered, ...verifiedNow]);
+                const usable = verifiedNow.filter(item => attempt.selected[item.ext].pinned.has(item.url));
+                recovered.push(...usable);
+                return usable;
+            }, (pin, item) => pin.kind === item.ext && aiPins.matches(pin, item), { start: pinSearchStarted, priority: priorityPins });
+            appendRecovered(candidates);
+            if (candidates.length) ({ selected, missing: aiMissing } = await selectAiTracks([...verified, ...candidates]));
+            if (aiMissing.length && showAiAlways()) {
+                const current = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
+                for (const pin of aiMissing) if (current.has(aiPins.tokenOf(pin))) {
+                    void notify.aiMissingPin({ id: finalTargetId, pin }).catch(() => {});
+                }
+            }
+        }
+        const markPinned = (sub, ext) => selected[ext].pinned.has(sub.url)
+            ? { pinned: true, sourcePinned: true } : {};
+        const srtSubs = selected.srt.tracks;
+        if (srtSubs.length) {
             for (let i = 0; i < srtSubs.length; i++) {
                 const sub = srtSubs[i];
                 if (!sub) continue;
                 transSubs.push({
                     id: 'nuvio-ai-srt-' + (i + 1),
                     player: playerLabel(sub, 'ai', 'srt', i + 1),
+                    ...markPinned(sub, 'srt'), rel: aiPinItem(sub).name, source: aiSourceSite(sub),
                     url: baseUrl + streamPathSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams + srcParam(sub),
                     lang: 'ara',
                     title: 'Nuvio AI SRT ' + (i + 1) + ' (Sync ' + String.fromCharCode(65 + i) + ')'
                 });
             }
         }
-        if (!hasArabic && assOnly.length > 0) {
-            const slots = await aiSlots.list(aiSlotKey(finalTargetId, 'ass', addonCfg), assOnly);
+        const slots = selected.ass.tracks;
+        if (slots.length) {
             for (let i = 0; i < slots.length; i++) {
                 const sub = slots[i];
                 if (!sub) continue;
                 transSubs.push({
                     id: 'nuvio-ai-ass-' + (i + 1),
                     player: playerLabel(sub, 'ai', 'ass', i + 1),
+                    ...markPinned(sub, 'ass'), rel: aiPinItem(sub).name, source: aiSourceSite(sub),
                     url: baseUrl + streamPathAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 7) + extraParams,
                     lang: 'ara',
                     title: 'Nuvio AI ASS ' + (i + 1) + ' (Sync ' + String.fromCharCode(65 + i) + ')'
@@ -1560,7 +1764,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs, extFetched });
         const liveOpen = !isPrefetch && !fromBot;
         const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
-        const savesList = canReuseList && !pinGap;
+        const savesList = canReuseList && !pinGap && !(foreignLookupFailed && !hasArabic) && !aiMissing.length && (!aiAlways || transSubs.some(s => /^nuvio-ai-/.test(s.id)));
         if (savesList && !arabicSubs.partial && transSubs.length > 0) {
             const stored = [];
             for (const s of transSubs) {
@@ -1568,7 +1772,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, path: s.url.slice(urlPrefix.length) });
             }
             if (stored.length) {
-                db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, aiAlways, pinMeta: true, subs: stored })
+                db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, aiAlways, pinMeta: true, aiPinMeta: true, subs: stored })
                     .then(ok => { if (ok) console.log('[قائمة محفوظة 💾] ' + targetId + ' ⟵ ' + stored.length + ' مسار (' + db.LISTS_TTL_DAYS + ' يوم)'); })
                     .catch(() => {});
             }
@@ -1804,6 +2008,7 @@ function parseEpInfoFromTargetId(targetId) {
 
 const rawStreamRoute = (ext, mime) => async (req, res) => {
     if (req.method === 'OPTIONS') return res.sendStatus(200);
+    const aiEpoch = aiGate.version();
     let targetUrl;
     try { targetUrl = subtitleUrl(req.query.url).href; }
     catch { return res.status(400).send('Invalid subtitle source'); }
@@ -1827,6 +2032,10 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
 function streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang) {
     const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
     const isPinnedCorrector = isCorrector && targetId;
+    if (!isCorrector) {
+        const key = aiJobs.keyOf(label.toLowerCase(), targetId, targetUrl, srcLang);
+        return { primaryCacheKey: key, legacyUrlCacheKey: key };
+    }
     const srcCacheTag = /^(he|hi)$/.test(srcLang) ? '_' + srcLang + 'v2' : '';
     const revTag = isCorrector ? '_' + CORRECTOR_REV + TRACKS_TAG : '';
     const primaryCacheKey = (isPinnedCorrector
@@ -1838,6 +2047,7 @@ function streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang) {
 
 const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async (req, res) => {
     if (req.method === 'OPTIONS') return res.sendStatus(200);
+    const aiEpoch = aiGate.version();
     let targetUrl;
     try { targetUrl = subtitleUrl(req.query.url).href; }
     catch { return res.status(400).send('Invalid subtitle source'); }
@@ -1850,6 +2060,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
     const isPinnedCorrector = isCorrector && targetId;
     const cfg = parseConfig(req.params.config);
+    const originalAiKey = !isCorrector ? aiJobs.keyOf(ext, targetId, targetUrl, srcLang) : '';
     const slotKey = !isCorrector && targetId && aiSlotKey(targetId, ext, cfg);
     if (slotKey) {
         const slot = Number(trackNum) - (ext === 'ass' ? 7 : 1);
@@ -1861,6 +2072,12 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     }
     const { primaryCacheKey, legacyUrlCacheKey } = streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang);
     let cached = translationCache[primaryCacheKey] || translationCache[legacyUrlCacheKey];
+    if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+    const retryAi = !isCorrector && req.query.nopf === '1' && req.query.airetry === '1';
+    if (retryAi && (cached?.status === 'failed' || (cached?.complete === false && !aiGate.active.has(primaryCacheKey)))) {
+        delete translationCache[primaryCacheKey];
+        cached = undefined;
+    }
     if (cached?.retryAfter && Date.now() >= cached.retryAfter) {
         delete translationCache[primaryCacheKey];
         delete translationCache[legacyUrlCacheKey];
@@ -1882,6 +2099,9 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         if ((!stored || !stored.content) && isPinnedCorrector) {
             stored = await db.loadDoc('job', legacyUrlCacheKey);
         }
+        if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
+            return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+        }
         if (!translationCache[primaryCacheKey]) {
             if (stored && stored.content) {
                 translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true };
@@ -1897,10 +2117,24 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                     }
                     console.log('[بدء] ' + label + ' Track ' + trackNum + ' ' + targetId + (isPrefetch ? ' (خلفية)' : (exempt ? ' (بوت)' : '')) + ' ⟵ ' + burstSrc(req));
                 }
+                const aiEnabled = !isCorrector && showAiAlways();
+                const resumeManaged = retryAi && AI_MODELS.includes(cfg.batchCorrectorModel);
+                const managedAi = aiEnabled || resumeManaged;
+                // Off keeps the historical translation model; an existing
+                // managed notification may still resume its original model.
+                const selection = selectAiModel(managedAi, cfg.translationModel,
+                    aiEnabled ? settings.get('corrector_model') : '', managedAi ? cfg.batchCorrectorModel : '');
+                if (!isCorrector) console.log('[AI model] ' + selection.model + (selection.unsupported ? ' (إعداد AI غير مدعوم، استخدمت 3.1 Lite)' : ''));
+                const item = slotKey && await aiSlots.describe(slotKey, targetUrl);
+                if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
+                    return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+                }
+                const aiTask = !isCorrector ? { ext, id: targetId, track: Number(trackNum), n: aiJobs.numberOf(ext, trackNum),
+                    url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item) } : null;
                 startTranslationJob({
                     cacheKey: primaryCacheKey, handler, targetUrl,
-                    userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : cfg.translationModel, userTmdbKey: cfg.tmdbKey,
-                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey },
+                    userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
+                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask },
                     trackNum, label, targetId, kitsuId, isPrefetch
                 });
             }
@@ -1910,6 +2144,10 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const isReady = !!(cached && cached.status === 'done');
     const adjDesc = (isPinnedCorrector && !isPrefetch) ? { label, targetId, trackNum, ext, tracksTag: TRACKS_TAG } : null;
     if (adjDesc) tgbot.noteTrack(adjDesc);
+    if (!isCorrector && targetId && !isPrefetch) tgbot.noteAiTrack({ label, targetId, ext, trackNum, key: primaryCacheKey });
+    if (!isCorrector && req.query.nopf === '1' && cached?.complete === false) {
+        return sendSub(res, mime, 'Trans-Partial-' + label + '.' + ext, cached.content);
+    }
     if (targetId && !isPrefetch && String(req.query.nopf || '') !== '1') {
         const proto = req.headers['x-forwarded-proto'] || 'https';
         const host = req.headers['x-forwarded-host'] || req.headers.host;
@@ -1965,3 +2203,4 @@ app.listen(PORT, () => {
 });
 
 module.exports = app;
+app._aiTest = { clearAiJobs, aiGate };

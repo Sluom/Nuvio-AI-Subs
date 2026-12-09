@@ -67,6 +67,9 @@ const database = (() => {
           await ensureTtlIndex(d, 'docs', 'updatedAt_1', ttlSeconds);
           await ensureTtlIndex(d, 'maps', 'updatedAt_1', ttlSeconds);
           primaryDb = d;
+          void Promise.resolve(d.collection('docs').createIndex({ 'value.ai.id': 1 }, {
+            name: 'ai_job_episode_lookup', partialFilterExpression: { 'value.ai.id': { $exists: true } }
+          })).catch(e => console.log('[MongoDB] AI job index: ' + e.message));
           if (!announcing) console.log(`[MongoDB] متصل ✅ أساسية ${TTL_DAYS} يوم`);
           return d;
         } catch (e) {
@@ -96,6 +99,8 @@ const database = (() => {
           await ensureTtlIndex(d, 'docs', 'updatedAt_1', ttlSeconds);
           await ensureTtlIndex(d, LISTS_COLL, 'updatedAt_1', LISTS_TTL_DAYS * DAY_SECONDS);
           tracksDb = d;
+          void Promise.all(['ep', 'fin'].map(k => d.collection(LISTS_COLL).createIndex({ [k]: 1 }, { name: 'ai_list_' + k })))
+            .catch(e => console.log('[MongoDB] AI list index: ' + e.message));
           if (!announcing) console.log(`[MongoDB] متصل ✅ تراكات ${TRACKS_TTL_DAYS} يوم`);
           return d;
         } catch (e) {
@@ -158,6 +163,34 @@ const database = (() => {
       console.log(`[MongoDB] فشل الحفظ (${ns}): ${e.message}`);
       return false;
     }
+  }
+
+  // New jobs carry metadata in their existing result document. Legacy jobs
+  // keep the same hashed document id and can be discovered from saved lists.
+  async function aiJobsByEpisode(ids) {
+    const d = await getTargetDb('job');
+    if (!d) return null;
+    try {
+      const find = { ns: 'job', 'value.ai.id': { $in: ids }, 'value.content': { $exists: true } };
+      const docs = await d.collection('docs').find(find, { projection: { 'value.ai': 1 } }).limit(6000).toArray();
+      return docs.map(row => row.value.ai);
+    } catch { return null; }
+  }
+  async function savedListsForEpisodes(ids) {
+    const d = await getTracksDb();
+    if (!d) return null;
+    try {
+      const out = [];
+      for (let i = 0; i < ids.length; i += 100) {
+        const group = ids.slice(i, i + 100).filter(id => require('./ai-jobs').validId(id));
+        const slots = group.map(id => new RegExp('^ai-slots:' + id + ':(?:srt|ass):[0-9a-f]{24}$'));
+        const result = await d.collection(LISTS_COLL).find({
+          $or: [{ ep: { $in: [...group, ...slots] } }, { fin: { $in: group } }]
+        }, { projection: { ep: 1, kh: 1, 'value.subs': 1, 'value.slots': 1, 'value.repairs': 1, 'value.pool': 1 } }).limit(1200).toArray();
+        out.push(...result);
+      }
+      return out;
+    } catch { return null; }
   }
 
   async function loadMap(ns, key) {
@@ -501,7 +534,7 @@ const database = (() => {
     }
   }
 
-  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
 })();
 
 const externalTracks = (() => {
@@ -565,7 +598,9 @@ const externalTracks = (() => {
   return { owner, digest, token, collection, binding, bind, authorized, list, get, change, save, blob, original };
 })();
 
-const sourcePins = (() => {
+const createSourcePins = (engine = 'ara') => {
+  const keyOf = imdb => engine === 'ai' ? 'ai:' + imdb : imdb;
+  const { releaseName } = require('./ai-jobs');
   const crypto = require('crypto');
   const db = database;
 
@@ -596,16 +631,16 @@ const sourcePins = (() => {
     return (last.length >= 4 && /\d/.test(last)) ? last : '';
   }
 
-  const normName = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const normName = s => engine === 'ai' ? releaseName(s) : String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const nameOfItem = x => String((x && (x.name || x.fileName || x.title || x.origName)) || '').trim();
   const siteOfItem = x => String((x && (x._site || x._source)) || '').toLowerCase();
-  const sameRelease = (a, b) => a.site === b.site && (a.pack && b.pack
+  const sameRelease = (a, b) => a.site === b.site && (engine !== 'ai' || a.lang === b.lang) && (a.pack && b.pack
     ? a.pack === b.pack
     : !!(a.name && b.name && normName(a.name) === normName(b.name)));
 
   function tokenOf(pin) {
     return crypto.createHash('sha256')
-      .update(JSON.stringify([pin.kind, pin.track, pin.site, pin.pack, pin.name, pin.at, pin.revision]))
+      .update(JSON.stringify([pin.kind, pin.track, pin.site, pin.pack, pin.name, pin.at, pin.revision, ...(engine === 'ai' ? [pin.lang] : [])]))
       .digest('hex').slice(0, 16);
   }
 
@@ -613,7 +648,8 @@ const sourcePins = (() => {
     if (!pin || !item || !item.url) return false;
     const s = siteOfItem(item);
     if (pin.site && s && pin.site !== s) return false;
-    const pack = packOf(item.url);
+    if (engine === 'ai' && (!s || pin.lang !== item.lang)) return false;
+    const pack = engine === 'ai' ? (item.pack || '') : packOf(item.url);
     if (pin.pack && pack) {
       if (pin.pack === pack) return true;
       if (pin.strictPack) return false;
@@ -684,7 +720,7 @@ const sourcePins = (() => {
     if (hit && Date.now() - hit.at < FRESH_MS) return hit.pins.slice();
     let timer;
     const r = await Promise.race([
-      db.loadSrcPins(imdb),
+      db.loadSrcPins(keyOf(imdb)),
       new Promise(res => { timer = setTimeout(() => res(null), READ_MS); })
     ]).catch(() => null).finally(() => clearTimeout(timer));
     if (r && r.ok) {
@@ -706,11 +742,11 @@ const sourcePins = (() => {
     if (hit && Date.now() - hit.at < FRESH_MS) return hit.value;
     let timer;
     const r = await Promise.race([
-      db.loadSrcPins(imdb),
+      db.loadSrcPins(keyOf(imdb)),
       new Promise(res => { timer = setTimeout(() => res(null), READ_MS); })
     ]).catch(() => null).finally(() => clearTimeout(timer));
     if (!r || !r.ok) return null;
-    const value = clean(r.value).length ? (r.at || NEVER_SAFE) : 0;
+    const value = (engine === 'ai' ? !!r.value : clean(r.value).length) ? (r.at || NEVER_SAFE) : 0;
     stamps.set(imdb, { at: Date.now(), value });
     return value;
   }
@@ -735,13 +771,13 @@ const sourcePins = (() => {
   }
 
   async function readFresh(imdb) {
-    const r = await db.loadSrcPins(imdb);
+    const r = await db.loadSrcPins(keyOf(imdb));
     if (!r.ok) return null;
     return clean(r.value);
   }
 
   async function save(imdb, pins) {
-    const ok = pins.length ? await db.saveSrcPins(imdb, { pins }) : await db.deleteSrcPins(imdb);
+    const ok = (pins.length || engine === 'ai') ? await db.saveSrcPins(keyOf(imdb), { pins }) : await db.deleteSrcPins(keyOf(imdb));
     if (!ok) return false;
     stamps.delete(imdb);
     mem.set(imdb, { at: Date.now(), pins: pins.slice() });
@@ -780,6 +816,7 @@ const sourcePins = (() => {
         name: String(pin.name || '').slice(0, 200),
         title: String(pin.title || '').slice(0, 80),
         at: new Date().toISOString(),
+        ...(engine === 'ai' ? { lang: String(pin.lang || '') } : {}),
         revision: crypto.randomBytes(8).toString('hex')
       };
       if (!rec.pack && !rec.name) return { ok: false, reason: 'noid' };
@@ -805,15 +842,17 @@ const sourcePins = (() => {
     });
   }
 
-  async function listAll() {
-    const r = await db.listSrcPins();
+  async function listAll(snapshot) {
+    const r = snapshot || await db.listSrcPins();
     if (!r.ok) return null;
     const rows = [];
     for (const row of r.rows) {
+      if (row.imdb.startsWith('ai:') !== (engine === 'ai')) continue;
+      const imdb = row.imdb.replace(/^ai:/, '');
       const pins = clean(row.value);
       if (!pins.length) continue;
-      mem.set(row.imdb, { at: Date.now(), pins });
-      rows.push({ imdb: row.imdb, pins });
+      mem.set(imdb, { at: Date.now(), pins });
+      rows.push({ imdb, pins });
     }
     return rows;
   }
@@ -831,7 +870,9 @@ const sourcePins = (() => {
   }
 
   return { onChange, forSeries, changedAt, changedSince, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
-})();
+};
+const sourcePins = createSourcePins();
+const aiSourcePins = createSourcePins('ai');
 
 const settings = (() => {
   const NS = 'cfg';
@@ -1212,6 +1253,10 @@ const prefetch = (() => {
           const chosen = candidates.find(c => c.s.sourcePinned === true) || candidates.find(c => c.track === String(trackNum));
           let matched = chosen?.s;
 
+          if (!matched && !label.startsWith('ARA-') && settings.get('show_ai_always')) {
+              const closest = require('./ai-jobs').chooseTrack(candidates, Number(trackNum), c => c.s.sourcePinned === true);
+              matched = closest?.s;
+          }
           if (!matched && label.startsWith('ARA-')) {
               const want = parseInt(trackNum, 10);
               let nearest = 0;
@@ -1306,8 +1351,9 @@ const prefetch = (() => {
       resolveNextEpisodeTargetId,
       cancelNextEpisodePrefetch,
       scheduleNextEpisodePrefetch,
-      activatePendingNextEpTimer
+      activatePendingNextEpTimer,
+      _t: { runNextEpisodePrefetch }
   };
 })();
 
-module.exports = { database, externalTracks, sourcePins, settings, prefetch };
+module.exports = { database, externalTracks, sourcePins, aiSourcePins, settings, prefetch };

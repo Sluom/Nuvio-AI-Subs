@@ -1,4 +1,5 @@
 'use strict';
+const aiJobs = require('../core/ai-jobs');
 const { parseVideoName, packNames } = require('./video-names');
 const { trackStyle } = require('./tgnotify');
 const { fixStoredAssPunctuation } = require('../ai/corrector');
@@ -84,7 +85,7 @@ const packs = (() => {
     if (!s) return;
     s.input = false;
     s.slug = H.slugTitle(rep.title, rep.startId.split(':')[0]);
-    s.label = 'دفعة ' + (rep.title || s.slug) + ' · ' + rep.ext.toUpperCase() + ' ' + rep.track;
+    s.label = 'دفعة ' + (rep.title || s.slug) + ' · ' + (rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + (rep.ai ? aiJobs.numberOf(rep.ext, rep.track) : rep.track);
     s.stored = [];
     s.wanted = [];
     for (const rec of rep.eps) {
@@ -94,6 +95,16 @@ const packs = (() => {
       if (rec.result ? rec.result.kind !== 'done' : rec.res == null) continue;
       const id = rec.result?.targetId || rec.storageId || rec.id;
       const n = rec.track || rep.track;
+      if (rep.ai) {
+        let key = rec.result?.jobKey || rec.aiKey || aiJobs.fromPath(rec.path)?.key;
+        if (key && !rec.result?.jobKey) {
+          const resolved = (await aiJobs.discover(db, [id]).catch(() => null))?.find(d => d.requestedKey === key || d.linkKey === key);
+          if (resolved) key = resolved.key;
+        }
+        if (key) s.stored.push({ ep, ai: true, ext: rep.ext, n: aiJobs.numberOf(rep.ext, n), key,
+          filename: H.fileNameOf(s.slug, rec.id, 'AI-' + aiJobs.numberOf(rep.ext, n), rep.ext) });
+        continue;
+      }
       const label = 'ARA-' + rep.ext.toUpperCase();
       s.stored.push({ ep, ext: rep.ext, n, key: H.trackKey(label,id,n),
         legacyKey: rec.url && H.legacyKey(label,id,rec.url), filename: H.fileNameOf(s.slug,rec.id,rec.site,rep.ext) });
@@ -212,7 +223,32 @@ const packs = (() => {
         await menu(s, 'ابعث مثال واحد مثل لوست 1-1.mkv لتسمية كل الحلقات بنفس النمط، أو قائمة أسماء كل اسم بسطر. الحلقات خارج القائمة تحتفظ بتسميتها العادية.');
       })],
       [button('📁 مصحّحة عندي وترجماتي الخاصة', () => corrected(s))],
+      [button('🤖 ترجمات AI المحفوظة', () => storedAiMenu(s))],
       [button('📦 جاهزة من المواقع', () => catalog(s, false))]
+    ]);
+  }
+
+  async function storedAi(s) {
+    const eps = new Map();
+    for (const ep of s.wanted) for (const id of [s.imdb + ':' + ep.season + ':' + ep.episode, s.imdb + ':1:' + ep.abs]) {
+      if (!eps.has(id)) eps.set(id, ep);
+    }
+    const candidates = await aiJobs.discover(db, [...eps.keys()]);
+    if (!candidates) throw new Error('Database unavailable');
+    const ready = await db.existingDocKeys('job', candidates.map(d => d.key));
+    if (!ready) throw new Error('Database unavailable');
+    return candidates.filter(d => ready.has(d.key) && eps.has(d.id)).map(d => ({
+      ep: eps.get(d.id), ext: d.ext, n: d.n, ai: true, key: d.key,
+      variant: aiJobs.digest(d.key).slice(0, 8)
+    })).sort((a, b) => a.ep.season - b.ep.season || a.ep.episode - b.ep.episode || a.n - b.n);
+  }
+
+  async function storedAiMenu(s) {
+    s.stored = await storedAi(s);
+    const count = new Set(s.stored.map(it => it.ep.abs)).size;
+    await menu(s, s.label + '\nترجمات AI محفوظة لـ ' + count + ' من ' + s.wanted.length + ' حلقة.', [
+      ...(count ? [[button('📥 جهّز ZIP من المخزن', () => prepare(s, true, []))]] : []),
+      [button('رجوع', () => scope(s, s.scope))]
     ]);
   }
 
@@ -373,7 +409,9 @@ const packs = (() => {
         let doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',item.key);
         if (!doc?.content && item.legacyKey) doc = await db.loadDoc('job',item.legacyKey);
         if (!doc?.content) { failed++; continue; }
-        await add(item.ep, (item.external ? 'private.' + item.external : 'corrected.track' + item.n) + '.' + item.ext, Buffer.from(!item.external && item.ext === 'ass' ? fixStoredAssPunctuation(doc.content) : doc.content), item.filename);
+        const suffix = item.external ? 'private.' + item.external : item.ai ? 'AI.track' + item.n + (item.variant ? '.' + item.variant : '') : 'corrected.track' + item.n;
+        await add(item.ep, suffix + '.' + item.ext, Buffer.from(!item.ai && !item.external && item.ext === 'ass' ?
+          fixStoredAssPunctuation(doc.content) : doc.content), item.filename);
         fromDb.add(item.ep.abs);
       }
     }
@@ -435,7 +473,7 @@ const packs = (() => {
     await menu(s,'✅ تم إرسال البكج · ' + s.label);
   }
 
-  return { init, start, startBatchDownload, input, callback, cancelInput };
+  return { init, start, startBatchDownload, input, callback, cancelInput, _t: { storedAi } };
 })();
 
 const downloads = (() => {
@@ -501,7 +539,7 @@ const downloads = (() => {
         if (!match) continue;
         const [, kind, ext] = match;
         const track = Number(u.searchParams.get('track'));
-        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || track : sub.siteNumber || track;
+        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || aiJobs.numberOf(ext, track) : sub.siteNumber || track;
         items.push({ kind, ext, track, number, site: sub.site, sourceLang: sub.sourceLang, sourceId: sub.sourceId, id: sub.id,
           rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
           srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
@@ -608,8 +646,19 @@ const downloads = (() => {
         try { ep = notify && notify.describeEpisode ? await notify.describeEpisode(rq.targetId) : null; } catch (e) { ep = null; }
         head.push(rtl('📺 ' + ((ep && ep.text) || ('الموسم ' + rq.season + ' الحلقة ' + rq.episode))));
       }
-      if (!subs) { await finish(head.concat(rtl('⚠️ تعذر جلب القائمة، جرّب بعد شوي.')).join('\n')); return; }
-      const items = classify(subs);
+      const show = require('../core/core').settings.get('show_ai_always');
+      const items = classify(subs).filter(x => show || x.kind !== 'ai' || x.ready);
+      const foundAi = await aiJobs.discover(db, ids).catch(() => null);
+      if (foundAi?.length) {
+        const available = await db.existingDocKeys('job', foundAi.map(d => d.key));
+        const shownKeys = new Set(items.filter(x => x.kind === 'ai' && x.ready).map(x => aiJobs.fromPath(x.path)?.key));
+        for (const d of foundAi) {
+          if (!available?.has(d.key) || shownKeys.has(d.key)) continue;
+          items.push({ kind: 'ai', ready: true, number: d.n, ext: d.ext, id: 'AI-' + d.ext + '-' + d.n,
+            site: d.site, sourceLang: d.pinLang, sourceId: aiJobs.digest(d.key).slice(0, 6), jobKey: d.key });
+        }
+      }
+      if (!subs && !items.length) { await finish(head.concat(rtl('⚠️ تعذر جلب القائمة، جرّب بعد شوي.')).join('\n')); return; }
       if (!items.length) { await finish(head.concat(rtl('ما لقيت تراكات لهذا العمل.')).join('\n')); return; }
       const g = { targetId: rq.targetId, title, videoStem, slug: slugTitle(title, rq.imdb), items, ids };
       const h = rememberGet(g);
@@ -648,6 +697,11 @@ const downloads = (() => {
     const it = g && g.items[+m[2]];
     if (!it) { await H.answerCb(cq, 'انتهت صلاحية القائمة، اكتب /get من جديد'); return; }
     const chatId = cq.message && cq.message.chat && cq.message.chat.id;
+    if (it.jobKey && it.kind === 'ai') {
+      const doc = await db.loadDoc('job', it.jobKey);
+      if (!doc?.content) return H.answerCb(cq, 'هذا التراك لم يعد محفوظاً.');
+      return deliver(cq, chatId, g, it, Buffer.from(doc.content));
+    }
     if (it.privateId) {
       const track = await require('../core/core').externalTracks.get(it.privateId);
       if (!track?.value?.content) return H.answerCb(cq, 'التراك غير متوفر');
@@ -671,6 +725,10 @@ const downloads = (() => {
             it.ready = true;
             H.tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message.message_id, reply_markup: keyboardOf(m[1], g) }).catch(() => {});
           }
+          return;
+        }
+        if (/^Trans-Partial/i.test(fname)) {
+          await H.answerCb(cq, 'التراك غير مكتمل. استخدم «أكمل الناقص فقط» من الإشعار.');
           return;
         }
         if (/^Trans-Failed/i.test(fname)) {

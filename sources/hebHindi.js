@@ -135,4 +135,15 @@ async function collect(a, want, out) {
   }
 }
 
-module.exports = { getHebHindiSubs };
+// A pin search must bypass the capped/cached general Hebrew/Hindi list.
+async function getHebHindiPinSources(args, site, lang, readOsList) {
+  const code = lang === 'heb' ? 'he' : lang === 'hin' ? 'hi' : null;
+  if (!code) return [];
+  if (site === 'subdl') return stageSubdl(args, code);
+  if (site === 'subsource') return stageSubsource(args, code);
+  if (site === 'opensubtitles') return stageOs(await readOsList(), code);
+  const addon = ADDONS.find(([name]) => name.toLowerCase() === site);
+  return addon ? stageAddon(addon[1], args.type, args.targetId, code, site) : [];
+}
+
+module.exports = { getHebHindiSubs, getHebHindiPinSources };

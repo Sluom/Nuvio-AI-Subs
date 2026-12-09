@@ -22,7 +22,7 @@ function lines(origs, fins, book, { blocked = [], kinds = new Map(), stats = nul
   const fixed = origs.map((o, i) => splitGluedPrefixes(o, fins[i]));
   const flags = origs.map((o, i) => translatorFlags(o, fixed[i]));
   let out = applyNameBook(propagateNamesT(fixed, eligible, kinds, book, flags), eligible, book, flags, stats);
-  out = out.map((t, i) => joinSplitPrefixes(origs[i], keepSplitEntity(origs[i], wrapMaddaNames(origs[i], t, stats), book), book, stats));
+  out = out.map((t, i) => joinSplitPrefixes(origs[i], keepSplitEntity(origs[i], wrapMaddaNames(origs[i], t, stats, book), book), book, stats));
   const bl = new Set(blocked.map(bookKey));
   return out.map((t, i) => applyNameExclusions(origs[i], t, bl));
 }
@@ -93,14 +93,14 @@ test('compound names keep together; a prefix is split off the whole name only', 
 
 test('names that begin with a prefix letter are never cut: full approved name has priority', () => {
   for (const n of ['فارس', 'وليد', 'باسم', 'ليث', 'فريد', 'أحمد']) {
-    assert.equal(one(n, n, book), '"' + n + '"', n);
+    assert.equal(one(n, n, book), n, n + ": now on the approved protected list");
     assert.equal(one('"' + n + '"', '"' + n + '"', book), '"' + n + '"', 'translator quote kept: ' + n);
   }
-  assert.equal(one('وفريد', '"وفريد"', book), 'و"فريد"');
-  assert.equal(one('وأحمد', '"وأحمد"', book), 'و"أحمد"');
-  assert.equal(one('وباسم', '"وباسم"', book), 'و"باسم"');
-  assert.equal(one('وليد', 'وليد', mk({ 'وليد': P })), '"وليد"', 'the full name is the one that is quoted');
-  assert.equal(one('وليد وفارس', 'وليد وفارس', mk({ 'وليد': P, 'فارس': P })), '"وليد" "فارس"'.replace('"فارس"', 'و"فارس"').replace('"وليد" و"فارس"', '"وليد" و"فارس"'));
+  assert.equal(one('"وفريد"', '"وفريد"', book), 'و"فريد"');
+  assert.equal(one('"وأحمد"', '"وأحمد"', book), 'و"أحمد"');
+  assert.equal(one('"وباسم"', '"وباسم"', book), 'و"باسم"');
+  assert.equal(one('وليد', 'وليد', mk({ 'وليد': P })), 'وليد', 'the full protected name stays intact');
+  assert.equal(one('وليد وفارس', 'وليد وفارس', mk({ 'وليد': P, 'فارس': P })), 'وليد وفارس');
 });
 
 test('بسام / سام / وسام: the full name wins, a split needs real evidence, doubt leaves the text alone', () => {
@@ -112,7 +112,7 @@ test('بسام / سام / وسام: the full name wins, a split needs real evide
   assert.equal(one('بسام قال', 'بسام قال', both), '"بسام" قال');
   assert.equal(one('"بسام" قال', '"بسام" قال', both), '"بسام" قال');
   // سام is a name of its own
-  assert.equal(one('سام قال', 'سام قال', both), '"سام" قال');
+  assert.equal(one('سام قال', 'سام قال', both), 'سام قال');
   assert.equal(one('"سام" قال', '"سام" قال', both), '"سام" قال');
   // بسام / وبسام with only سام approved: never turned into ب + سام without evidence
   assert.equal(one('بسام قال', 'بسام قال', onlySam), 'بسام قال', 'no evidence: left exactly as written');
@@ -238,9 +238,9 @@ test('correctAllCues repairs lines already stored in the line cache without any 
   const logs = [];
   t.mock.method(console, 'log', (...a) => { logs.push(a.join(' ')); });
 
-  const origs = ['وساسكي هنا', 'بساسكي ثقة', '"وعلي" قال', 'وعلي ذهب', 'وببغداد', 'ثم ساسكي'];
+  const origs = ['وساسكي هنا', 'بساسكي ثقة', '"وعلي" قال', 'وعلي ذهب', 'وببغداد', 'ثم ساسكي', '"أعلي" هنا', 'وعلي ثانية', '"اتصل وبساسكي للرد"', '"وبساسكي هنا', 'نعم وصل ساسكي"'];
   // what the previous version stored: prefix inside the quotes
-  const stored = ['"وساسكي" هنا', '"بساسكي" ثقة', '"وعلي" قال', 'وعلي ذهب', 'و(بغداد)', 'ثم "ساسكي"'];
+  const stored = ['"وساسكي" هنا', '"بساسكي" ثقة', '"وعلي" قال', 'وعلي ذهب', 'و(بغداد)', 'ثم "ساسكي"', '"أعلي" هنا', 'وـ"علي" ثانية', '"اتصل وبساسكي للرد"', '"وبساسكي هنا', 'نعم وصل ساسكي"'];
   const cacheKey = 'tt0000001:1:1|https://example.invalid/fixture';
   const lineKey = 'ARB2_' + corrector.CORRECTOR_REV + '_' + cacheKey;
   const nameKey = 'ARB2_names_' + cacheKey;
@@ -260,16 +260,19 @@ test('correctAllCues repairs lines already stored in the line cache without any 
   assert.equal(calls.length, 0, 'no request left the process');
   assert.equal(first.missing, 0);
   assert.deepEqual(first.texts, [
-    'و"ساسكي" هنا', 'ب' + T + '"ساسكي" ثقة', 'و"علي" قال', 'وعلي ذهب', 'و(بغداد)', 'ثم "ساسكي"'
+    'و"ساسكي" هنا', 'ب' + T + '"ساسكي" ثقة', 'و"علي" قال', 'وعلي ذهب', 'و(بغداد)', 'ثم "ساسكي"',
+    'أ"علي" هنا', 'وعلي ثانية', '"اتصل وبساسكي للرد"', '"وبساسكي هنا', 'نعم وصل ساسكي"'
   ]);
-  assert.ok(logs.some(l => /\[الأسماء ✂\].*3 موضع/.test(l)), 'one short log line with the number of repairs (3 lines changed): ' + logs.filter(l => l.includes('✂')).join('|'));
+  assert.ok(logs.some(l => /\[الأسماء ✂\].*5 موضع/.test(l)), 'one short log line with the number of repairs (3 lines changed): ' + logs.filter(l => l.includes('✂')).join('|'));
   assert.equal(logs.filter(l => l.includes('✂')).length, 1);
   // the repaired lines go back to the line cache so the next run starts from the new shape
   const rows = new Map(saved.filter(s => s[0] === 'line').flatMap(s => s[2]));
   assert.equal(rows.get(0), 'و"ساسكي" هنا');
   assert.equal(rows.get(1), 'ب' + T + '"ساسكي" ثقة');
   assert.equal(rows.get(2), 'و"علي" قال');
-  assert.ok(!rows.has(3) && !rows.has(5), 'untouched lines are not rewritten');
+  assert.equal(rows.get(6), 'أ"علي" هنا');
+  assert.equal(rows.get(7), 'وعلي ثانية');
+  assert.ok(!rows.has(3) && !rows.has(5) && !rows.has(8) && !rows.has(9) && !rows.has(10), 'untouched lines are not rewritten');
   // running again over the repaired cache: same output, nothing to repair, nothing rewritten
   stored.splice(0, stored.length, ...first.texts);
   saved.length = 0; logs.length = 0;
@@ -286,4 +289,181 @@ test('the cache revision is not changed by this feature, and the prompt keeps th
   const src = require('node:fs').readFileSync(require.resolve('../ai/corrector'), 'utf8');
   const rule = src.split('\n').find(l => l.startsWith('5. PERSON NAMES'));
   assert.ok(rule && rule.includes('OUTSIDE the quotes') && rule.includes('no tatweel') && rule.includes('NEVER use parentheses () for people'));
+});
+
+test('all twelve marked spellings also work for known ambiguous names, including interrogative أ', () => {
+  for (const name of ['علي', 'قمر', 'ندى', 'نور', 'أمل']) {
+    const b = mk({ [name]: { ...A, mem: true } });
+    for (const [prefix, shaped] of Object.entries(PREFIXES)) {
+      const word = prefix + name;
+      const want = word === 'أنور' ? '"أنور"' : shaped + '"' + name + '"';
+      for (const marked of ['"' + word + '"', '(' + word + ')']) {
+        assert.equal(one(marked, marked, b), word === 'أنور' ? marked : want, marked);
+      }
+      assert.equal(one(word, '"' + word + '"', b), word, 'generated whole quote ' + word);
+      assert.equal(one(word, shaped + '"' + name + '"', b), word, 'generated split quote ' + word);
+      assert.equal(one(word, word, b), word, 'memory alone ' + word);
+    }
+  }
+});
+
+test('the space in a model/cache split is repaired only if the original supports joining', () => {
+  for (const [orig, fin, want] of [
+    ['بساسكي', '"ب ساسكي"', 'بـ"ساسكي"'],
+    ['وساسكي', 'و "ساسكي"', 'و"ساسكي"'],
+    ['"أساسكي"', '"أ ساسكي"', 'أ"ساسكي"'],
+    ['أساسكي', 'أ"ساسكي"', 'أساسكي'],
+    ['"اساسكي"', '"اساسكي"', '"اساسكي"'],
+    ['"آساسكي"', '"آساسكي"', '"آساسكي"'],
+    ['"اساسكي"', '"أساسكي"', '"أساسكي"'],
+    ['"آساسكي"', '"أساسكي"', '"أساسكي"'],
+    ['ب ساسكي', 'ب "ساسكي"', 'ب "ساسكي"'],
+    ['قال ب "ساسكي"', 'قال ب "ساسكي"', 'قال بـ"ساسكي"'],
+    ['"بلـيث"', '"بلـيث"', 'بـ"لـيث"'],
+    ['{\\i1}"فبِسَاسكي"<b>!</b>', '{\\i1}"فبِسَاسكي"<b>!</b>', '{\\i1}فبِـ"سَاسكي"<b>!</b>']
+  ]) assert.equal(one(orig, fin, book), want, orig + ' / ' + fin);
+});
+
+test('a split may use explicit source evidence when a full name also exists; common meanings stay bare', () => {
+  const b = mk({ بسام: P, سام: P, وسام: A });
+  for (const [orig, fin, want] of [
+    ['بسام', 'بسام', '"بسام"'],
+    ['"وبسام"', '"وبسام"', 'و"بسام"'],
+    ['(وبسام)', '"وبسام"', 'و"بسام"'],
+    ['"وببسام"', '"وببسام"', 'وبـ"بسام"'],
+    ['ب"سام"', '"بسام"', 'بـ"سام"'],
+    ['و"سام"', '"وسام"', 'و"سام"'],
+    ['بسام قال', 'بسام قال', '"بسام" قال'],
+    ['"وسام" قال', '"وسام" قال', '"وسام" قال'],
+    ['وسام الشرف', 'وسام الشرف', 'وسام الشرف'],
+    ['هذا غاز سام.', 'هذا غاز "سام".', 'هذا غاز سام.'],
+    ['هذا سائل سام.', 'هذا سائل سام.', 'هذا سائل سام.'],
+    ['سام قال', 'سام قال', 'سام قال'],
+  ]) assert.equal(one(orig, fin, b), want, orig + ' / ' + fin);
+  assert.equal(one('بسام', 'بسام', mk({ سام: P })), 'بسام', 'do not guess a parse from memory alone');
+  assert.equal(one('"أحمد"', '"أحمد"', mk({ حمد: P })), '"أحمد"', 'short uncertain full name stays intact');
+  assert.equal(one('"أعلى"', '"أعلى"', b), '"أعلى"');
+  assert.equal(one('"أعلى"', '"أعلى"', mk({ علي: A })), '"أعلى"', 'على is not the same raw spelling as علي');
+});
+
+test('only confirmed, marked ambiguous names can be joined, even with incomplete flags', () => {
+  const stats = { split: 0 };
+  assert.equal(joinSplitPrefixes('بعلي هنا', 'ب "علي" هنا', book, stats), 'بعلي هنا');
+  assert.equal(joinSplitPrefixes('قال بَ"مجهول"', 'قال بَ"مجهول"', book), 'قال بَـ"مجهول"');
+  assert.equal(joinSplitPrefixes('ولساسكي', 'ول "ساسكي"', null), 'ول "ساسكي"');
+  assert.equal(joinSplitPrefixes('لم أرَ وعلي', 'لقد قلت و"علي"', book), 'لقد قلت وعلي');
+  assert.equal(stats.split, 1);
+});
+
+test('an author-marked whole بسام or وسام is never reinterpreted as a prefix plus سام', () => {
+  for (const b of [mk({ سام: P }), mk({ سام: P, بسام: P, وسام: A })]) {
+    for (const [whole, prefix] of [['بسام', 'ب'], ['وسام', 'و']]) {
+      for (const altered of [prefix + '"سام"', prefix + ' "سام"', '"' + prefix + ' سام"', prefix + ' سام', prefix + '(سام)']) {
+        assert.equal(one('قال "' + whole + '" اليوم', 'قال ' + altered + ' اليوم', b), 'قال "' + whole + '" اليوم', altered);
+      }
+      assert.equal(one('قال ' + prefix + '"سام"', 'قال "' + whole + '"', b), 'قال ' + PREFIXES[prefix] + '"سام"');
+    }
+  }
+});
+
+test('a source-split quoted name is shaped even with an empty or unavailable name book', () => {
+  for (const b of [null, mk({})]) {
+    for (const [prefix, shape] of Object.entries(PREFIXES)) {
+      const orig = 'قال ' + prefix + 'ـــ"مجهول" هنا';
+      const want = 'قال ' + shape + '"مجهول" هنا';
+      assert.equal(one(orig, orig, b), want);
+      assert.equal(one(orig, 'قال ' + prefix + 'مجهول هنا', b), want);
+    }
+    assert.equal(one('قال ب(مجهول)', 'قال ب(مجهول)', b), 'قال ب(مجهول)', 'unknown parentheses are not a person classification');
+    assert.equal(one('قال و«مجهول»', 'قال و«مجهول»', b), 'قال و«مجهول»');
+  }
+});
+
+test('the author’s internal tatweel survives while only the prefix is normalized', () => {
+  const b = mk({ ليث: P, 'ليث سامي': P });
+  for (const [orig, fin, want] of [
+    ['"بلـيــث"', '"بلـيــث"', 'بـ"لـيــث"'],
+    ['بـــ"لـيث"', 'ب"ليث"', 'بـ"لـيث"'],
+    ['"بلـيث سـامي"', 'ب"ليث سامي"', 'بـ"لـيث سـامي"'],
+    ['{\\i1}"ولـيث"', '{\\i1}"ولـيث"', '{\\i1}و"لـيث"'],
+  ]) {
+    assert.equal(one(orig, fin, b), want, orig);
+    assert.equal(one(orig, want, b), want, 'idempotent: ' + orig);
+  }
+});
+
+test('missing and partial translator flag alignment cannot erase the original marks', () => {
+  const b = mk({ علي: A, وسام: A, سام: P });
+  for (const [orig, fin, want] of [
+    ['ذهب "علي" للبيت', 'المساء ذهب علي للبيت!', 'المساء ذهب "علي" للبيت!'],
+    ['قال "وسام" الآن', 'تحدث و"سام" الآن!', 'تحدث "وسام" الآن!'],
+    ['قال (علي) اليوم', 'قال علي غدا!', 'قال "علي" غدا!'],
+  ]) assert.equal(one(orig, fin, b), want);
+  assert.equal(one('جملة عادية هنا', 'هذه جملة عادية', b), 'هذه جملة عادية', 'unrelated cue is unchanged by the guard');
+});
+
+test('only exact Madda exceptions bypass list protection; normalized aliases do not', () => {
+  const b = mk({ آلان: P, آني: A });
+  assert.equal(one('هذا نظام آلي.', 'هذا نظام آلي.', b), 'هذا نظام "آلي".');
+  assert.equal(one('هذا جهاز وآلي أيضاً.', 'هذا جهاز وآلي أيضاً.', b), 'هذا جهاز و"آلي" أيضاً.');
+  assert.equal(one('الآن نذهب.', '"الآن" نذهب.', b), 'الآن نذهب.');
+  assert.equal(one('وصل آلان.', 'وصل آلان.', b), 'وصل "آلان".');
+  assert.equal(one('آني هنا.', 'آني هنا.', b), 'آني هنا.');
+  assert.equal(one('وصل "آني".', 'وصل "آني".', b), 'وصل "آني".');
+  assert.equal(one('جاء آدم.', 'جاء آدم.', mk({})), 'جاء "آدم".');
+});
+
+test('propagateNamesT cannot spread a marked prefixed ambiguous word to unmarked occurrences', () => {
+  const orig = ['أين "وعلي"؟', 'ذهب وعلي معاً.', 'عاد "بوعلي" اليوم.'];
+  const corrected = [orig[0], 'ذهب "وعلي" معاً.', orig[2]];
+  const b = mk({});
+  const fs = orig.map((s, i) => translatorFlags(s, corrected[i]));
+  const kinds = new Map([[nb.nameKey('وعلي'), 'person']]);
+  const out = propagateNamesT(corrected, [true, true, true], kinds, b, fs);
+  assert.equal(out[0], orig[0]);
+  assert.equal(out[1], orig[1]);
+  assert.equal(out[2], orig[2]);
+  assert.equal(one('حضرت وعلي', 'حضرت "وعلي"', null), 'حضرت وعلي');
+});
+
+test('correctAllCues also applies the six safeguards to already cached lines', async t => {
+  const axios = require('axios');
+  const { database } = require('../core/core');
+  const corrector = require('../ai/corrector');
+  const calls = [];
+  for (const method of ['post', 'get', 'request']) {
+    t.mock.method(axios, method, async () => { calls.push(method); throw new Error('offline fixture'); });
+  }
+  t.mock.method(console, 'log', () => {});
+  const cacheKey = 'tt0000851:1:1|https://example.invalid/guard-fixture';
+  const origs = ['رأيت "بسام" هنا', 'بــ"مجهول" هنا', 'وهذا "بلـيث"', 'هذا نظام آلي', 'الآن نذهب', 'وصل آلان', 'ذهب "علي" للبيت'];
+  const stored = ['رأيت ب"سام" هنا', 'بمجهول هنا', 'وهذا ب"ليث"', 'هذا نظام "آلي"', '"الآن" نذهب', 'وصل آلان', 'ثم ذهب علي للبيت'];
+  const last = new Map(stored.map((s, i) => [i, s]));
+  const learned = [...mk({ سام: P, ليث: P, آلان: P, علي: A }).map.entries()];
+  const kinds = ['بسام', 'مجهول'].map(k => [nb.nameKey(k), 'none']);
+  t.mock.method(database, 'loadMap', async (ns, key) => {
+    if (ns === 'line') return new Map(last);
+    if (ns === 'names' && key === 'ARB2_names_' + cacheKey) {
+      return new Map([[1, JSON.stringify(learned)], [2, JSON.stringify(kinds)]]);
+    }
+    return new Map();
+  });
+  t.mock.method(database, 'saveMap', async (ns, _key, rows) => {
+    if (ns === 'line') for (const [i, s] of rows) last.set(i, s);
+    return true;
+  });
+  const cues = origs.map((text, i) => ({ text, start: i * 2000, end: i * 2000 + 1500 }));
+  const run = () => corrector.correctAllCues(cues, ['fixture'], 'gemini-2.5-flash', cacheKey, { externalPins: { blocked: [], r: [] } });
+  const want = ['رأيت "بسام" هنا', 'بـ"مجهول" هنا', 'وهذا بـ"لـيث"', 'هذا نظام "آلي"', 'الآن نذهب', 'وصل "آلان"', 'ثم ذهب "علي" للبيت'];
+  assert.deepEqual((await run()).texts, want);
+  assert.deepEqual((await run()).texts, want, 'the repaired line cache is stable');
+  assert.deepEqual(calls, []);
+});
+
+test('Gemini keeps 120-line batches, two groups of eight keys, and a 3000ms launch delay', () => {
+  const src = require('node:fs').readFileSync(require.resolve('../ai/corrector'), 'utf8');
+  assert.match(src, /^const CORRECTOR_CHUNK = 120;$/m);
+  assert.match(src, /^const CORRECTOR_MAX_WORKERS = 16;$/m);
+  assert.match(src, /^const CORRECTOR_LAUNCH_GROUP = 8;$/m);
+  assert.match(src, /^const CORRECTOR_LAUNCH_DELAY_MS = 3000;$/m);
 });

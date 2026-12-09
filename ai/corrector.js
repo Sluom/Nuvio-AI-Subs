@@ -12,7 +12,7 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson,
   bookKey
 } = require('./name-book');
 
@@ -740,7 +740,7 @@ Rules:
 2. Keep every \\N line break exactly where it is. NEVER merge lines, split lines or add lines.
 3. Keep every dash "-" exactly at the start of its line. Never add a dash to a line that has none.
 4. Sentence marks: end each sentence with . or ! or ؟ as the meaning requires, and use ، and ؛ where natural. Keep every existing "..." exactly where it is. Use the read-only context to see whether a sentence continues in the next entry or continues from the previous one: do NOT end an entry with a full stop if its sentence continues in the next entry. Any line that already ends with "؟", "!" or ":" keeps it EXACTLY; never remove it, never change it, never add another mark after it.
-5. PERSON NAMES (names of people or characters): wrap only the bare name in quotation marks ONLY, like "سالي". When a prefix such as و ف ب ل ك is attached to the name, keep the prefix OUTSIDE the quotes, glued to the opening quotation mark with no space and no tatweel: وسالي becomes و"سالي", لسالي becomes ل"سالي". NEVER use parentheses () for people.
+5. PERSON NAMES (names of people or characters): wrap only the bare name in quotation marks ONLY, like "سالي". For an already eligible person name with a confirmed attached prefix (و أ ب ل ك ف وب ول وك فب فل فك), keep the prefix OUTSIDE the quotes, with no space and no tatweel: وسالي becomes و"سالي", لسالي becomes ل"سالي". Use أ only when it is clearly the original question prefix; if unsure whether a letter belongs to the full name, do not split it. NEVER use parentheses () for people.
 6. ENTITIES & PLACES (companies, brands, cities, countries, institutions, organizations, dishes): wrap them in parentheses ONLY, like (لندن) or (أبل). NEVER use quotation marks "" for them. If you are not sure that a word is a name, leave it with no mark.
 7. "q" tells you how the original entry was quoted. "whole" = the whole entry is ONE quotation: put one opening quotation mark right before the first word of the first line and one closing quotation mark right after the last word of the last line, and add NO other quotation marks inside this entry. "open" = the quotation continues in the next entry: put only one opening quotation mark right before the first word, and no other quotation marks. "close" = the quotation began in an earlier entry: put only one closing quotation mark right after the last word, and no other quotation marks. An entry without "q" is not quoted as a whole.If "q" is an array, it has one value per line, in order: apply each value to its own line only; null means that line is not quoted.
 8. NEVER output square brackets [ ].
@@ -1253,8 +1253,9 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       outTexts = applyNameBook(propagateNames(finalTexts, eligible, kinds, book), eligible, book);
     }
     
-    outTexts = outTexts.map((t, i) => (eligible[i] ? joinSplitPrefixes(cues[i].text, keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t, prefixStats), book), book, prefixStats) : t));
-    if (prefixStats.split) console.log(`\u200F[الأسماء ✂] فصلت السابقة خارج التنصيص في ${prefixStats.split} موضع`);
+    outTexts = outTexts.map((t, i) => (eligible[i] ? joinSplitPrefixes(cues[i].text, keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t, prefixStats), book), book, prefixStats, kinds) : t));
+    outTexts = outTexts.map((t, i) => eligible[i] ? keepSplitPerson(cues[i].text, t, book, blocked) : t);
+    if (prefixStats.split) console.log(`\u200F[الأسماء ✂] ضبطت تنصيص السوابق في ${prefixStats.split} موضع`);
 
     const changed = [];
     outTexts.forEach((t, i) => {
@@ -1352,17 +1353,40 @@ function fixAssLeadingBang(line) {
   return lead[1] + rest.slice(0, rest.length - suffix.length) + lead[2] + suffix;
 }
 
+// Force only the visual direction: leave every digit, separator and space in
+// the numeric run as delivered. LRO also keeps separate Arabic-digit runs in
+// their original order, without treating a space as a thousands separator.
+function fixAssNumericDialogue(line) {
+  const lead = line.match(LEAD_TAGS)[0];
+  const rest = line.slice(lead.length);
+  const tail = rest.match(TAIL_TAGS)[0];
+  const marked = rest.slice(0, rest.length - tail.length);
+  if (/^\u2067[-–—][ \t\u00a0\u202f]+\u202d.*\u202c[!?؟]+\u2069$/u.test(marked)) return line;
+  const body = marked.replace(/^[\u200e\u200f\u061c]+|[\u200e\u200f\u061c]+$/g, '');
+  const logical = /^([-–—])([ \t\u00a0\u202f]+)(.+?)([!?؟]+)$/u.exec(body);
+  const visual = /^([!?؟]+)(.+?)([ \t\u00a0\u202f]+)([-–—])$/u.exec(body);
+  if (!logical && !visual) return null;
+  const [, dash, space, number, punct] = logical || [null, visual[4], visual[3], visual[2], visual[1]];
+  if (!/^[+−-]?\p{Nd}+(?:(?:[.,،٬٫:/-]|[ \t\u00a0\u202f]+)\p{Nd}+)*[%٪]?$/u.test(number.replace(TAG_RE, ''))) return null;
+  return lead + '\u2067' + dash + space + '\u202d' + number + '\u202c' + punct + '\u2069' + tail;
+}
+
 function fixStoredAssPunctuation(content) {
   return content.replace(/^Dialogue:[^\r\n]*/gim, event => {
     const match = ASS_DLG_RE.exec(event);
-    if (!match || !match[2].includes('!') || DRAWING_RE.test(match[2])) return event;
-    return match[1] + match[2].split(/(\\[Nn])/).map(fixAssLeadingBang).join('');
+    if (!match || !/[!?؟]/.test(match[2]) || DRAWING_RE.test(match[2])) return event;
+    return match[1] + match[2].split(/(\\[Nn])/).map((line, i) => i % 2 ? line : fixAssNumericDialogue(line) ?? fixAssLeadingBang(line)).join('');
   });
 }
 function addRlm(text) {
   if (!ASS_RTL_MARKS) return text;
+  const numericEligible = !DRAWING_RE.test(text);
   return String(text).split(/(\\N|\\n|\r?\n)/).map((p, i) => {
     if (i % 2 || !p.trim()) return p;
+    if (numericEligible) {
+      const numeric = fixAssNumericDialogue(p);
+      if (numeric != null) return numeric;
+    }
     p = fixAssLeadingBang(p);
     const lead = p.match(LEAD_TAGS)[0];
     const rest = p.slice(lead.length);
