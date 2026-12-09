@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText } } = require('./ai/ai');
+const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText, dropLineCaches } } = require('./ai/ai');
 const { resetGuardProgress } = require('./ai/ai-guard-progress');
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
@@ -22,6 +22,7 @@ const aiPins = require('./core/core').aiSourcePins;
 const aiJobs = require('./core/ai-jobs');
 const { AI_MODELS, selectAiModel, bothModelsFailed } = require('./ai/translation-race');
 const aiGate = aiJobs.createJobGate();
+const araClear = require('./core/ara-clear');
 const aiLive = new Map();
 const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
@@ -130,6 +131,16 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const translationCache = {};
 const pinnedCorrectorMemCache = new Map();
 tgbot.onDrop(k => { const c = translationCache[k]; if (c && c.status !== 'pending') delete translationCache[k]; pinnedCorrectorMemCache.delete(k); });
+
+tgbot.registerAraClear(ids => araClear.clear(ids, {
+    rev: CORRECTOR_REV, tag: TRACKS_TAG, normalizeUrl: url => subtitleUrl(url).href,
+    jobsInMemory(id) {
+        const keys = Object.keys(translationCache).filter(key => araClear.matchJob(id, key));
+        for (const key of keys) delete translationCache[key];
+        return keys;
+    },
+    dropMemory: id => ({ lines: dropLineCaches(key => araClear.lineTarget(id, key)) })
+}));
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -296,7 +307,7 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     if (!canHealTrack(targetId, trackNum)) return null;
     const slot = parseInt(trackNum, 10);
     const tag = '[إصلاح تراك] ' + label + ' Track ' + trackNum;
-    translationCache[cacheKey] = { status: 'pending', phase: 'alt' };
+    translationCache[cacheKey] = { ...translationCache[cacheKey], status: 'pending', phase: 'alt' };
     console.log(tag + ': الأصلي فشل ⟵ أبحث عن بديل (' + Math.round(ALT_SEARCH_MS / 1000) + ' ث)');
     let found = null;
     try {
@@ -304,7 +315,7 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     } catch (e) {
         console.log(tag + ': خطأ أثناء البحث عن بديل: ' + e.message);
     }
-    translationCache[cacheKey] = { status: 'pending' };
+    translationCache[cacheKey] = { ...translationCache[cacheKey], status: 'pending', phase: undefined };
     const secs = found ? (found.ms / 1000).toFixed(1) : '?';
     if (!found || !found.item) {
         console.log(tag + ': ما لقيت بديل (' + secs + ' ث، جرّبت ' + (found ? found.tried : 0) + (found && found.reason === 'pool' ? ' | القائمة تأخرت' : '') + ')');
@@ -367,12 +378,16 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     const requestedKey = cacheKey;
     const aiTask = extraKeys?.aiTask;
     if (aiTask && !aiGate.begin(aiTask)) return;
+    const isAra = !!HEAL_KINDS[label] && araClear.validId(targetId);
+    if (isAra && !araClear.begin(targetId)) return;
+    const araWrites = isAra ? new Set() : null;
+    const araState = isAra && extraKeys.araGeneration ? { araGeneration: extraKeys.araGeneration } : {};
     let aiDoc = aiTask && { ...aiTask, requestedKey };
     if (aiDoc) {
         aiLive.set(requestedKey, aiDoc);
         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
     }
-    translationCache[cacheKey] = { status: 'pending' };
+    translationCache[cacheKey] = { status: 'pending', ...araState };
     const dropIfNotDone = () => {
         const cur = translationCache[cacheKey];
         if (!cur || cur.status !== 'done') delete translationCache[cacheKey];
@@ -382,15 +397,15 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         const cur = translationCache[cacheKey];
         if (cur && cur.status === 'done') return;
         if ((healKind || extraKeys?.aiSlotKey) && !isPrefetch && result && result.content) {
-            translationCache[cacheKey] = { status: 'failed', content: result.content, time: Date.now() };
+            translationCache[cacheKey] = { status: 'failed', content: result.content, time: Date.now(), ...araState };
         } else {
             delete translationCache[cacheKey];
         }
     };
-    globalTranslationQueue.add(async () => {
+    const queued = globalTranslationQueue.add(async () => {
         const t0 = Date.now();
         let curUrl = targetUrl;
-        let curExtra = { ...(extraKeys || {}) };
+        let curExtra = { ...(extraKeys || {}), ...(araWrites ? { araWrites } : {}) };
         let lastR = null;
         const roundPlan = healKind ? correctorRoundPlan(userKeys, userModel) : Array.from({ length: MAX_BACKGROUND_ROUNDS }, (_, i) => ({ model: geminiModelFor(userModel), phase: 'primary', round: i + 1 }));
         let activeModel = roundPlan[0].model;
@@ -485,7 +500,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     return;
                 }
                 const complete = r.missing === 0 && r.namesComplete !== false;
-                translationCache[cacheKey] = { status: 'done', content: r.content, complete };
+                translationCache[cacheKey] = { status: 'done', content: r.content, complete, ...araState };
                 if (requestedKey !== cacheKey) translationCache[requestedKey] = translationCache[cacheKey];
                 activatePendingNextEpTimer(targetId, label, trackNum);
                 if (complete) {
@@ -494,7 +509,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         aiLive.set(cacheKey, aiDoc);
                         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
                     }
-                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(aiDoc ? { ai: aiDoc } : {}) });
+                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null } } : {}) });
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
@@ -523,7 +538,20 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
             dropIfNotDone();
             if (requestedKey !== cacheKey && !translationCache[cacheKey]) delete translationCache[requestedKey];
             note('error', null, { error: e && e.message });
-        } finally { if (aiTask) aiGate.end(aiTask); }
+        } finally {
+            if (aiTask) aiGate.end(aiTask);
+            if (isAra) {
+                // Keep queued/running correction and its asynchronous writes
+                // inside the same deletion fence.
+                await Promise.all(araWrites);
+                araClear.end(targetId);
+            }
+        }
+    });
+    if (isAra) void queued.catch(e => {
+        araClear.end(targetId);
+        dropIfNotDone();
+        console.error('[ARA queue] ' + (e?.name || 'Error'));
     });
 }
 
@@ -1264,6 +1292,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     // Episode ratings load while the list is built, so the badge is ready when a track is opened.
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
+        const araGenerations = new Map();
         body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
             if (!fromBot) {
                 delete track.rel;
@@ -1301,11 +1330,22 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                                 if (replacement) { source = subtitleUrl(replacement.url).href; src = srcOf(replacement); }
                             }
                             const keys = streamCacheKeys(label, id, source, trackNum, src);
-                            const cached = translationCache[keys.primaryCacheKey] || translationCache[keys.legacyUrlCacheKey];
-                            track.ready = cached ? cached.status === 'done' && (route[1] !== 'ai' || cached.complete !== false) : false;
+                            let generation = null;
+                            if (route[1] === 'ara' && araClear.validId(id)) {
+                                if (araClear.blocked(id)) { track.ready = false; return track; }
+                                if (!araGenerations.has(id)) araGenerations.set(id, db.araClearGeneration(id));
+                                generation = await araGenerations.get(id);
+                            }
+                            const cached = translationCache[keys.primaryCacheKey] || (!generation && translationCache[keys.legacyUrlCacheKey]);
+                            track.ready = cached ? cached.status === 'done' && (route[1] !== 'ai' || cached.complete !== false)
+                                && (!generation || cached.araGeneration === generation) : false;
                             if (!cached) {
-                                for (const key of new Set(Object.values(keys))) {
-                                    if ((await db.loadDoc('job', key))?.content) { track.ready = true; break; }
+                                for (const key of new Set(generation ? [keys.primaryCacheKey] : Object.values(keys))) {
+                                    const doc = await db.loadDoc('job', key);
+                                    if (doc?.content && (!generation || doc.ara?.generation === generation)) {
+                                        track.ready = true;
+                                        break;
+                                    }
                                 }
                             }
                         } catch { track.ready = false; }
@@ -2061,6 +2101,16 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const isCorrector = label === 'ARA-SRT' || label === 'ARA-ASS';
     const isPinnedCorrector = isCorrector && targetId;
+    const araVersion = isCorrector ? araClear.version(targetId) : null;
+    const araBlocked = () => isCorrector && (araClear.blocked(targetId) || araVersion !== araClear.version(targetId));
+    const wait = () => sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+    let araGeneration = null;
+    if (isCorrector && araClear.validId(targetId)) {
+        if (araBlocked()) return wait();
+        try { araGeneration = await db.araClearGeneration(targetId); }
+        catch { return res.status(503).send('ARA correction cache unavailable'); }
+        if (araBlocked()) return wait();
+    }
     const cfg = parseConfig(req.params.config);
     const originalAiKey = !isCorrector ? aiJobs.keyOf(ext, targetId, targetUrl, srcLang) : '';
     const slotKey = !isCorrector && targetId && aiSlotKey(targetId, ext, cfg);
@@ -2073,7 +2123,11 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         }
     }
     const { primaryCacheKey, legacyUrlCacheKey } = streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang);
-    let cached = translationCache[primaryCacheKey] || translationCache[legacyUrlCacheKey];
+    let cached = translationCache[primaryCacheKey] || (!araGeneration && translationCache[legacyUrlCacheKey]);
+    if (araGeneration && cached?.araGeneration !== araGeneration) {
+        delete translationCache[primaryCacheKey];
+        cached = undefined;
+    }
     if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
     const retryAi = !isCorrector && req.query.nopf === '1' && req.query.airetry === '1';
     // A retry after a failed download is not a resumed translation. After
@@ -2101,15 +2155,23 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     }
     if (!cached) {
         let stored = await db.loadDoc('job', primaryCacheKey);
-        if ((!stored || !stored.content) && isPinnedCorrector) {
+        if (araGeneration && stored?.ara?.generation !== araGeneration) stored = null;
+        if (!araBlocked() && araGeneration && primaryCacheKey !== legacyUrlCacheKey && !stored?.content) {
+            // This is the first opportunity to identify a legacy URL-keyed
+            // result that was not discoverable when /clear ran.
+            const deleted = await db.deleteDoc('job', legacyUrlCacheKey);
+            if (deleted < 0) console.log('[ARA clear] could not remove a legacy result | ' + targetId);
+        }
+        if ((!stored || !stored.content) && isPinnedCorrector && !araGeneration) {
             stored = await db.loadDoc('job', legacyUrlCacheKey);
         }
         if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
             return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
         }
+        if (araBlocked()) return wait();
         if (!translationCache[primaryCacheKey]) {
             if (stored && stored.content) {
-                translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true };
+                translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true, ...(araGeneration ? { araGeneration } : {}) };
                 console.log('[MongoDB] ' + label + ' Track ' + trackNum + ': جاهز من mongo');
             } else {
                 if (targetId) {
@@ -2139,7 +2201,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 startTranslationJob({
                     cacheKey: primaryCacheKey, handler, targetUrl,
                     userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
-                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial },
+                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial, ...(araGeneration ? { araGeneration } : {}) },
                     trackNum, label, targetId, kitsuId, isPrefetch
                 });
             }

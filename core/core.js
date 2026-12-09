@@ -211,11 +211,11 @@ const database = (() => {
     return out;
   }
 
-  async function saveMap(ns, key, entries) {
+  async function saveMap(ns, key, entries, ara = null) {
     if (!entries || entries.length === 0) return false;
     const d = await getPrimaryDb();
     if (!d) return false;
-    const set = { ns, updatedAt: new Date() };
+    const set = { ns, updatedAt: new Date(), ...(ara ? { ara } : {}) };
     for (const [id, value] of entries) set[`data.${id}`] = value;
     try {
       await d.collection('maps').updateOne({ _id: docId(ns, key) }, { $set: set }, { upsert: true });
@@ -248,6 +248,65 @@ const database = (() => {
       console.log(`[MongoDB] فشل حذف الخريطة (${ns}): ${e.message}`);
       return -1;
     }
+  }
+
+  async function markAraCleared(ids, generation) {
+    const d = await getPrimaryDb();
+    if (!d) return false;
+    const docs = d.collection('docs');
+    // No updatedAt: a per-episode reset boundary must survive old unindexed
+    // writes and restarts; the translation and name maps keep their normal TTL.
+    const result = await docs.bulkWrite(ids.map(id => ({
+      updateOne: { filter: { _id: docId('ara-clear', id) },
+        update: { $set: { ns: 'ara-clear', value: { generation } } }, upsert: true }
+    })), { writeConcern: { w: 'majority' } });
+    return result.isOk() && result.matchedCount + result.upsertedCount === ids.length;
+  }
+
+  async function araClearGeneration(id) {
+    if (!MONGODB_URI) return null;
+    const d = await getPrimaryDb();
+    if (!d) throw Error('ARA reset state not available');
+    const row = await d.collection('docs').findOne({ _id: docId('ara-clear', id) });
+    if (!row) return null;
+    if (!row.value?.generation) throw Error('ARA reset state is invalid');
+    return row.value.generation;
+  }
+
+  async function deleteAraCorrections(ids, keys) {
+    const d = await getPrimaryDb();
+    if (!d) return { corrected: -1, lines: -1, names: -1 };
+    const remove = async (coll, ns, items, ownerField) => {
+      try {
+        const c = d.collection(coll);
+        const filter = { ns, $or: [
+          { _id: { $in: [...items].map(key => docId(ns, key)) } },
+          { [ownerField]: { $in: ids } }
+        ] };
+        const r = await c.deleteMany(filter, { writeConcern: { w: 'majority' } });
+        if (!r.acknowledged || await c.findOne(filter, { projection: { _id: 1 } })) return -1;
+        return r.deletedCount;
+      } catch (e) {
+        console.log(`[MongoDB] ARA clear: ${ns} failed (${e?.code || e?.name || 'unknown'})`);
+        return -1;
+      }
+    };
+    const [corrected, lines, names] = await Promise.all([
+      remove('docs', 'job', keys.jobs, 'value.ara.id'),
+      remove('maps', 'line', keys.lines, 'ara.id'),
+      remove('maps', 'names', keys.names, 'ara.id')
+    ]);
+    return { corrected, lines, names };
+  }
+
+  async function prepareAraMaps(keys, generation) {
+    const d = await getPrimaryDb();
+    if (!d) return false;
+    const r = await d.collection('maps').deleteMany({
+      _id: { $in: [docId('line', keys.line), docId('names', keys.names)] },
+      ns: { $in: ['line', 'names'] }, 'ara.generation': { $ne: generation }
+    }, { writeConcern: { w: 'majority' } });
+    return r.acknowledged === true;
   }
 
   async function existingDocKeys(ns, keys) {
@@ -534,7 +593,7 @@ const database = (() => {
     }
   }
 
-  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, existingDocKeys, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, markAraCleared, araClearGeneration, deleteAraCorrections, prepareAraMaps, existingDocKeys, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
 })();
 
 const externalTracks = (() => {

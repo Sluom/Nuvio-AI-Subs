@@ -897,6 +897,16 @@ function getLineCache(key) {
   }
   return lineCaches.get(key);
 }
+// Used by the Arabic corrector's episode clear; normal AI never calls it.
+function dropLineCaches(matches) {
+  const dropped = [];
+  for (const [key, cache] of lineCaches) if (matches(key)) {
+    cache.clear();
+    lineCaches.delete(key);
+    dropped.push(key);
+  }
+  return dropped;
+}
 async function loadLineCache(key) {
   const cache = getLineCache(key);
   if (!hydratedMaps.has(cache)) {
@@ -1275,7 +1285,7 @@ module.exports = {
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-    needsTranslation, getLineCache, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
+    needsTranslation, getLineCache, loadLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
     hasSubtitleText, extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };

@@ -2,10 +2,11 @@ const {
   axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
   normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
   MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-  needsTranslation, loadLineCache, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub,
+  needsTranslation, loadLineCache, getLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub,
   extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
 } = require('./ai').shared;
 const db = require('../core/core').database;
+const { validId: validAraId, mapKeys: araMapKeys } = require('../core/ara-clear');
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
 const {
@@ -933,6 +934,7 @@ const plainForBook = texts => texts
   .map(t => String(t).replace(TAG_RE, '').replace(/"([^"\n]*)"|\(([^()\n]*)\)/g, '$1$2').split(LINE_SPLIT).join(' ').replace(/\s+/g, ' ').trim())
   .filter(Boolean);
   
+const araHydratedGeneration = new WeakMap();
 async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const tStart = Date.now();
   const oldFile = isVisualOrderFile(cues);
@@ -945,9 +947,26 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const CHUNK = modelChunk(modelName);
   const namesModel = opts.namesModel || modelName;
   const cacheVersion = 'ARB2';
-  const lineCacheKey = cacheVersion + '_' + CORRECTOR_REV + '_' + cacheKey;
-  const nameCacheKey = cacheVersion + '_names_' + cacheKey;
   const seriesTid = String(cacheKey).split('|')[0];
+  const sourceUrl = String(cacheKey).slice(seriesTid.length + 1);
+  const correctionKeys = String(cacheKey).includes('|') ? araMapKeys(seriesTid, sourceUrl, CORRECTOR_REV) :
+    { line: cacheVersion + '_' + CORRECTOR_REV + '_' + cacheKey, names: cacheVersion + '_names_' + cacheKey };
+  const { line: lineCacheKey, names: nameCacheKey } = correctionKeys;
+  const ara = validAraId(seriesTid) ? { id: seriesTid, generation: opts.araGeneration || null } : null;
+  if (ara?.generation) {
+    if (!await db.prepareAraMaps(correctionKeys, ara.generation)) throw Error('Could not invalidate the old ARA source cache');
+    if (araHydratedGeneration.get(getLineCache(lineCacheKey)) !== ara.generation) {
+      dropLineCaches(key => key === lineCacheKey);
+      araHydratedGeneration.set(getLineCache(lineCacheKey), ara.generation);
+    }
+  }
+  const saveTrackMap = (ns, key, entries) => {
+    const write = Promise.resolve(db.saveMap(ns, key, entries, ara)).catch(() => false);
+    if (opts.araWrites) {
+      opts.araWrites.add(write);
+      void write.finally(() => opts.araWrites.delete(write));
+    }
+  };
   const seriesParts = seriesTid.split(':');
   const seriesKey = seriesParts.length >= 3 ? cacheVersion + '_snames_' + (/^tt\d+$/.test(seriesParts[0]) ? seriesParts[0] : seriesParts[0] + ':' + seriesParts[1]) : null;
   const seriesEp = seriesTid;
@@ -1042,7 +1061,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   
   const persistDirty = () => {
     if (dirty.length === 0) return;
-    db.saveMap('line', lineCacheKey, dirty.splice(0));
+    saveTrackMap('line', lineCacheKey, dirty.splice(0));
   };
   
   const runBatchWithModel = async (itemsToRun, activeModel, hedge = false) => {
@@ -1228,7 +1247,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
             namesComplete = namesComplete && classificationComplete;
           }
           if ((!namesLoadedFromCache || cands.length) && book.complete !== false && classificationComplete) {
-            db.saveMap('names', nameCacheKey, [
+            saveTrackMap('names', nameCacheKey, [
               [1, JSON.stringify(Array.from(book.map.entries()))],
               [2, JSON.stringify(Array.from(kinds.entries()))]
             ]);
@@ -1246,7 +1265,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
             [1, JSON.stringify(Array.from(book.map.entries()))],
             [2, JSON.stringify(Array.from(kinds.entries()))]
           ];
-          if (book.complete !== false && kinds.complete !== false) db.saveMap('names', nameCacheKey, dataToSave);
+          if (book.complete !== false && kinds.complete !== false) saveTrackMap('names', nameCacheKey, dataToSave);
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء (القديم)] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
       book = applyPins(book, pins);
@@ -1264,7 +1283,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         changed.push([i, t]);
       }
     });
-    if (changed.length) db.saveMap('line', lineCacheKey, changed);
+    if (changed.length) saveTrackMap('line', lineCacheKey, changed);
     outTexts = outTexts.map((t, i) => applyNameExclusions(cues[i].text, t, blocked));
     if (Array.isArray(pins?.r) && pins.r.length) outTexts = outTexts.map((t, i) => (eligible[i] ? applyReplaceRules(t, pins.r) : t));
     
@@ -1320,7 +1339,7 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
   const cues = extractCuesUniversal(originalText);
   if (!cues.length) return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n", missing: 0, total: 0, failed: true };
   console.log(startLineOf('SRT', extraKeys, cues, keysArray, modelName));
-  const { texts: finalCorrections, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
+  const { texts: finalCorrections, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
@@ -1515,7 +1534,7 @@ async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, ta
   const cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
   if (!cues.length) return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.`, missing: 0, total: 0, failed: true };
   console.log(startLineOf('ASS', extraKeys, cues, keysArray, modelName) + (isRealAss ? '' : ' | المصدر SRT (حوّلته لـ ASS)'));
-  const { texts, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
+  const { texts, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
   if (isRealAss) {
     return { content: rebuildAss(parsed, texts) + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
   }

@@ -135,6 +135,7 @@ const editMsg = (msg, text, markup, entities) => (msg && msg.chat && msg.message
 const LABELS = ['ARA-SRT', 'ARA-ASS'];
 const MAX_TRACK = 4;
 const LINE_VERSION = 'ARB2';
+const { validId: validAraId } = require('../core/ara-clear');
 const STEP_TIMEOUT_MS = 8000;
 
 const memDrops = [];
@@ -152,24 +153,32 @@ async function idsOf(targetId) {
 const trackKey = (label, id, n) => [label, id, 'track' + n].join('_') + '_' + CORRECTOR_REV + TRACKS_TAG;
 const lineKey = (id, url) => LINE_VERSION + '_' + CORRECTOR_REV + '_' + id + '|' + url;
 
+let araClear = async ids => ({ ids, corrected: 0, lines: 0, names: 0, memory: 0, failed: 1 });
+const registerAraClear = fn => { araClear = fn; };
 async function clearEpisode(targetId) {
-  const ids = await idsOf(targetId);
-  const res = { ids, corrected: 0, failed: 0 };
-  const jobs = [];
-  for (const id of ids) {
-    for (const label of LABELS) {
-      for (let n = 1; n <= MAX_TRACK; n++) {
-        const key = trackKey(label, id, n);
-        for (const fn of memDrops) { try { fn(key); } catch (e) {} }
-        jobs.push(withTimeout(db.deleteDoc('job', key), STEP_TIMEOUT_MS));
-      }
+  const ids = new Set([targetId]);
+  if (validAraId(targetId) && targetId.includes(':')) {
+    const safe = fn => withTimeout(Promise.resolve().then(fn), STEP_TIMEOUT_MS);
+    const [alt, lists] = await Promise.all([
+      safe(() => require('../core/core').prefetch.alternateEpisodeListId(targetId)),
+      safe(() => db.savedListsForEpisodes([targetId]))
+    ]);
+    if (alt) ids.add(alt);
+    // A saved list records the exact ID the add-on mapped to. Only use an
+    // unambiguous mapping for this episode, not a title-wide match.
+    const fromLists = new Set();
+    for (const row of lists || []) {
+      const other = row.ep === targetId ? row.fin : row.fin === targetId ? row.ep : null;
+      if (!other || !validAraId(other) || !other.includes(':') || other === targetId) continue;
+      if (targetId.startsWith('kitsu:') !== other.startsWith('kitsu:') ||
+          targetId.split(':')[0] === other.split(':')[0]) fromLists.add(other);
+    }
+    if (fromLists.size === 1) {
+      const [other] = fromLists;
+      if (!alt || other.startsWith('kitsu:') || targetId.startsWith('kitsu:') || alt === other) ids.add(other);
     }
   }
-  for (const deleted of await Promise.all(jobs)) {
-    if (typeof deleted !== 'number' || deleted < 0) res.failed++;
-    else res.corrected += deleted;
-  }
-  return res;
+  return araClear([...ids]);
 }
 
 async function clearTrack(targetId, ext, track, withLines) {
@@ -228,8 +237,9 @@ async function showClearPrompt(chatId, targetId, messageId, ai = false, onlyKey 
     rtl(messageId ? '🗑 مسح ترجمة الحلقة المحددة' : '🗑 مسح ترجمة آخر حلقة'),
     ...head,
     ...(targetId ? [
-      rtl(ai ? (onlyKey ? 'راح أمسح نتيجة تراك AI الأخير فقط' + aiAss + '.' : 'راح أمسح نتائج AI المحفوظة لهذي الحلقة (SRT وASS).') : 'راح أمسح كل الترجمات المصحّحة المحفوظة لهذي الحلقة (SRT وASS).'),
-      rtl('ملفات التراكات الأصلية وترتيبها وذاكرة الأسطر تبقى.')
+      rtl(ai ? (onlyKey ? 'راح أمسح نتيجة تراك AI الأخير فقط' + aiAss + '.' : 'راح أمسح نتائج AI المحفوظة لهذي الحلقة (SRT وASS).') : 'راح أمسح تصحيح كل تراكات هذي الحلقة (SRT وASS) وكاش الأسطر وقواميس أسماء التراكات.'),
+      rtl(ai ? 'ملفات التراكات الأصلية وترتيبها وذاكرة الأسطر تبقى.' :
+        'بالطلب الجاي يبدأ التصحيح من الصفر. الملفات الأصلية والترتيب والتثبيتات وذاكرة أسماء المسلسل تبقى.')
     ] : [rtl('ما في حلقة شغّلتها بعد حتى أمسحها.')]),
     ...(ai ? [] : [rtl('لمسح نتائج AI: /clear ai أو /clear ai مع معرّف الحلقة.')]),
     rtl('حتى تختار حلقة ثانية، ابعث معرّفها هنا، مثال: ' + latin('tt1234567:2:5'))
@@ -283,9 +293,22 @@ async function onClearCallback(cq) {
     return;
   }
   const r = await clearEpisode(prompt.targetId);
-  console.log('[بوت التحكم] مسح الترجمات المصحّحة للحلقة ' + r.ids.join(' + ') + ': ' + r.corrected + (r.failed ? ' | ' + r.failed + ' خطوة فشلت' : ''));
-  const out = [rtl('🗑 تم حذف ' + r.corrected + ' من الترجمات المصحّحة'), ...prompt.head];
-  if (r.failed) out.push(rtl('⚠️ ' + r.failed + ' خطوة حذف فشلت (قاعدة البيانات ما ردّت)، جرّب مرة ثانية.'));
+  if (r.busy) {
+    console.log('[ARA clear] busy | ' + r.ids.join(' + '));
+    await editMsg(msg, [rtl('⏳ التصحيح بعدها شغّال. أعد المسح بعد ما يخلص؛ ما انمسح شي.'), ...prompt.head].join('\n'));
+    return;
+  }
+  console.log('[ARA clear] ' + (r.failed ? 'incomplete' : 'done') + ' | ' + r.ids.join(' + ') +
+    ' | jobs=' + r.corrected + ' maps=' + r.lines + ' names=' + r.names + ' memory=' + r.memory + ' failed=' + r.failed);
+  const out = [
+    rtl(r.failed ? '⚠️ المسح لم يكتمل؛ جرّب مرة ثانية.' : '🗑 التصحيح السابق لن يُستعاد عند الطلب القادم.'),
+    ...prompt.head,
+    rtl('نتائج التراكات المحذوفة: ' + r.corrected),
+    rtl('خرائط الأسطر المحذوفة من قاعدة البيانات: ' + r.lines + ' | من الذاكرة: ' + r.memory),
+    rtl('قواميس التراكات المحذوفة: ' + r.names),
+    rtl('عمليات الحذف الفاشلة: ' + r.failed)
+  ];
+  if (!r.failed) out.push(rtl('السجلات القديمة بلا معرّف تُمنع من الاستعادة وتُزال عند الوصول إليها أو انتهاء مدتها.'));
   await editMsg(msg, out.join('\n'));
 }
 
@@ -2278,6 +2301,6 @@ namesFix.init({ tg, withTimeout, logErr, answerCb, editMsg, rtl, latin, getNames
 loadCtx().catch(() => {});
 
 module.exports = {
-  start, stop, noteTrack, noteAiTrack, registerAiClear, noteContext, onDrop, enabled: ENABLED,
+  start, stop, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, enabled: ENABLED,
   _t: { seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive: () => !!activeBatch }
 };
