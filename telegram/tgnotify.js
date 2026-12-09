@@ -1,4 +1,5 @@
 'use strict';
+const { displayTrackNumber } = require('../core/ai-jobs');
 
 const btnStyle = (() => {
   let on = true;
@@ -422,10 +423,12 @@ const notify = (() => {
     const token = aiActionId(d, ev.kind);
     if (!await db.saveDoc('ai-action', token, d)) return null;
     const btn = (action, text) => ({ text, callback_data: 'aj:' + action + ':' + token });
-    if (ev.kind !== 'done') return { inline_keyboard: [[btn('r', ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة')]] };
-    const rows = [[btn('d', '📥 تحميل ' + d.ext.toUpperCase() + ' تراك ' + d.n)]];
+    const shown = d.ext === 'ass' ? displayTrackNumber(d.ext, d.track ?? d.n, true) : d.n;
+    const assLabel = d.ext === 'ass' ? ' · ASS ' + shown : '';
+    if (ev.kind !== 'done') return { inline_keyboard: [[btn('r', (ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة') + assLabel)]] };
+    const rows = [[btn('d', '📥 تحميل ' + d.ext.toUpperCase() + ' تراك ' + shown)]];
     if (settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id) && d.site && d.name) {
-      rows.push([active ? btn('u', '📌 مثبّت ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر')]);
+      rows.push([active ? btn('u', '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + active.track : '') + ' ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر' + assLabel)]);
     }
     return { inline_keyboard: rows };
   }
@@ -446,7 +449,8 @@ const notify = (() => {
     const workId = ttMatch ? ttMatch[1] : idStr;
 
     const kindName = KIND[ev.label] || ev.label;
-    const head = (isAi ? 'ترجمة AI ' : '') + kindName + ' تراك ' + ev.trackNum;
+    const shown = displayTrackNumber(kindName, ev.trackNum, isAi);
+    const head = (isAi ? 'ترجمة AI ' : '') + kindName + ' تراك ' + shown;
     const why = ev.isPrefetch ? 'تجهيز تلقائي للحلقة التالية' : 'بضغطة منك';
     const src = siteOfUrl(ev.url);
     const secs = Math.max(0, Math.round((ev.ms || 0) / 1000));
@@ -457,7 +461,7 @@ const notify = (() => {
     let detail = [];
     let retryKinds = null;
 
-    const tgHead = isAi ? 'ترجمة ' + latin('AI ' + kindName) + (/^\d+$/.test(String(ev.trackNum)) ? ' تراك ' + (ev.aiJob?.n || ev.trackNum) : '') : 'تراك ' + ev.trackNum + ' ' + latin(kindName);
+    const tgHead = isAi ? 'ترجمة ' + latin('AI ' + kindName) + (/^\d+$/.test(String(ev.trackNum)) ? ' تراك ' + (kindName === 'ASS' ? shown : ev.aiJob?.n || shown) : '') : 'تراك ' + ev.trackNum + ' ' + latin(kindName);
 
     const pinSlot = ev.label === 'ARA-ASS' ? 'a' : ev.label === 'ARA-SRT' ? 's' : '';
     let pinSt = { state: 'off', pin: null };
@@ -633,7 +637,9 @@ const notify = (() => {
     const workId = ttMatch ? ttMatch[1] : idStr;
     const m1 = ev.model ? latin(String(ev.model)) : '؟';
     const m2 = ev.other ? latin(String(ev.other)) : '؟';
-    const trk = (KIND[ev.label] || ev.label || '') ? 'تراك ' + (ev.trackNum || '؟') + ' ' + latin(KIND[ev.label] || ev.label) : '';
+    const format = KIND[ev.label] || ev.label || '';
+    const shown = displayTrackNumber(format, ev.trackNum, !!AI_KIND[ev.label]);
+    const trk = format ? 'تراك ' + (shown || '؟') + ' ' + latin(format) : '';
 
     const out = [];
     if (kind === 'mistral-unavailable') {

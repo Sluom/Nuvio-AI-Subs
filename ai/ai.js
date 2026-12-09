@@ -1,5 +1,6 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-race');
+const { runNameGuard } = require('./ai-name-guard');
 const axios = require('axios');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
@@ -39,6 +40,11 @@ const GEMINI_CLIENT_HEADER = 'stremio-submaker/1.4.94';
 const MAX_AI_RESPONSE_BYTES = 20 * 1024 * 1024;
 const MAX_MISSING_RETRIES = 3;
 const MAX_RETRY_PASSES = 4;
+const AI_NAME_GUARD_ENABLED = true;
+const AI_NAME_GUARD_BATCH_SIZE = 80;
+const AI_NAME_GUARD_CONCURRENCY = 4;
+const AI_NAME_GUARD_MAX_ATTEMPTS = 2;
+const AI_NAME_GUARD_BUDGET_MS = 45000;
 const ENABLE_GENDER_ANALYSIS = true;
 const GENDER_SOURCE_LANGS = new Set(['he', 'hi']);
 const SRC_CACHE_VER = '|v2';
@@ -426,12 +432,17 @@ const SAFETY_SETTINGS_OFF = [
   { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' }
 ];
-async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false }) {
+async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false }) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   for (let attempt = 0; attempt < attempts; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 2000) return { status: 'deadline', text: '' };
-    const activeKey = await acquireKey(keysArray, remaining);
+    const abort = quiet && Number.isFinite(remaining) ? new AbortController() : null;
+    const timer = abort ? setTimeout(() => abort.abort(), Math.max(0, remaining - 2000)) : null;
+    let activeKey;
+    try { activeKey = await acquireKey(keysArray, remaining, abort?.signal); }
+    finally { if (timer) clearTimeout(timer); }
+    if (quiet && deadline - Date.now() <= 2000) return { status: 'deadline', text: '' };
     if (!activeKey) return { status: 'no_keys', text: '' };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
@@ -457,17 +468,17 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
       const status = e.response?.status || 0;
       if (isGeminiAuthFailure(e)) {
         deadKeys.add(activeKey);
-        console.log(`[مفتاح ميت] ...${cleanKey.slice(-4)} (status:${status}) ${shortErr(e)}`);
+        if (!quiet) console.log(`[مفتاح ميت] ...${cleanKey.slice(-4)} (status:${status}) ${shortErr(e)}`);
         continue;
       }
       if (isGeminiConfigError(e)) {
-        console.log(`[إعداد موديل] ${cleanModel} (status:${status}) ${shortErr(e)}`);
+        if (!quiet) console.log(`[إعداد موديل] ${cleanModel} (status:${status}) ${shortErr(e)}`);
         return { status: 'config_error', text: '' };
       }
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
-      console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
-      noteApiError(status, cleanModel);
+      if (!quiet) console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
+      if (!quiet) noteApiError(status, cleanModel);
       if (status === 429 && stopOn429) return { status: 'rate_limited', text: '' };
       if (attempt < attempts - 1) await delay(1000 + Math.random() * 1000);
     }
@@ -892,7 +903,7 @@ function needsTranslation(text, anyScript = false) {
   if (anyScript) return /\p{L}/u.test(t);
   return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t);
 }
-async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false, managed = false) {
+async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false, managed = false, guardOptions = null) {
   const attemptedModels = new Set();
   let lastModel = null;
   const other = managed && alternateAiModel(normalizeGeminiModelId(modelName));
@@ -983,12 +994,35 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     console.log(`[تنبيه] ${missing} سطر بقوا بنصهم الأصلي بعد كل المحاولات (محفوظ الباقي بالكاش).`);
   }
   console.log(`[ملخص] أسطر=${cues.length} | للترجمة=${toDo.length} | ناقص=${missing} | تحليل الضمائر: ${annotationSummary} | زمن الترجمة=${secs(Date.now() - tTrans)} | الكلي=${secs(Date.now() - tStart)}`);
+  let texts = cues.map((c, i) => {
+    let t = normalizeLineBreakArtifacts(results[i] || c.text);
+    if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text, anyScript)) t = stripBrackets(fixArabicPunctuation(t));
+    return (results[i] != null && needsTranslation(c.text, anyScript)) ? wrapLongSubtitleLine(t) : t;
+  });
+  if (AI_NAME_GUARD_ENABLED && guardOptions) {
+    const primary = normalizeGeminiModelId(modelName);
+    const backup = alternateAiModel(primary);
+    const canVerify = !!backup && aliveKeyCount(keysArray) > 0;
+    try {
+      ({ texts } = await runNameGuard({
+        cues, texts, cast: guardOptions.cast,
+        eligible: cues.map((c,i) => results[i] != null && needsTranslation(c.text, anyScript) &&
+          normalizeLineBreakArtifacts(results[i]) !== normalizeLineBreakArtifacts(c.text)),
+        primary, backup,
+        batchSize: AI_NAME_GUARD_BATCH_SIZE, concurrency: AI_NAME_GUARD_CONCURRENCY,
+        maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
+        verify: canVerify ? ({model,deadline,prompt}) => callGeminiText({
+          modelName:model, deadline, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
+          generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192,
+            thinkingConfig:{thinkingLevel:'minimal'}}
+        }) : null
+      }));
+    } catch {
+      console.log('[AI Name Guard] skipped | preserving the translated result');
+    }
+  }
   return {
-    texts: cues.map((c, i) => {
-      let t = normalizeLineBreakArtifacts(results[i] || c.text);
-      if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text, anyScript)) t = stripBrackets(fixArabicPunctuation(t));
-      return (results[i] != null && needsTranslation(c.text, anyScript)) ? wrapLongSubtitleLine(t) : t;
-    }),
+    texts,
     missing,
     lastModel, attemptedModels: [...attemptedModels],
     translatable: toDo.length + fromCache
@@ -1026,7 +1060,7 @@ function rebuildAss(parsed, texts) {
   });
   return out.filter((_, i) => !drop.has(i)).join('\n');
 }
-async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey) {
+async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, onCast = null) {
   let castPromptBlock = '';
   const { imdbId, tvdbId } = parseExternalIds(targetId);
   if (kitsuId) {
@@ -1036,6 +1070,7 @@ async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey) {
       const title = aniRes.title || kitsuId;
       console.log(`[AniList] نجح: تم العثور على ${aniRes.cast.length} شخصية لعمل (${title}).`);
       castPromptBlock = aniRes.promptBlock;
+      onCast?.(aniRes.cast);
     } else {
       const reason = aniRes.reason || 'غير معروف';
       console.log(`[AniList] فشل/لا يوجد شخصيات للعمل ${kitsuId} | السبب: ${reason}`);
@@ -1051,6 +1086,7 @@ async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey) {
         const title = aniRes.title || idLabel;
         console.log(`[AniList] نجح: تم العثور على ${aniRes.cast.length} شخصية لعمل (${title}).`);
         castPromptBlock = aniRes.promptBlock;
+        onCast?.(aniRes.cast);
       } else {
         const reason = aniRes.reason || 'غير معروف';
         console.log(`[AniList] لا يوجد شخصيات للعمل ${idLabel} | السبب: ${reason}`);
@@ -1063,6 +1099,7 @@ async function resolveCastPromptBlock(targetId, kitsuId, userTmdbKey) {
         const title = tmdbRes.title || targetId;
         console.log(`[TMDB] نجح: تم العثور على ${tmdbRes.cast.length} شخصية لعمل (${title}).`);
         castPromptBlock = tmdbRes.promptBlock;
+        onCast?.(tmdbRes.cast);
       } else {
         const reason = tmdbRes.reason || 'غير معروف';
         console.log(`[TMDB] فشل/لا يوجد شخصيات للعمل ${targetId} | السبب: ${reason}`);
@@ -1078,7 +1115,8 @@ function hasSubtitleText(cues) {
     c.text.replace(/\{[^}]*\}|<[^>]+>|\\[Nnh]/g, '').trim());
 }
 async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
-  const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
+  let cast = [];
+  const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
   try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
@@ -1092,7 +1130,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio] ${cues.length} cues -> CHUNK=${getDynamicChunkSize(modelName)} | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
-  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi);
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, { cast });
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
@@ -1111,7 +1149,8 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   return { content: srtOutput, missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
 }
 async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
-  const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey);
+  let cast = [];
+  const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
   try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
@@ -1127,7 +1166,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
-  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi);
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, { cast });
   if (isRealAss) {
     const texts = cues.map((c, i) => {
       const t = finalTranslations[i];

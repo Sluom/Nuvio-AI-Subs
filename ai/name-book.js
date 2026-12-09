@@ -1948,7 +1948,51 @@ function applyReplaceRules(text, rules) {
   return out;
 }
 
+// Read-only name policy for the additive AI guard; ARA's book and source flags
+// retain their own author-mark policy, including its interrogative-alef rule.
+const AI_NAME_HARD = new Set(EXCLUDE_EXTRA_RAW.split(/\s+/).map(bookKey));
+function nameGuardForms(raw) {
+  const key = bookKey(raw);
+  if (!key) return [];
+  const [first, ...rest] = key.split(' ');
+  const firstRaw = raw.match(TOKEN_RE)?.[0] || '';
+  const out = [{ key, offset: 0, glue: '' }];
+  for (const sp of splits(first).slice(1)) {
+    if (sp.elided || standsAlone(first, firstRaw) ||
+        (sp.n > 1 && standsAlone(first.slice(1), firstRaw.slice(rawPrefixLength(firstRaw, 1))))) continue;
+    const base = [sp.base, ...rest].join(' '), len = base.replace(/ /g, '').length;
+    if (len < 3 || (len === 3 && !SHORT_PRE_ALWAYS.has(sp.pre) &&
+        !(SHORT_PRE_UNAMBIG.has(sp.pre) && !NO_BARE.has(base)))) continue;
+    const offset = rawPrefixLength(firstRaw, sp.n);
+    const prefix = firstRaw.slice(0, offset);
+    const shaped = shapePrefix(prefix);
+    // Add only the missing kashida; the guard is not allowed to delete existing glyphs.
+    out.push({ key: base, offset, glue: shaped === prefix + 'ـ' ? 'ـ' : '' });
+  }
+  if (firstRaw[0] === 'أ' && first.length >= 5 && !standsAlone(first, firstRaw) &&
+      !FUNC_RAW.has(rawNorm(firstRaw).slice(1))) {
+    out.push({ key: [first.slice(1), ...rest].join(' '), offset: rawPrefixLength(firstRaw, 1),
+      glue: '', interrogative: true });
+  }
+  return out.map(f => ({ ...f,
+    blocked: AI_NAME_HARD.has(f.key) || NEVER.has(f.key) || FUNC_RAW.has(rawNorm(raw.slice(f.offset))) ||
+      TANWEEN_OR_END_SHADDA_YA.test(raw.slice(f.offset)),
+    ambiguous: needsSourceNameMark(raw.slice(f.offset)),
+    entity: KNOWN_SET.has(f.key) || ENTITY_HEADS.has(f.key.split(' ')[0])
+  }));
+}
+
+function nameGuardAmbiguousContext(before, after, key) {
+  const prev = (before.match(new RegExp(TOKEN_RE.source + '[ \t]+$'))?.[0] || '').trim();
+  const next = (after.match(new RegExp('^[ \t]+' + TOKEN_RE.source))?.[0] || '').trim();
+  const p = bookKey(prev), n = bookKey(next);
+  if (VOC.has(p)) return false;
+  return CTX_BEFORE_AMBIG.has(p) || CTX_BEFORE_AMBIG.has(p.replace(/^ال/, '')) ||
+    CTX_AFTER_AMBIG.has(n) || (key === 'سام' && /^(?:ال)?(?:غاز|سايل|سائل)$/.test(p));
+}
+
 module.exports = {
+  nameGuardForms, nameMarkSpans, nameGuardAmbiguousContext,
   applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,

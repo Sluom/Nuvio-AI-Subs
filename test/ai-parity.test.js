@@ -103,12 +103,13 @@ test('the real AI SRT handler rescues missing lines after ten seconds and reuses
   const real = require('../ai/ai');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [], writes = [];
-  let rescue = false;
+  let rescue = false, guardRequests = 0;
   t.mock.method(db, 'loadMap', async () => new Map([[0, 'سطر مخزّن']]));
   t.mock.method(db, 'saveMap', async (ns, key, rows) => { writes.push({ ns, key, rows }); return true; });
   t.mock.method(axios, 'post', async (url, payload) => {
     const model = url.includes(B) ? B : A;
     const prompt = payload.contents[0].parts[0].text;
+    if (prompt.startsWith('AI NAME GUARD.')) { guardRequests++; return tr([]); }
     const items = JSON.parse(prompt.slice(prompt.lastIndexOf('Content to translate:\n') + 'Content to translate:\n'.length));
     calls.push([model, items.map(it => it.id)]);
     if (model === A && items[0].id === 1) return tr([{ id: 1, text: 'السطر الثاني' }]);
@@ -128,6 +129,7 @@ test('the real AI SRT handler rescues missing lines after ten seconds and reuses
   t.mock.timers.tick(1);
   const result = await pending;
   assert.equal(result.missing, 0);
+  assert.equal(guardRequests, 1);
   assert.equal(result.lastModel, B);
   assert.deepEqual(new Set(result.attemptedModels), new Set([A, B]));
   assert.deepEqual(calls.at(-1), [B,[2]]);

@@ -4,6 +4,9 @@ const crypto = require('crypto');
 const db = require('../core/core').database;
 const srcpins = require('../core/core').sourcePins;
 const aiJobs = require('../core/ai-jobs');
+const { displayTrackNumber } = aiJobs;
+const menuTrackNumber = t => t.ai && t.ext === 'ass'
+  ? displayTrackNumber(t.ext, t.track, true) : t.displayNumber || t.track;
 const aiPins = require('../core/core').aiSourcePins;
 const { supported: aiModelSupported } = require('../ai/translation-race');
 let aiClear = async () => ({ failed: 1 });
@@ -215,7 +218,9 @@ async function loadLast() {
   return last;
 }
 
-async function showClearPrompt(chatId, targetId, messageId, ai = false, onlyKey = null) {
+async function showClearPrompt(chatId, targetId, messageId, ai = false, onlyKey = null, desc = null) {
+  const aiAss = ai && onlyKey && desc?.ext === 'ass'
+    ? ' — ASS ' + displayTrackNumber(desc.ext, desc.trackNum, true) : '';
   pendingClear = null;
   const head = targetId ? await headOf(targetId) : [];
   const token = crypto.randomBytes(12).toString('hex');
@@ -223,14 +228,14 @@ async function showClearPrompt(chatId, targetId, messageId, ai = false, onlyKey 
     rtl(messageId ? '🗑 مسح ترجمة الحلقة المحددة' : '🗑 مسح ترجمة آخر حلقة'),
     ...head,
     ...(targetId ? [
-      rtl(ai ? (onlyKey ? 'راح أمسح نتيجة تراك AI الأخير فقط.' : 'راح أمسح نتائج AI المحفوظة لهذي الحلقة (SRT وASS).') : 'راح أمسح كل الترجمات المصحّحة المحفوظة لهذي الحلقة (SRT وASS).'),
+      rtl(ai ? (onlyKey ? 'راح أمسح نتيجة تراك AI الأخير فقط' + aiAss + '.' : 'راح أمسح نتائج AI المحفوظة لهذي الحلقة (SRT وASS).') : 'راح أمسح كل الترجمات المصحّحة المحفوظة لهذي الحلقة (SRT وASS).'),
       rtl('ملفات التراكات الأصلية وترتيبها وذاكرة الأسطر تبقى.')
     ] : [rtl('ما في حلقة شغّلتها بعد حتى أمسحها.')]),
     ...(ai ? [] : [rtl('لمسح نتائج AI: /clear ai أو /clear ai مع معرّف الحلقة.')]),
     rtl('حتى تختار حلقة ثانية، ابعث معرّفها هنا، مثال: ' + latin('tt1234567:2:5'))
   ].join('\n');
   const buttons = [];
-  if (targetId) buttons.push({ text: '✅ نعم، امسح', callback_data: 'cy:' + token });
+  if (targetId) buttons.push({ text: '✅ نعم، امسح' + aiAss, callback_data: 'cy:' + token });
   buttons.push({ text: 'إلغاء', callback_data: 'cn:' + token });
   const prompt = { chat_id: chatId, text, reply_markup: { inline_keyboard: [buttons] }, disable_web_page_preview: true };
   // Arm only the buttons Telegram has acknowledged displaying.
@@ -583,7 +588,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
-      out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai ? (s.displayNumber || aiJobs.numberOf(ext, track)) : track, pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
+      out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
         source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
@@ -690,7 +695,7 @@ function trackRows(h, r) {
   // Group corrected ARA before AI while preserving each button's original index.
   for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
     const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
-      text: ext.toUpperCase() + ' ' + (x.t.displayNumber || x.t.track) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
+      text: ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
       style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
@@ -800,7 +805,7 @@ async function onGoCallback(cq) {
   if (!t) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
   if (!ctx) await loadCtx();
   if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
-  const label = t.ext.toUpperCase() + ' تراك ' + (t.displayNumber || t.track) + (t.sourceLang ? ' · ' + t.site + ' ' + t.sourceLang : '');
+  const label = t.ext.toUpperCase() + ' تراك ' + menuTrackNumber(t) + (t.sourceLang ? ' · ' + t.site + ' ' + t.sourceLang : '');
   if (t.ai && !settings.get('show_ai_always')) { await answerCb(cq, 'عرض AI مطفأ؛ اختَر تراك المصحح أو فعّل AI بالإعدادات'); return; }
   if (r.count && t.ai && r.model && !aiModelSupported(r.model)) { await answerCb(cq, 'اختَر Gemini 3.1 Lite أو 3.5 Lite لدفعة AI'); return; }
   if (r.count) {
@@ -1235,7 +1240,7 @@ async function epInfo(id) {
 async function epText(id) { return (await epInfo(id)).text; }
 
 function renderBatch(b) {
-  const out = [rtl('📦 دفعة تجهيز: ' + b.count + ' حلقات'), ...b.head.slice(0, 1), rtl('📄 التراك: ' + latin(b.ext.toUpperCase() + ' ' + b.track))];
+  const out = [rtl('📦 دفعة تجهيز: ' + b.count + ' حلقات'), ...b.head.slice(0, 1), rtl('📄 التراك: ' + latin(b.ext.toUpperCase() + ' ' + displayTrackNumber(b.ext, b.track, b.ai)))];
   let budget = 3800 - out.join('\n').length;
   let first = b.lines.length;
   while (first > 0 && budget >= b.lines[first - 1].length + 2) {
@@ -1434,7 +1439,7 @@ function buildBatchReport(rep) {
   const s0 = parseEpId(rep.startId);
   add(rtl('📊 تقرير الدفعة'));
   for (const h of rep.head) add(h);
-  add(rtl('📄 التراك: ' + latin((rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + (rep.ai ? aiJobs.numberOf(rep.ext, rep.track) : rep.track)) + (rep.allMode === 'absolute' || rep.allMode === 'series' || !s0.season ? '' : ' — الموسم ' + s0.season)));
+  add(rtl('📄 التراك: ' + latin((rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + displayTrackNumber(rep.ext, rep.track, rep.ai)) + (rep.allMode === 'absolute' || rep.allMode === 'series' || !s0.season ? '' : ' — الموسم ' + s0.season)));
   add(rtl(rep.final || '🏁 انتهت الدفعة'));
   const lastTs = Math.max(rep.startedAt, ...eps.map(r => (r.result && r.result.ts) || r.startedAt || 0));
   if (!rep.durationSec) rep.durationSec = Math.round((lastTs - rep.startedAt) / 1000);
@@ -1700,12 +1705,14 @@ async function runBatch(b) {
         skipRun = 0;
         path = pick.t.path;
         site = pick.t.site;
+        const shown = displayTrackNumber(b.ext, pick.t.track, b.ai);
+        const wanted = displayTrackNumber(b.ext, b.track, b.ai);
         if (pick.pinned && pick.t.track !== b.track) {
-          fb = ' ⟵ ' + EXT + ' ' + pick.t.track + ' 📌';
+          fb = ' ⟵ ' + EXT + ' ' + shown + ' 📌';
         } else if (!pick.exact) {
-          fb = ' ⟵ ' + EXT + ' ' + pick.t.track + ' بدل ' + b.track;
-          notes.push('🔁 ' + epNo + ': صححت ' + EXT + ' ' + pick.t.track + ' بدل ' + EXT + ' ' + b.track + ' (ما لقيت ' + EXT + ' ' + b.track + ')');
-          console.log('[دفعة] ' + nx.id + ': ما لقيت ' + EXT + ' ' + b.track + ' ⟵ صححت ' + EXT + ' ' + pick.t.track);
+          fb = ' ⟵ ' + EXT + ' ' + shown + ' بدل ' + wanted;
+          notes.push('🔁 ' + epNo + ': صححت ' + EXT + ' ' + shown + ' بدل ' + EXT + ' ' + wanted + ' (ما لقيت ' + EXT + ' ' + wanted + ')');
+          console.log('[دفعة] ' + nx.id + ': ما لقيت ' + EXT + ' ' + wanted + ' ⟵ صححت ' + EXT + ' ' + shown);
         }
         if (nx.skipped > 0) {
           const skippedText = arCount(nx.skipped, 'حلقة حشو', 'حلقتين حشو', 'حلقات حشو', 'حلقة حشو');
@@ -1783,7 +1790,7 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   b.rep = newBatchRep(b);
   trackRep(b.rep);
   activeBatch = b;
-  console.log('[دفعة] بدأت: ' + targetId + ' ' + b.ext.toUpperCase() + ' ' + b.track + ' × ' + count + ' | فاصل ' + ((gapMs || batchGapMs(count)) / 60000) + ' د' + (model ? ' | موديل ' + model : ''));
+  console.log('[دفعة] بدأت: ' + targetId + ' ' + b.ext.toUpperCase() + ' ' + displayTrackNumber(b.ext, b.track, b.ai) + ' × ' + count + ' | فاصل ' + ((gapMs || batchGapMs(count)) / 60000) + ' د' + (model ? ' | موديل ' + model : ''));
   runBatch(b).catch(() => { if (activeBatch === b) activeBatch = null; batchWaiting.delete(b.rep); });
 }
 
@@ -2016,6 +2023,7 @@ async function onAiAction(cq) {
   try {
     const d = await db.loadDoc('ai-action', m[2]);
     if (!d || !aiJobs.validId(d.id) || d.key !== aiJobs.keyOf(d.ext, d.id, d.url, d.lang)) return answerCb(cq, 'الزر قديم أو التراك غير متاح.');
+    const shown = displayTrackNumber(d.ext, d.track, true);
     if (m[1] === 'r') {
       if (!ctx) await loadCtx();
       if (!ctx) return answerCb(cq, 'افتح Nuvio مرة وحدة أول.');
@@ -2031,7 +2039,7 @@ async function onAiAction(cq) {
       const title = await notify.titleOf(d.id, d.id.includes(':') ? 'series' : 'movie').catch(() => null);
       if (Buffer.byteLength(doc.content) > 5 * 1024 * 1024) return answerCb(cq, 'الملف كبير جداً.');
       await answerCb(cq, 'جاري الإرسال');
-      return getter.sendDoc(chat, getter.fileNameOf(getter.slugTitle(title, d.id.split(':')[0]), d.id, 'AI-' + d.n, d.ext), Buffer.from(doc.content));
+      return getter.sendDoc(chat, getter.fileNameOf(getter.slugTitle(title, d.id.split(':')[0]), d.id, 'AI-' + (d.ext === 'ass' ? shown : d.n), d.ext), Buffer.from(doc.content));
     }
     if (!settings.get('show_ai_always') || !/^tt\d+:\d+:\d+$/.test(d.id)) return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
     const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' };
@@ -2040,7 +2048,7 @@ async function onAiAction(cq) {
     if (m[1] === 'u') {
       if (!hit || d.pinToken !== aiPins.tokenOf(hit)) return answerCb(cq, 'تغيّر التثبيت؛ افتح /pin من جديد.');
       const r = await aiPins.remove(d.id, hit.kind, hit.track, d.pinToken);
-      return answerCb(cq, r.ok ? 'أُلغي تثبيت مصدر AI.' : 'تعذّر إلغاء التثبيت.');
+      return answerCb(cq, r.ok ? 'أُلغي تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + hit.track : '') + '.' : 'تعذّر إلغاء التثبيت.');
     }
     if (!d.site || !aiJobs.releaseName(d.name)) return answerCb(cq, 'ما عندي اسم إصدار يكفي لتثبيت هذا المصدر.');
     const currentSlot = current.find(p => p.kind === d.ext && p.track === d.n);
@@ -2048,14 +2056,14 @@ async function onAiAction(cq) {
     const title = await notify.titleOf(d.id, 'series').catch(() => '');
     const r = await aiPins.add(d.id, { kind: d.ext, track: d.n, site: d.site, name: d.name, lang: item.lang, title },
       { expectedPin: currentSlot ? JSON.stringify(currentSlot) : null });
-    await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI.' : 'تعذّر تثبيت المصدر.');
+    await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + shown : '') + '.' : 'تعذّر تثبيت المصدر.');
     if (r.ok && cq.message.reply_markup?.inline_keyboard) {
       const pinToken = aiPins.tokenOf(r.pin);
       const descriptor = { ...d, pinToken };
       const token = aiJobs.digest(d.key, 'unpin', pinToken);
       if (await db.saveDoc('ai-action', token, descriptor)) {
         const rows = cq.message.reply_markup.inline_keyboard.map(row => row.map(btn => btn.callback_data === cq.data
-          ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)', callback_data: 'aj:u:' + token } : btn));
+          ? { text: '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + r.pin.track : '') + ' ✓ (اضغط للإلغاء)', callback_data: 'aj:u:' + token } : btn));
         await tg('editMessageReplyMarkup', { chat_id: chat, message_id: cq.message.message_id, reply_markup: { inline_keyboard: rows } });
       }
     }
@@ -2126,7 +2134,7 @@ async function handleUpdate(u) {
     if (clearAi) {
       const d = await lastAiOf();
       const arg = clearAi[1]?.toLowerCase();
-      return showClearPrompt(chatId, arg && arg !== 'track' ? arg : d?.targetId, undefined, true, arg === 'track' ? d?.key : null);
+      return showClearPrompt(chatId, arg && arg !== 'track' ? arg : d?.targetId, undefined, true, arg === 'track' ? d?.key : null, d);
     }
     try { if (await external.handle(chatId, msg)) return; }
     catch (e) { await externalError(e); return; }

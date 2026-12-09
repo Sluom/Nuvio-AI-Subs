@@ -3,6 +3,9 @@ const crypto = require('node:crypto');
 const kinds = { srt: 'SRT', ass: 'ASS' };
 const labelOf = ext => kinds[ext];
 const numberOf = (ext, n) => Number(n) - (ext === 'ass' ? 6 : 0);
+// Presentation only. Existing AI pin slots or older messages can already use 1–4.
+const displayTrackNumber = (ext, track, ai) => ai && /^ass$/i.test(ext) && /^(?:[789]|10)$/.test(String(track))
+  ? numberOf('ass', track) : track;
 const validId = id => /^(?:tt\d+(?::\d+:\d+)?|kitsu:\d+:\d+)$/.test(String(id));
 function keyOf(ext, id, url, lang) {
   return [labelOf(ext), id, url].join('_') + (/^(he|hi)$/.test(lang) ? '_' + lang + 'v2' : '');
@@ -88,4 +91,4 @@ function createJobGate() {
   }
   return { begin, alias, end, clear, blocked, active, version: () => revision };
 }
-module.exports = { labelOf, numberOf, validId, keyOf, fromPath, digest, releaseName, chooseTrack, discover, createJobGate };
+module.exports = { labelOf, numberOf, displayTrackNumber, validId, keyOf, fromPath, digest, releaseName, chooseTrack, discover, createJobGate };

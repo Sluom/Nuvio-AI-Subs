@@ -85,7 +85,7 @@ const packs = (() => {
     if (!s) return;
     s.input = false;
     s.slug = H.slugTitle(rep.title, rep.startId.split(':')[0]);
-    s.label = 'دفعة ' + (rep.title || s.slug) + ' · ' + (rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + (rep.ai ? aiJobs.numberOf(rep.ext, rep.track) : rep.track);
+    s.label = 'دفعة ' + (rep.title || s.slug) + ' · ' + (rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + aiJobs.displayTrackNumber(rep.ext, rep.track, rep.ai);
     s.stored = [];
     s.wanted = [];
     for (const rec of rep.eps) {
@@ -101,8 +101,8 @@ const packs = (() => {
           const resolved = (await aiJobs.discover(db, [id]).catch(() => null))?.find(d => d.requestedKey === key || d.linkKey === key);
           if (resolved) key = resolved.key;
         }
-        if (key) s.stored.push({ ep, ai: true, ext: rep.ext, n: aiJobs.numberOf(rep.ext, n), key,
-          filename: H.fileNameOf(s.slug, rec.id, 'AI-' + aiJobs.numberOf(rep.ext, n), rep.ext) });
+        if (key) s.stored.push({ ep, ai: true, ext: rep.ext, n: aiJobs.displayTrackNumber(rep.ext, n, true), key,
+          filename: H.fileNameOf(s.slug, rec.id, 'AI-' + aiJobs.displayTrackNumber(rep.ext, n, true), rep.ext) });
         continue;
       }
       const label = 'ARA-' + rep.ext.toUpperCase();
@@ -539,7 +539,7 @@ const downloads = (() => {
         if (!match) continue;
         const [, kind, ext] = match;
         const track = Number(u.searchParams.get('track'));
-        const number = kind === 'ai' ? Number(/-(\d+)$/.exec(sub.id)?.[1]) || aiJobs.numberOf(ext, track) : sub.siteNumber || track;
+        const number = kind === 'ai' ? (ext === 'ass' ? aiJobs.displayTrackNumber(ext, track, true) : Number(/-(\d+)$/.exec(sub.id)?.[1]) || track) : sub.siteNumber || track;
         items.push({ kind, ext, track, number, site: sub.site, sourceLang: sub.sourceLang, sourceId: sub.sourceId, id: sub.id,
           rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
           srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
