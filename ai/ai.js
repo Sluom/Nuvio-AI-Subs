@@ -1,6 +1,9 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-race');
 const { runNameGuard } = require('./ai-name-guard');
+const { openGuardProgress, sourceFingerprint } = require('./ai-guard-progress');
+const { validateArabicTranslation } = require('./translation-quality');
+const { keyOf: aiTrackKey } = require('../core/ai-jobs');
 const axios = require('axios');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
@@ -10,6 +13,7 @@ const net = require('node:net');
 const zipUtils = require('adm-zip/util');
 const {
   applyVocativeRules,
+  stripSdhCue,
   extractRuleEvidenceForCue,
   analyzeSubtitlesGender,
   logGenderDebug
@@ -349,7 +353,7 @@ function parseRobustJsonArray(raw, expectedLength) {
   }
   return null;
 }
-function parseIdTranslations(raw) {
+function parseIdTranslations(raw, stringsOnly = false) {
   if (!raw) return null;
   let clean = String(raw).trim();
   if (clean.startsWith('```json')) clean = clean.substring(7);
@@ -365,7 +369,7 @@ function parseIdTranslations(raw) {
     const arr = Array.isArray(parsed) ? parsed : (parsed.translations || parsed.data || Object.values(parsed));
     if (Array.isArray(arr)) {
       for (const o of arr) {
-        if (o && typeof o === 'object' && o.id !== undefined) {
+        if (o && typeof o === 'object' && o.id !== undefined && (!stringsOnly || typeof o.text === 'string')) {
           const id = Number(o.id);
           const t = fix(o.text);
           if (Number.isInteger(id) && t) map.set(id, t);
@@ -553,7 +557,7 @@ ${JSON.stringify(items)}`;
       });
       const parts = r.data?.candidates?.[0]?.content?.parts || [];
       const responseText = parts.map(p => p?.text || '').join('');
-      const map = parseIdTranslations(responseText);
+      const map = parseIdTranslations(responseText, true);
       if (map) {
         const allowedIds = new Set(items.map(i => i.id));
         let extraIds = 0;
@@ -613,10 +617,20 @@ async function translateItemsWithRecovery(items, keysArray, modelName, castPromp
     }
     if (result.status === 'ok') {
       const delta = new Map();
-      const wanted = new Set(pending.map(it => it.id));
+      const wanted = new Map(pending.map(it => [it.id, it.text]));
+      let rejected = 0;
       for (const [id, text] of result.map) {
-        if (wanted.has(id) && text) { done.set(id, text); delta.set(id, text); }
+        if (!wanted.has(id)) continue;
+        const reason = validateArabicTranslation(hooks.originalForId?.(id) ?? wanted.get(id), text);
+        if (reason) {
+          hooks.onLanguageReject?.(id, reason);
+          rejected++;
+          continue;
+        }
+        done.set(id, text);
+        delta.set(id, text);
       }
+      if (rejected && !delta.size) hooks.onFailure?.();
       hooks.onProgress?.(delta);
     }
     const before = pending.length;
@@ -912,21 +926,39 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   if (GENDER_SOURCE_LANGS.has(srcLang)) cacheKey += '|' + srcLang + SRC_CACHE_VER;
   const cache = await loadLineCache(cacheKey);
   const results = new Array(cues.length).fill(null);
-  const toDo = [];
+  const originals = cues.map(c => c.text);
+  const toDo = [], removed = new Set(), invalidCached = new Set(), freshIds = new Set(), languageRejected = new Set();
+  const translatable = cues.map(c => needsTranslation(c.text, anyScript));
+  const state = AI_NAME_GUARD_ENABLED && guardOptions ? await openGuardProgress(db, guardOptions.key || cacheKey, sourceFingerprint(cues)) : null;
   let fromCache = 0;
   cues.forEach((c, i) => {
-    if (!needsTranslation(c.text, anyScript)) { results[i] = c.text; return; }
-    if (cache.has(i)) { results[i] = cache.get(i); fromCache++; return; }
+    if (!translatable[i]) { results[i] = c.text; return; }
+    // The existing SDH predicate is deterministic on the original. Re-run
+    // this cheap test instead of storing a blank in the translation cache.
+    if (stripSdhCue(c.text).removed) { results[i] = ''; removed.add(i); return; }
+    if (cache.has(i)) {
+      const prior = cache.get(i);
+      if (!validateArabicTranslation(c.text, prior)) {
+        results[i] = prior;
+        fromCache++;
+        return;
+      }
+      invalidCached.add(i);
+      cache.delete(i);
+    }
     toDo.push({ id: i, text: prepCueText(c.text) });
   });
+  const resume = !!(guardOptions?.resume || state?.existed || ((fromCache || invalidCached.size) && toDo.length) || (fromCache && removed.size));
   if (fromCache > 0) console.log(`[كاش الأسطر] ${fromCache} سطر جاهز من قبل، أترجم الباقي (${toDo.length}) فقط.`);
-  const { enhancedCastPrompt, annotationSummary, regIndex } = await analyzeSubtitlesGender({
+  console.log(`[AI recovery] ${state?.rebuild ? 'rebuild' : resume ? 'resume' : 'new'} | missingBefore=${toDo.length} sdh=${removed.size} invalidCache=${invalidCached.size}`);
+  const { enhancedCastPrompt, annotationSummary, regIndex, sdhRemovedIds } = await analyzeSubtitlesGender({
     cues,
     toDo,
     keysArray,
     modelName,
     cacheKey,
     castPromptBlock,
+    resume,
     enableGender: ENABLE_GENDER_ANALYSIS && !GENDER_SOURCE_LANGS.has(srcLang),
     deps: {
       callGeminiText,
@@ -939,6 +971,10 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       secs
     }
   });
+  for (const id of sdhRemovedIds || []) { results[id] = ''; removed.add(id); }
+  // Keep SDH out of model context and the guard, but preserve the cue indices.
+  for (const id of removed) cues[id].text = '';
+  const lineWrites = [];
   const tTrans = Date.now();
   let pendingChunks = [];
   for (let i = 0; i < toDo.length; i += CHUNK) pendingChunks.push(toDo.slice(i, i + CHUNK));
@@ -946,7 +982,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     const tasks = chunks.map(chunk => async () => {
       const ctx = buildChunkContext(cues, chunk);
       const recover = (items, model, hooks) => translateItemsWithRecovery(items, keysArray, model, enhancedCastPrompt, ctx, srcLang,
-        { ...hooks, onAttempt: name => attemptedModels.add(name) });
+        { ...hooks, onAttempt: name => attemptedModels.add(name), originalForId: id => originals[id],
+          onLanguageReject: id => languageRejected.add(id) });
       const map = hedge ? await raceTranslation(chunk, active, recover,
         (primary, backup) => console.log(`[AI hedge] ${primary} -> ${backup} | ${chunk.length} lines`))
         : await recover(chunk, active, {});
@@ -954,13 +991,14 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       for (const [id, text] of map) {
         if (results[id] != null) continue;
         results[id] = text;
+        freshIds.add(id);
         cache.set(id, text);
         fresh.push([id, text]);
       }
       if (fresh.length > 0) {
         lastModel = map.lastModel || active;
         if (other) console.log(`[AI batch] ${lastModel} | ${fresh.length} lines`);
-        db.saveMap('line', cacheKey, fresh);
+        lineWrites.push(Promise.resolve().then(() => db.saveMap('line', cacheKey, fresh)).catch(() => false));
       }
     });
     await runConcurrentPool(tasks, workers);
@@ -989,25 +1027,51 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     }
   }
   logGenderDebug({ cues, toDo, results, regIndex });
-  const missing = results.filter(r => r == null).length;
+  const untranslatedIds = new Set(results.flatMap((r,i) => r == null ? [i] : []));
+  const missing = untranslatedIds.size;
   if (missing > 0) {
     console.log(`[تنبيه] ${missing} سطر بقوا بنصهم الأصلي بعد كل المحاولات (محفوظ الباقي بالكاش).`);
   }
   console.log(`[ملخص] أسطر=${cues.length} | للترجمة=${toDo.length} | ناقص=${missing} | تحليل الضمائر: ${annotationSummary} | زمن الترجمة=${secs(Date.now() - tTrans)} | الكلي=${secs(Date.now() - tStart)}`);
+  console.log(`[AI recovery] missingAfter=${missing} sdh=${removed.size} rejectedLanguage=${languageRejected.size} invalidCache=${invalidCached.size} fresh=${freshIds.size}`);
+  // The guard checkpoint can only outlive this process safely if its
+  // underlying successful line writes have completed first.
+  await Promise.all(lineWrites);
   let texts = cues.map((c, i) => {
-    let t = normalizeLineBreakArtifacts(results[i] || c.text);
-    if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && needsTranslation(c.text, anyScript)) t = stripBrackets(fixArabicPunctuation(t));
-    return (results[i] != null && needsTranslation(c.text, anyScript)) ? wrapLongSubtitleLine(t) : t;
+    if (removed.has(i)) return '';
+    let t = normalizeLineBreakArtifacts(results[i] ?? c.text);
+    if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && translatable[i]) t = stripBrackets(fixArabicPunctuation(t));
+    return results[i] != null && translatable[i] ? wrapLongSubtitleLine(t) : t;
   });
-  if (AI_NAME_GUARD_ENABLED && guardOptions) {
+  if (state) {
     const primary = normalizeGeminiModelId(modelName);
     const backup = alternateAiModel(primary);
     const canVerify = !!backup && aliveKeyCount(keysArray) > 0;
-    try {
+    const eligible = cues.map((c,i) => results[i] != null && !removed.has(i) && translatable[i] &&
+      normalizeLineBreakArtifacts(results[i]) !== normalizeLineBreakArtifacts(c.text));
+    const base = texts.slice();
+    let restored = 0, referenceOnly = 0;
+    const targets = eligible.map((e,id) => {
+      if (!e) return false;
+      // A raw line cache hit is not evidence that this cue reached the guard.
+      const prior = state.read(id,base[id]);
+      if (!prior) return true;
+      texts[id] = prior.text;
+      restored++;
+      if (prior.status === 'pending') return true;
+      referenceOnly++;
+      return false;
+    });
+    const targetsCount = targets.filter(Boolean).length;
+    const eligibleCount = referenceOnly + targetsCount;
+    console.log(`[AI Name Guard] recovery | newTargets=${targetsCount} referenceOnly=${referenceOnly} restored=${restored}` +
+      (targetsCount ? '' :
+        ` | skipped: no pending guard work | total=${cues.length} eligible=${eligibleCount} scanned=0 removed=${removed.size} untranslated=${missing}`));
+    if (targetsCount) try {
       ({ texts } = await runNameGuard({
         cues, texts, cast: guardOptions.cast,
-        eligible: cues.map((c,i) => results[i] != null && needsTranslation(c.text, anyScript) &&
-          normalizeLineBreakArtifacts(results[i]) !== normalizeLineBreakArtifacts(c.text)),
+        eligible, targets, removedIds: removed, untranslatedIds,
+        onCheckpoint: entries => state.checkpoint(entries,base),
         primary, backup,
         batchSize: AI_NAME_GUARD_BATCH_SIZE, concurrency: AI_NAME_GUARD_CONCURRENCY,
         maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
@@ -1025,7 +1089,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     texts,
     missing,
     lastModel, attemptedModels: [...attemptedModels],
-    translatable: toDo.length + fromCache
+    translatable: toDo.length + fromCache,
+    removedIds: removed
   };
 }
 function parseExternalIds(targetId) {
@@ -1050,11 +1115,11 @@ function parseAssKeepingStructure(text) {
   });
   return { lines, cues, slots };
 }
-function rebuildAss(parsed, texts) {
+function rebuildAss(parsed, texts, removedIds = null) {
   const out = parsed.lines.slice();
   const drop = new Set();
   parsed.slots.forEach((lineIdx, k) => {
-    if (DROP_DRAWINGS && DRAWING_RE.test(texts[k])) { drop.add(lineIdx); return; }
+    if (removedIds?.has(k) || (DROP_DRAWINGS && DRAWING_RE.test(texts[k]))) { drop.add(lineIdx); return; }
     const m = out[lineIdx].match(ASS_DLG_RE);
     out[lineIdx] = m[1] + String(texts[k]).replace(/\r?\n/g, '\\N');
   });
@@ -1130,7 +1195,9 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio] ${cues.length} cues -> CHUNK=${getDynamicChunkSize(modelName)} | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
-  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, { cast });
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
+    cast, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1
+  });
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
@@ -1146,6 +1213,9 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     srtOutput += `${counter}\n${sTime} --> ${eTime}\n${text.trim()}\n\n`;
     counter++;
   });
+  // An SDH-only source has no events left, but must still be served as
+  // a completed result after restart. Do not add a synthetic subtitle cue.
+  if (!srtOutput && !missing && removedIds.size) srtOutput = '\n';
   return { content: srtOutput, missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
 }
 async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
@@ -1166,13 +1236,15 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.', missing: 0, total: 0, failed: true };
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
-  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, { cast });
+  const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
+    cast, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1
+  });
   if (isRealAss) {
     const texts = cues.map((c, i) => {
       const t = finalTranslations[i];
       return (!needsTranslation(c.text) || t === normalizeLineBreakArtifacts(c.text)) ? c.text : t;
     });
-    return { content: rebuildAss(parsed, texts) + '\n', missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
+    return { content: rebuildAss(parsed, texts, removedIds) + '\n', missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
   }
   const assLines = [];
   cues.forEach((c, idx) => {

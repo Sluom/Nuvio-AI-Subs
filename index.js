@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText } } = require('./ai/ai');
+const { resetGuardProgress } = require('./ai/ai-guard-progress');
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
@@ -331,6 +332,7 @@ async function clearAiJobs(ids, onlyKey = null) {
             const n = await db.deleteDoc('job', key);
             if (n < 0) { failed++; continue; }
             deleted += n;
+            await resetGuardProgress(db, key);
             const cached = translationCache[key];
             for (const [alias, d] of aiLive) {
                 if (d.key !== key && alias !== key && (!cached || translationCache[alias] !== cached)) continue;
@@ -448,7 +450,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     if (alt) {
                         healed = true;
                         curUrl = subtitleUrl(alt.item.url).href;
-                        curExtra = { ...curExtra, srcLang: srcOf(alt.item), preloadedText: alt.text };
+                        curExtra = { ...curExtra, srcLang: srcOf(alt.item), preloadedText: alt.text, resumeAi: false };
                         const replacementKey = streamCacheKeys(label, targetId, curUrl, trackNum, curExtra.srcLang).primaryCacheKey;
                         if (aiTask && !aiGate.alias(aiTask, replacementKey)) {
                             delete translationCache[requestedKey];
@@ -2074,6 +2076,9 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     let cached = translationCache[primaryCacheKey] || translationCache[legacyUrlCacheKey];
     if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
     const retryAi = !isCorrector && req.query.nopf === '1' && req.query.airetry === '1';
+    // A retry after a failed download is not a resumed translation. After
+    // restart, the handler detects prior work from durable state/cached rows.
+    const resumeFromPartial = retryAi && cached?.complete === false;
     if (retryAi && (cached?.status === 'failed' || (cached?.complete === false && !aiGate.active.has(primaryCacheKey)))) {
         delete translationCache[primaryCacheKey];
         cached = undefined;
@@ -2134,7 +2139,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 startTranslationJob({
                     cacheKey: primaryCacheKey, handler, targetUrl,
                     userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
-                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask },
+                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial },
                     trackNum, label, targetId, kitsuId, isPrefetch
                 });
             }

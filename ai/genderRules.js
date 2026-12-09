@@ -98,6 +98,38 @@ const MAX_ANNOTATION_CACHES = 40;
 const registryCaches = new Map();
 const MAX_REGISTRY_CACHES = 40;
 const hydratedMaps = new WeakSet();
+const annotationLoads = new WeakMap();
+const genderProgress = new Map();
+const GENDER_PROGRESS_NS = 'gender-progress';
+
+async function optionalGenderIO(operation, fallback) {
+  try { return await operation(); }
+  catch { return fallback; }
+}
+function rememberGenderProgress(cacheKey, record) {
+  genderProgress.delete(cacheKey);
+  genderProgress.set(cacheKey, record);
+  if (genderProgress.size > MAX_ANNOTATION_CACHES) genderProgress.delete(genderProgress.keys().next().value);
+}
+function writeGenderPhase(deps, cacheKey, phase) {
+  return optionalGenderIO(() => deps.db?.saveDoc(GENDER_PROGRESS_NS, cacheKey, { v: 1, phase }), false);
+}
+function startGenderCheckpoints(cacheKey, record, deps) {
+  const persisted = new Map();
+  let writes = Promise.resolve();
+  const checkpoint = entries => {
+    // Keep the old annotation algorithm on its original, immutable input
+    // cache. Serialize only the persistence of evolving checkpoint results.
+    for (const [id, code] of entries) record.codes.set(id, code);
+    if (entries.length && deps.db) writes = writes.then(async () => {
+      const delta = entries.filter(([id, code]) => persisted.get(id) !== code);
+      if (delta.length && await optionalGenderIO(() => deps.db.saveMap('annot', cacheKey, delta), false)) {
+        for (const [id, code] of delta) persisted.set(id, code);
+      }
+    });
+  };
+  return { checkpoint, flush: () => writes };
+}
 function splitTurns(rawText) {
   const lines = String(rawText || '')
     .replace(/\{[^}]*\}|<[^>]*>/g, '')
@@ -328,15 +360,23 @@ function getAnnotationCache(key) {
 }
 async function loadAnnotationCache(key, db) {
   const cache = getAnnotationCache(key);
-  if (!hydratedMaps.has(cache) && db) {
-    hydratedMaps.add(cache);
-    const stored = await db.loadMap('annot', key);
-    let restored = 0;
-    for (const [id, code] of stored) {
-      if (!cache.has(id)) { cache.set(id, code); restored++; }
-    }
-    if (restored > 0) console.log(`[MongoDB] استرجعت ${restored} كود تحليل ضمائر من التخزين الدائم.`);
+  if (hydratedMaps.has(cache) || !db) return cache;
+  if (!annotationLoads.has(cache)) {
+    const task = (async () => {
+      const stored = await optionalGenderIO(() => db.loadMap('annot', key), null);
+      let restored = 0;
+      for (const [id, code] of stored instanceof Map ? stored : []) {
+        if (!cache.has(id) && typeof code === 'string' && /^[MFGUN]{2}(?:\/[MFGUN]{2})*$/.test(code)) {
+          cache.set(id, code);
+          restored++;
+        }
+      }
+      if (stored instanceof Map) hydratedMaps.add(cache);
+      if (restored > 0) console.log(`[MongoDB] استرجعت ${restored} كود تحليل ضمائر من التخزين الدائم.`);
+    })().finally(() => annotationLoads.delete(cache));
+    annotationLoads.set(cache, task);
   }
+  await annotationLoads.get(cache);
   return cache;
 }
 function buildAnnotationItems(cues, needsTranslation) {
@@ -471,10 +511,9 @@ async function annotateWindow({ windowItems, mode, keysArray, modelName, deadlin
   const map = parseAnnotationCodes(res.text);
   console.log(`[تحليل الضمائر] ${label}: رجع ${map.size} كود من ${windowItems.length} سطر في ${deps.secs(Date.now() - t0)} (${model}).`);
   if (map.size === 0) {
-    const head = String(res.text || '').replace(/\s+/g, ' ').slice(0, 100);
     const fin = res.finishReason || '-';
     const blk = res.blockReason || '-';
-    console.log(`[تحليل الضمائر] ${label}: ما رجع أي كود (finish=${fin} block=${blk}) الرد: "${head}"`);
+    console.log(`[تحليل الضمائر] ${label}: ما رجع أي كود (finish=${fin} block=${blk})`);
     const isAnswer = it => ((mode === 'rescue' || mode === 'verify') ? !!it.ask : !it.ctx);
     const answerable = windowItems.filter(isAnswer);
     if (depth < 1 && answerable.length >= 20 && deadline - Date.now() > 4000) {
@@ -669,10 +708,9 @@ async function annotateRosterWindow({ windowItems, keysArray, modelName, deadlin
   }
   const parsed = parseRosterResponse(res.text);
   if (!parsed || parsed.lines.size === 0) {
-    const head = String(res.text || '').replace(/\s+/g, ' ').slice(0, 100);
     const fin = res.finishReason || '-';
     const blk = res.blockReason || '-';
-    console.log(`[تحليل الضمائر] ${label}: ما رجع جدول صالح (finish=${fin} block=${blk}) الرد: "${head}"`);
+    console.log(`[تحليل الضمائر] ${label}: ما رجع جدول صالح (finish=${fin} block=${blk})`);
     return null;
   }
   fixRosterGenders(parsed.people, regIndex, rosterStats);
@@ -747,15 +785,42 @@ function parseRegistry(raw) {
   }
   return out;
 }
-async function getCharacterRegistry(cues, keysArray, modelName, cacheKey, castPromptBlock, deps) {
+async function readCharacterRegistry(cacheKey, deps) {
   if (registryCaches.has(cacheKey)) return registryCaches.get(cacheKey);
-  const stored = deps.db ? await deps.db.loadDoc('registry', cacheKey) : null;
+  const stored = await optionalGenderIO(() => deps.db?.loadDoc('registry', cacheKey), null);
   if (Array.isArray(stored) && stored.length > 0) {
     registryCaches.set(cacheKey, stored);
     if (registryCaches.size > MAX_REGISTRY_CACHES) registryCaches.delete(registryCaches.keys().next().value);
     console.log(`[سجل الشخصيات] ${stored.length} شخصية من التخزين الدائم.`);
     return stored;
   }
+  return [];
+}
+async function genderRunState(cacheKey, resume, deps) {
+  const memory = genderProgress.get(cacheKey);
+  const [registry, annotations, persisted] = await Promise.all([
+    readCharacterRegistry(cacheKey, deps),
+    loadAnnotationCache(cacheKey, deps.db),
+    memory ? null : optionalGenderIO(() => deps.db?.loadDoc(GENDER_PROGRESS_NS, cacheKey), null)
+  ]);
+  const prior = genderProgress.get(cacheKey);
+  const phase = prior?.phase || (persisted?.v === 1 && ['started', 'partial', 'complete'].includes(persisted.phase) ? persisted.phase : null);
+  // Legacy tracks with a registry or valid annotation codes are known to
+  // have done work, even if they predate the progress marker.
+  if (phase || resume || annotations.size || registry.length) {
+    const saved = new Map([...annotations, ...(prior?.codes || [])]);
+    console.log(`[الجندر] استعادة ${saved.size} كود و${registry.length} شخصية بدون طلبات؛ تجاوز إعادة التحليل (${phase || 'legacy-resume'}).`);
+    return { registry, annotations: saved, reuse: true };
+  }
+  const record = { phase: 'started', codes: new Map() };
+  rememberGenderProgress(cacheKey, record);
+  // Commit the marker before issuing requests: a replacement instance can
+  // reuse partial checkpoints rather than restarting the whole movie.
+  await writeGenderPhase(deps, cacheKey, 'started');
+  return { registry, annotations, record, ...startGenderCheckpoints(cacheKey, record, deps), reuse: false };
+}
+async function getCharacterRegistry(cues, keysArray, modelName, cacheKey, castPromptBlock, deps, stored) {
+  if (stored.length) return stored;
   const lines = [];
   for (const c of cues) {
     if (!deps.needsTranslation(c.text)) continue;
@@ -788,7 +853,7 @@ ${body}`;
   if (registry.length > 0) {
     registryCaches.set(cacheKey, registry);
     if (registryCaches.size > MAX_REGISTRY_CACHES) registryCaches.delete(registryCaches.keys().next().value);
-    if (deps.db) deps.db.saveDoc('registry', cacheKey, registry);
+    if (deps.db) await optionalGenderIO(() => deps.db.saveDoc('registry', cacheKey, registry), false);
   }
   return registry;
 }
@@ -1088,8 +1153,8 @@ function rosterAlternation(slices, items, posById, cues, eff, setH, stats) {
     }
   }
 }
-async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, castPromptBlock, evidence, regIndex, deps) {
-  const cache = await loadAnnotationCache(cacheKey, deps.db);
+async function getAnnotations(cues, keysArray, modelName, deadline, castPromptBlock, evidence, regIndex, deps, run) {
+  const cache = run.annotations;
   const tStart = Date.now();
   const { items, turnsById } = buildAnnotationItems(cues, deps.needsTranslation);
   const posById = new Map(items.map((it, i) => [it.id, i]));
@@ -1166,6 +1231,7 @@ async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, ca
           const c = normalizeCode(map.get(it.id), turnsById.get(it.id));
           if (c) coded.set(it.id, c);
         }
+        run.checkpoint(core.filter(it => coded.has(it.id)).map(it => [it.id, coded.get(it.id)]));
       });
     });
     console.log(`[تحليل الضمائر] ${items.length} سطر بالتسلسل (من ${cues.length}) | ${tasks.length} طلب (تزامن ${Math.min(conc, tasks.length)}، مفاتيح حية ${deps.aliveKeyCount(keysArray)}).`);
@@ -1204,6 +1270,7 @@ async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, ca
         const nc = normalizeCode(map.get(it.id), turnsById.get(it.id));
         if (nc) coded.set(it.id, mergeCodes(coded.get(it.id) || defaultCode(it.id), nc));
       }
+      run.checkpoint(group.filter(it => coded.has(it.id)).map(it => [it.id, coded.get(it.id)]));
     });
     console.log(`[تحليل الضمائر] جولة 2: ${askList.length} سطر → ${groups.length} طلب بسياق ±${RESCUE_CONTEXT}.`);
     await deps.runConcurrentPool(tasks, conc);
@@ -1238,6 +1305,7 @@ async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, ca
           const merged = mergeCodes(nc, old);
           if (merged !== old) { coded.set(it.id, merged); changedLines++; }
         }
+        run.checkpoint(job.items.filter(it => coded.has(it.id)).map(it => [it.id, coded.get(it.id)]));
       });
       await deps.runConcurrentPool(vtasks, Math.min(conc, 4));
       console.log(`[تحليل الضمائر] الرأي الثاني غيّر ${changedLines} سطر.`);
@@ -1251,21 +1319,15 @@ async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, ca
   rosterAlternation(rosterSlices, items, posById, cues, eff, setH, altStats);
   splitFixed += unifySplitPairs(cues, items, eff, setH, linkOf);
   console.log(`[أدلة] غيّرت ${evStats.overridden} حرف من قرار الـ AI (دليل مؤكد)، وملأت ${evStats.filled} حرف ناقص.`);
-  console.log(`[استمرارية] جمل مقسومة: ${splitFixed} سطر | خريطة الأشخاص: ${peopleStats.people} شخص حُسم جنسه وملأ ${peopleStats.lines} سطر (تعارض ${peopleStats.conflicts}) | تناوب الروستر: ${altStats.lines} سطر | (لا تُحفظ بالتخزين الدائم).`);
-  const fresh = [];
-  for (const it of pending) {
-    const code = coded.get(it.id);
-    if (code) {
-      cache.set(it.id, code);
-      fresh.push([it.id, code]);
-    }
-  }
-  if (fresh.length > 0 && deps.db) deps.db.saveMap('annot', cacheKey, fresh);
+  console.log(`[استمرارية] جمل مقسومة: ${splitFixed} سطر | خريطة الأشخاص: ${peopleStats.people} شخص حُسم جنسه وملأ ${peopleStats.lines} سطر (تعارض ${peopleStats.conflicts}) | تناوب الروستر: ${altStats.lines} سطر.`);
   const view = new Map();
   for (const it of items) {
     const c = eff(it.id);
     if (c) view.set(it.id, c);
   }
+  // Persist the effective codes delivered to translation, including local
+  // evidence, without storing any prompt or full source dialogue.
+  run.checkpoint([...view]);
   const dist = new Map();
   let useful = 0;
   for (const it of pending) {
@@ -1277,21 +1339,23 @@ async function getAnnotations(cues, keysArray, modelName, cacheKey, deadline, ca
   const distStr = [...dist.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join(' ');
   const distOut = distStr || 'لا شيء';
   console.log(`[تحليل الضمائر] النتيجة: ${useful}/${pending.length} سطر فيه معلومة جنس | ${deps.secs(Date.now() - tStart)} | التوزيع: ${distOut}`);
-  return view;
+  return { annotations: view, complete: items.every(it => view.has(it.id) && !view.get(it.id).includes('U')) };
 }
-async function analyzeSubtitlesGender({ cues, toDo, keysArray, modelName, cacheKey, castPromptBlock = '', enableGender = true, deps }) {
+async function analyzeSubtitlesGender({ cues, toDo, keysArray, modelName, cacheKey, castPromptBlock = '', enableGender = true, resume = false, deps }) {
   let enhancedCastPrompt = castPromptBlock || '';
   const localHints = new Map();
   let regIndex = null;
-  if (enableGender && toDo.length > 0) {
+  const run = enableGender && toDo.length > 0 ? await genderRunState(cacheKey, resume, deps) : null;
+  if (run) {
     try {
-      const registry = await getCharacterRegistry(cues, keysArray, modelName, cacheKey, castPromptBlock, deps);
+      const registry = run.reuse ? run.registry :
+        await getCharacterRegistry(cues, keysArray, modelName, cacheKey, castPromptBlock, deps, run.registry);
       regIndex = buildRegistryIndex(castPromptBlock, registry);
       const block = registryPromptBlock(regIndex);
       if (block) enhancedCastPrompt += (enhancedCastPrompt ? '\n\n' : '') + block;
       console.log(`[سجل الشخصيات] الفهرس: ${regIndex.size} اسم/لقب (كاست ${regIndex.castCount} شخصية + ملف ${regIndex.fileCount}).`);
     } catch (e) {
-      console.log(`[سجل الشخصيات] فشل (${e.message})، أكمل بدونه.`);
+      console.log('[سجل الشخصيات] فشل، أكمل بدونه.');
     }
   }
   if (enableGender && toDo.length > 0 && nlp && genderDetect) {
@@ -1339,7 +1403,7 @@ async function analyzeSubtitlesGender({ cues, toDo, keysArray, modelName, cacheK
   const evidence = new Map();
   if (enableGender && toDo.length > 0) {
     let fromRegistry = 0, fromRules = 0;
-    cues.forEach((c, i) => {
+    const addEvidence = (c, i) => {
       if (!deps.needsTranslation(c.text)) return;
       const regEv = registryEvidenceForCue(c.text, regIndex, c.actor || '');
       const ruleEv = extractRuleEvidenceForCue(c.text);
@@ -1353,7 +1417,9 @@ async function analyzeSubtitlesGender({ cues, toDo, keysArray, modelName, cacheK
         }
         evidence.set(i, merged);
       }
-    });
+    };
+    if (run.reuse) for (const { id } of toDo) addEvidence(cues[id], id);
+    else cues.forEach(addEvidence);
     for (const [id, code] of localHints) {
       if (splitTurns(cues[id].text).length !== 1) continue;
       const ev = evidence.get(id) || [{}];
@@ -1372,21 +1438,39 @@ async function analyzeSubtitlesGender({ cues, toDo, keysArray, modelName, cacheK
       console.log('[الجندر] تحليل الضمائر موقوف (ENABLE_GENDER_ANALYSIS=false).');
       annotationSummary = 'موقوف';
     } else {
-      console.log('[الجندر] أشغّل تحليل الضمائر...');
+      if (!run.reuse) console.log('[الجندر] أشغّل تحليل الضمائر...');
+      let complete = false;
       try {
         const tA = Date.now();
-        const deadline = Date.now() + ANNOTATION_BUDGET_MS;
-        const annotations = await getAnnotations(cues, keysArray, modelName, cacheKey, deadline, enhancedCastPrompt, evidence, regIndex, deps);
+        let annotations;
+        if (run.reuse) annotations = run.annotations;
+        else {
+          const result = await getAnnotations(cues, keysArray, modelName, Date.now() + ANNOTATION_BUDGET_MS,
+            enhancedCastPrompt, evidence, regIndex, deps, run);
+          annotations = result.annotations;
+          complete = result.complete;
+        }
         let attached = 0;
         for (const it of toDo) {
-          const g = annotations.get(it.id);
+          let g = annotations.get(it.id);
+          if (run.reuse) {
+            const turns = splitTurns(cues[it.id].text).length;
+            g = normalizeCode(g, turns) || Array(turns).fill('UU').join('/');
+            g = applyEvidence(g, evidence.get(it.id), { filled: 0, overridden: 0 });
+          }
           if (g && /[MFG]/.test(g)) { it.g = g; attached++; }
         }
-        annotationSummary = `أُرفق بـ ${attached} من ${toDo.length} سطر (${deps.secs(Date.now() - tA)})`;
+        annotationSummary = (run.reuse ? 'استعادة: ' : '') + `أُرفق بـ ${attached} من ${toDo.length} سطر (${deps.secs(Date.now() - tA)})`;
         console.log(`[تحليل الضمائر] أرفقت معلومة الجنس بـ ${attached} من ${toDo.length} سطر.`);
-      } catch (e) {
-        annotationSummary = `فشل (${e.message})`;
-        console.log(`[تحليل الضمائر] فشل (${e.message})، أكمل الترجمة بدونه.`);
+      } catch {
+        annotationSummary = 'فشل؛ أكمل الترجمة بدونه';
+        console.log('[تحليل الضمائر] فشل، أكمل الترجمة بدونه.');
+      } finally {
+        if (!run.reuse) {
+          await run.flush();
+          run.record.phase = complete ? 'complete' : 'partial';
+          await writeGenderPhase(deps, cacheKey, run.record.phase);
+        }
       }
     }
   }
