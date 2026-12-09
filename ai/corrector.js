@@ -28,8 +28,10 @@ function shortModel(m) {
 
 const CORRECTOR_STRIP_BRACKETS = true;
 const CORRECTOR_WRAP_AT = 42;
-const CORRECTOR_CHUNK = 250;
-const CORRECTOR_MAX_WORKERS = 8;
+const CORRECTOR_CHUNK = 120;
+const CORRECTOR_MAX_WORKERS = 16;
+const CORRECTOR_LAUNCH_GROUP = 8;
+const CORRECTOR_LAUNCH_DELAY_MS = 3000;
 const CORRECTOR_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_WAIT_MS = 10000;
 const HEDGE_AFTER_FAILS = 2;
@@ -779,7 +781,16 @@ ${JSON.stringify(items)}`;
   }
   for (let attempt = 0; attempt < 4; attempt++) {
     if (hook && hook.cancelled) return { status: 'cancelled', map: new Map() };
-    const activeKey = await acquireKey(keysArray);
+    let activeKey = hook?.firstKey;
+    if (hook) hook.firstKey = null;
+    if (!activeKey || deadKeys.has(activeKey) || (keyCooldowns.get(activeKey) || 0) > Date.now()) {
+      const fallbackKeys = !aliveKeyCount(keysArray) ? hook?.fallbackKeys?.() : null;
+      activeKey = await acquireKey(fallbackKeys || keysArray);
+      if (!activeKey && !fallbackKeys && !aliveKeyCount(keysArray)) {
+        const alternate = hook?.fallbackKeys?.();
+        if (alternate) activeKey = await acquireKey(alternate);
+      }
+    }
     if (!activeKey) return { status: 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
@@ -867,12 +878,12 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
 }
 const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
-function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted = new Set()) {
+function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted = new Set(), firstKey = null, fallbackKeys = null) {
   const fbModel = fallbackModelOf(primaryModel);
   const ids = items.map(it => it.id);
   const isComplete = m => !!m && ids.every(id => m.get(id));
-  const priHook = { cancelled: false, fails: 0, onFail: null, attempted };
-  const fbHook = { cancelled: false, attempted };
+  const priHook = { cancelled: false, fails: 0, onFail: null, attempted, firstKey, fallbackKeys };
+  const fbHook = { cancelled: false, attempted, fallbackKeys };
   return new Promise(resolve => {
     let priMap = null, fbMap = null, fbStarted = false, settled = false;
     const finish = (map, winner) => {
@@ -1038,12 +1049,21 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     const chunks = [];
     const chunkSize = modelChunk(activeModel);
     for (let i = 0; i < itemsToRun.length; i += chunkSize) chunks.push(itemsToRun.slice(i, i + chunkSize));
-    const currentWorkers = Math.max(1, Math.min(modelKeyCount(keysArray, activeModel), modelWorkers(activeModel), chunks.length));
-    async function batchWorker() {
+    const mistral = isMistralModel(activeModel);
+    const geminiKeys = mistral ? [] : [...new Set(keysArray)].filter(k => !deadKeys.has(k));
+    const currentWorkers = Math.min(mistral ? modelKeyCount(keysArray, activeModel) : geminiKeys.length, modelWorkers(activeModel), chunks.length);
+    let wavesReleased = false;
+    const fallbackKeys = () => wavesReleased && aliveKeyCount(keysArray) ? keysArray : null;
+    async function batchWorker(workerKeys = keysArray, firstKey = null) {
       while (chunks.length > 0) {
-        if (!modelKeyCount(keysArray, activeModel)) return;
+        if (!modelKeyCount(workerKeys, activeModel)) {
+          if (mistral || !fallbackKeys()) return;
+          workerKeys = keysArray;
+        }
         const chunk = chunks.shift();
         if (!chunk) break;
+        const launchKey = firstKey;
+        firstKey = null;
         try {
           const ctx0 = buildChunkContext(cues, chunk);
           const ctx = { before: ctx0.before.map(prepareForModel).filter(Boolean), after: ctx0.after.map(prepareForModel).filter(Boolean) };
@@ -1055,8 +1075,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
             }
           } };
           const map = hedge && !isMistralModel(activeModel)
-            ? await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels)
-            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, isMistralModel(activeModel) ? mistralHook : { attempted: attemptedModels });
+            ? await hedgedCorrectItems(chunk, workerKeys, activeModel, ctx, opts.notifyCtx, attemptedModels, launchKey, fallbackKeys)
+            : await correctItemsWithRecovery(chunk, workerKeys, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, firstKey: launchKey, fallbackKeys });
           for (const it of chunk) {
             const text = map.get(it.id);
             if (text && results[it.id] == null) {
@@ -1070,7 +1090,52 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         }
       }
     }
-    await Promise.all(Array.from({ length: currentWorkers }, () => batchWorker()));
+    if (!currentWorkers) return;
+    if (mistral) {
+      await Promise.all(Array.from({ length: currentWorkers }, () => batchWorker()));
+      return;
+    }
+    const now = Date.now();
+    const ready = geminiKeys.filter(k => (keyCooldowns.get(k) || 0) <= now);
+    const cooling = geminiKeys.filter(k => (keyCooldowns.get(k) || 0) > now)
+      .sort((a, b) => (keyCooldowns.get(a) || 0) - (keyCooldowns.get(b) || 0));
+    const anchor = ready.length ? await acquireKey(ready, 0) : null;
+    const offset = Math.max(0, ready.indexOf(anchor));
+    const ordered = [...ready.slice(offset), ...ready.slice(0, offset), ...cooling];
+    const firstCount = Math.min(CORRECTOR_LAUNCH_GROUP, currentWorkers);
+    const secondCount = currentWorkers - firstCount;
+    const firstPool = secondCount ? ordered.slice(0, firstCount) : ordered;
+    const secondPool = secondCount ? ordered.slice(firstCount, currentWorkers) : [];
+    if (secondCount) ordered.slice(currentWorkers).forEach((key, i) => (i % 2 === 0 ? firstPool : secondPool).push(key));
+    const startWave = (pool, count, wave) => {
+      const live = pool.filter(k => !deadKeys.has(k));
+      const available = live.filter(k => (keyCooldowns.get(k) || 0) <= Date.now());
+      const launchKeys = [...available, ...live.filter(k => !available.includes(k))]
+        .slice(0, Math.min(count, chunks.length));
+      if (!launchKeys.length) return Promise.resolve();
+      console.log(`[Corrector wave ${wave}/${secondCount ? 2 : 1}] (${shortModel(activeModel)}) ${launchKeys.length} workers | ${chunkSize} lines per batch`);
+      return Promise.all(launchKeys.map(key => batchWorker(pool, key)));
+    };
+    if (!secondCount) {
+      wavesReleased = true;
+      await startWave(firstPool, firstCount, 1);
+    } else {
+      const firstWork = startWave(firstPool, firstCount, 1);
+      let timer;
+      const scheduled = new Promise(resolve => { timer = setTimeout(resolve, CORRECTOR_LAUNCH_DELAY_MS); });
+      try {
+        await Promise.race([scheduled, firstWork.then(() => chunks.length ? scheduled : undefined)]);
+        const secondWork = chunks.length ? startWave(secondPool, secondCount, 2) : Promise.resolve();
+        wavesReleased = true;
+        await Promise.all([firstWork, secondWork]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (chunks.length && aliveKeyCount(keysArray)) {
+      const remainingWorkers = Math.min(aliveKeyCount(keysArray), modelWorkers(activeModel), chunks.length);
+      await Promise.all(Array.from({ length: remainingWorkers }, () => batchWorker()));
+    }
   };
   
   if (toDo.length > 0) {
