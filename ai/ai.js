@@ -258,7 +258,7 @@ function srtTimeToAss(t) {
   const cs = Math.floor(parseInt(m[4], 10) / 10).toString().padStart(2, '0');
   return `${h}:${m[2]}:${m[3]}.${cs}`;
 }
-function extractCuesUniversal(text) {
+function extractCuesUniversal(text, keepSrtTiming = false) {
   const assLines = text.split(/\r?\n/).filter(l => /^Dialogue:/i.test(l.trim()));
   if (assLines.length > 0) {
     const cues = [];
@@ -277,7 +277,10 @@ function extractCuesUniversal(text) {
     const tm = (lines[idx] || '').match(/(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})/);
     if (!tm) continue;
     const text2 = lines.slice(idx + 1).join('\\N');
-    if (text2.trim()) cues.push({ start: srtTimeToAss(tm[1]), end: srtTimeToAss(tm[2]), actor: '', text: text2 });
+    if (text2.trim()) cues.push({
+      start: srtTimeToAss(tm[1]), end: srtTimeToAss(tm[2]), actor: '', text: text2,
+      ...(keepSrtTiming ? { srtTiming: [tm[1], tm[2]] } : {})
+    });
   }
   return cues;
 }

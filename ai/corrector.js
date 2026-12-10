@@ -461,6 +461,9 @@ function prepareForModel(rawText) {
   }
   return out.join('\\N');
 }
+// ASS line/space controls and tatweel do not count as dialogue.
+const hasCorrectionContent = text => /[\p{L}\p{N}]/u.test(text.replace(/\\[Nnh]|ـ/g, ''));
+const prepareCorrectionContext = lines => lines.map(prepareForModel).filter(hasCorrectionContent);
 const QUOTE_CH = /["“”]/g;
 const quoteWords = s => (s.replace(QUOTE_CH, '').match(/[\p{L}\p{N}]+/gu) || []).length;
 function quoteHint(rawText) {
@@ -1117,6 +1120,7 @@ const plainForBook = texts => texts
 const araHydratedGeneration = new WeakMap();
 async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const tStart = Date.now();
+  const originalCues = cues;
   const oldFile = isVisualOrderFile(cues);
   const ell = analyzeEllipsis(cues);
   const flipNow = oldFile || (ELLIPSIS_AUTO && ell.reversed);
@@ -1174,9 +1178,23 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const results = new Array(cues.length).fill(null);
   const toDo = [];
   const sentText = new Map();
+  const localCues = new Set();
+  const localWrites = [];
   let fromCache = 0;
   
   cues.forEach((c, i) => {
+    if (DRAWING_RE.test(c.text)) { results[i] = c.text; return; }
+    const prepared = prepareForModel(c.text);
+    if (!hasCorrectionContent(prepared)) {
+      const original = originalCues[i].text;
+      results[i] = original;
+      localCues.add(i);
+      if (!cache.has(i) || cache.get(i) !== original) {
+        cache.set(i, original);
+        localWrites.push([i, original]);
+      }
+      return;
+    }
     if (!needsCorrection(c.text)) { results[i] = c.text; return; }
     if (cache.has(i)) {
       const saved = cache.get(i);
@@ -1184,7 +1202,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       fromCache++;
       return;
     }
-    const prepared = prepareForModel(c.text);
     sentText.set(i, prepared);
     const item = { id: i, text: prepared };
     const q = quoteHint(c.text);
@@ -1192,6 +1209,11 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     toDo.push(item);
   });
   
+  if (localWrites.length) {
+    saveTrackMap('line', lineCacheKey, localWrites);
+    console.log(`[المصحح] استكمال محلي لأسطر الترقيم فقط: ${localWrites.length} | الأسطر: ${localWrites.map(([i]) => i + 1).join('، ')}`);
+  }
+
   const long = toDo.length > LONG_TRACK_THRESHOLD &&
     /^gemini(?:-|$)/i.test(normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite'));
   const CHUNK = long ? LONG_TRACK_CHUNK : modelChunk(modelName);
@@ -1214,7 +1236,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     
   let bookPromise = null;
   if (!namesLoadedFromCache && NAMES_PARALLEL && toDo.length > 0) {
-    const sourceTexts = cues.filter(c => needsCorrection(c.text)).map(c => c.text);
+    const sourceTexts = cues.filter((c, i) => !localCues.has(i) && needsCorrection(c.text)).map(c => c.text);
     bookPromise = startBook(plainForBook(sourceTexts));
   }
   
@@ -1269,7 +1291,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         firstKey = null;
         try {
           const ctx0 = buildChunkContext(cues, chunk);
-          const ctx = { before: ctx0.before.map(prepareForModel).filter(Boolean), after: ctx0.after.map(prepareForModel).filter(Boolean) };
+          const ctx = { before: prepareCorrectionContext(ctx0.before), after: prepareCorrectionContext(ctx0.after) };
           let mistralFailures = 0;
           const mistralHook = { attempted: attemptedModels, onMistralFail: () => {
             if (++mistralFailures === HEDGE_AFTER_FAILS) {
@@ -1346,7 +1368,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       attempted: attemptedModels, notifyCtx: opts.notifyCtx,
       context: batch => {
         const ctx = buildChunkContext(cues, batch);
-        return { before: ctx.before.map(prepareForModel).filter(Boolean), after: ctx.after.map(prepareForModel).filter(Boolean) };
+        return { before: prepareCorrectionContext(ctx.before), after: prepareCorrectionContext(ctx.after) };
       },
       accept: {
         line(id, text, sentModel) {
@@ -1380,10 +1402,10 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const spellInfo = spell.flushLog();
   
   const finalTexts = cues.map((c, i) =>
-    needsCorrection(c.text) ? (results[i] != null ? results[i] : cleanCorrectorOutput(c.text)) : c.text
+    results[i] ?? (needsCorrection(c.text) ? cleanCorrectorOutput(c.text) : c.text)
   );
   
-  const eligible = cues.map(c => needsCorrection(c.text) && !quoteHint(c.text));
+  const eligible = cues.map((c, i) => !localCues.has(i) && needsCorrection(c.text) && !quoteHint(c.text));
   let outTexts = finalTexts;
   
   let namesComplete = true;
@@ -1394,7 +1416,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     if (!book) {
       book = bookPromise
         ? await bookPromise
-        : await startBook(plainForBook(finalTexts.filter((_, i) => needsCorrection(cues[i].text))));
+        : await startBook(plainForBook(finalTexts.filter((_, i) => !localCues.has(i) && needsCorrection(cues[i].text))));
       tBookWait = Date.now() - tNames;
       if (book) {
         const n = namesCountOf(book);
@@ -1480,13 +1502,13 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
 
     const changed = [];
     outTexts.forEach((t, i) => {
-      if (namesComplete && cache.has(i) && t !== cache.get(i)) {
+      if (!localCues.has(i) && namesComplete && cache.has(i) && t !== cache.get(i)) {
         cache.set(i, t);
         changed.push([i, t]);
       }
     });
     if (changed.length) saveTrackMap('line', lineCacheKey, changed);
-    outTexts = outTexts.map((t, i) => applyNameExclusions(cues[i].text, t, blocked));
+    outTexts = outTexts.map((t, i) => localCues.has(i) ? results[i] : applyNameExclusions(cues[i].text, t, blocked));
     if (Array.isArray(pins?.r) && pins.r.length) outTexts = outTexts.map((t, i) => (eligible[i] ? applyReplaceRules(t, pins.r) : t));
     
     if (Date.now() - tNames > 20000) console.log(`\u200F[مرحلة الأسماء ⏱ بطيئة] ${secsOf(Date.now() - tNames)} ثانية (انتظار القاموس ${secsOf(tBookWait)} + تصنيف ${secsOf(tCls)} + تطبيق وحفظ) | ${namesLoadedFromCache ? 'قاموس من الكاش' : 'قاموس جديد'}`);
@@ -1510,7 +1532,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       all: missing === toDo.length && fromCache === 0
     };
   }
-  return { texts: outTexts, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels: [...attemptedModels] };
+  return { texts: outTexts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels: [...attemptedModels] };
 }
 
 const epInfoOf = id => {
@@ -1538,22 +1560,24 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
     console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message} <- ${subUrl}`);
     return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true };
   }
-  const cues = extractCuesUniversal(originalText);
+  const cues = extractCuesUniversal(originalText, true);
   if (!cues.length) return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n", missing: 0, total: 0, failed: true };
   console.log(startLineOf('SRT', extraKeys, cues, keysArray, modelName));
-  const { texts: finalCorrections, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
+  const { texts: finalCorrections, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
   let srtOutput = '';
   let counter = 1;
   cues.forEach((c, idx) => {
     if (DRAWING_RE.test(c.text)) return;
     let text = String(finalCorrections[idx] || '').replace(/\\+[nN]/g, '\n');
-    if (!text || text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0) return;
+    const local = localCues.has(idx);
+    if (!text || (!local && text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0)) return;
     let sTime = c.start.replace('.', ','), eTime = c.end.replace('.', ',');
     if (sTime.length === 10) sTime = '0' + sTime;
     if (eTime.length === 10) eTime = '0' + eTime;
     if (sTime.split(',')[1].length === 2) sTime += '0';
     if (eTime.split(',')[1].length === 2) eTime += '0';
-    srtOutput += `${counter}\n${sTime} --> ${eTime}\n${text.trim()}\n\n`;
+    if (local && c.srtTiming) [sTime, eTime] = c.srtTiming;
+    srtOutput += `${counter}\n${sTime} --> ${eTime}\n${local ? text : text.trim()}\n\n`;
     counter++;
   });
   return { content: srtOutput, missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
@@ -1713,11 +1737,12 @@ function applyAssOffset(lines) {
   if (!moved.length) return fail(`الإزاحة أصلاً ${to} أو الستايل مو سفلي (PlayResY=${playResY})`);
   return Object.assign(info, { changed: true, styles: moved, to, playResY, usedFallback, share: grp.n / total });
 }
-function rebuildAss(parsed, texts) {
+function rebuildAss(parsed, texts, localCues) {
   const out = parsed.lines.slice();
   try { applyAssOffset(out); } catch (e) { console.log('[إزاحة ASS] تعذر: ' + (e && e.message)); }
   const drop = new Set();
   parsed.slots.forEach((lineIdx, k) => {
+    if (localCues.has(k)) return;
     if (DROP_DRAWINGS && DRAWING_RE.test(texts[k])) { drop.add(lineIdx); return; }
     const m = out[lineIdx].match(ASS_DLG_RE);
     out[lineIdx] = m[1] + addRlm(String(texts[k]).replace(/\r?\n/g, '\\N'));
@@ -1736,15 +1761,16 @@ async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, ta
   const cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
   if (!cues.length) return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.`, missing: 0, total: 0, failed: true };
   console.log(startLineOf('ASS', extraKeys, cues, keysArray, modelName) + (isRealAss ? '' : ' | المصدر SRT (حوّلته لـ ASS)'));
-  const { texts, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
+  const { texts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
   if (isRealAss) {
-    return { content: rebuildAss(parsed, texts) + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
+    return { content: rebuildAss(parsed, texts, localCues) + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
   }
   const assLines = [];
   cues.forEach((c, idx) => {
     const text = texts[idx];
-    if (!text || text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0) return;
-    assLines.push(`Dialogue: 0,${c.start},${c.end},Default,,0,0,0,,${addRlm(text.trim().replace(/\r?\n/g, '\\N'))}`);
+    const local = localCues.has(idx);
+    if (!text || (!local && text.replace(/<[^>]+>|\{[^}]+\}|-|"|”|“|'|\s/g, '').length === 0)) return;
+    assLines.push(`Dialogue: 0,${c.start},${c.end},Default,,0,0,0,,${local ? text : addRlm(text.trim().replace(/\r?\n/g, '\\N'))}`);
   });
   return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
