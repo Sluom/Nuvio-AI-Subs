@@ -1,6 +1,6 @@
 'use strict';
 const aiJobs = require('../core/ai-jobs');
-const { parseVideoName, packNames } = require('./video-names');
+const { parseVideoName, packNames, videoStemOf } = require('./video-names');
 const { trackStyle } = require('./tgnotify');
 const { fixStoredAssPunctuation } = require('../ai/corrector');
 
@@ -60,7 +60,12 @@ const packs = (() => {
     }).catch(() => {}).finally(() => { s.busy = false; expire(s); });
   }
 
-  const episodePrompt = '📥 اكتب اسم الفيديو مثل لوست 1-2.mkv حتى تستلم الترجمة بنفس الاسم، أو معرّف الحلقة مثل tt0306414:1:1';
+  const episodePrompt = [
+    '📥 أرسل واحد من هذني:',
+    '• معرّف الفيلم فقط، مثل tt0993846',
+    '• معرّف المسلسل مع الموسم والحلقة، مثل tt0306414:1:2',
+    '• اسم ملف الفيديو، مثل لوست 1-2.mkv، حتى تستلم الترجمة بنفس الاسم.'
+  ].join('\n');
 
   async function newSession(chat, mode) {
     const prev = sessions.get(chat);
@@ -141,16 +146,35 @@ const packs = (() => {
       run(s, () => s.mode === 'batch' ? batchMenu(s) : scope(s, s.scope));
       return true;
     }
-    if (s.mode === 'episode' && !s.video) {
-      const episode = H.parseRequest(text);
-      if (episode?.season && episode.episode) {
+    if (s.mode === 'episode' && !s.video?.episode) {
+      const target = H.parseRequest(text);
+      if (target && (target.season == null || (target.season && target.episode))) {
         s.input = false;
-        await H.onGetCmd(chat, episode.targetId);
+        if (target.season != null && !s.video) {
+          await H.onGetCmd(chat, target.targetId);
+        } else {
+          await H.onGetCmd(chat, target.targetId, s.video?.stem, async () => {
+            if (sessions.get(chat) !== s) return;
+            s.input = true;
+            expire(s);
+            await H.tg('sendMessage', { chat_id: chat,
+              text: 'هذا معرّف مسلسل. أرسل المعرّف مع الموسم والحلقة، مثل ' + target.imdb + ':1:2.' });
+          });
+        }
+        return true;
+      }
+      const movieIdPrompt = 'أرسل معرّف الفيلم مثل tt0993846 حتى أطابق اسم الترجمة مع الفيديو.';
+      if (s.video) {
+        await H.tg('sendMessage', { chat_id: chat, text: movieIdPrompt });
         return true;
       }
       s.video = parseVideoName(text);
       if (!s.video) {
-        await H.tg('sendMessage', { chat_id: chat, text: episodePrompt });
+        const stem = videoStemOf(text, true);
+        if (stem) {
+          s.video = { stem };
+          await menu(s, movieIdPrompt);
+        } else await H.tg('sendMessage', { chat_id: chat, text: episodePrompt });
         return true;
       }
       text = s.video.query;
@@ -594,7 +618,7 @@ const downloads = (() => {
     return (r.status === 200 && data && Array.isArray(data.subtitles)) ? data.subtitles : null;
   }
 
-  async function onGetCmd(chatId, arg, videoStem) {
+  async function onGetCmd(chatId, arg, videoStem, onSeriesId) {
     const send = (text, markup) => H.tg('sendMessage', { chat_id: chatId, text, reply_markup: markup, disable_web_page_preview: true });
     try {
       const rq = arg ? H.parseRequest(arg) : null;
@@ -608,10 +632,10 @@ const downloads = (() => {
             if (lq) ex = '/get ' + lq.imdb + (lq.season ? ' ' + lq.season + ' ' + lq.episode : '');
           } catch (e) {}
         }
-        await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'), { inline_keyboard: [[{ text: '📦 تحميل بكج مسلسل', callback_data: 'pk:start' }], [{ text: '📥 تحميل حلقات', callback_data: 'pk:episode' }]] });
+        await send([rtl(arg ? 'ما فهمت رقم العمل. اكتب الأمر هيج:' : 'اكتب /get ثم رقم العمل والموسم والحلقة، مثلاً:'), latin(ex)].join('\n'), { inline_keyboard: [[{ text: '📦 تحميل بكج مسلسل', callback_data: 'pk:start' }], [{ text: '📥 تحميل حلقات/أفلام', callback_data: 'pk:episode' }]] });
         return;
       }
-      if (!rq.season && await H.getMeta(rq.imdb)) return pack.start(chatId, rq.imdb);
+      if (!rq.season && await H.getMeta(rq.imdb)) return onSeriesId ? onSeriesId() : pack.start(chatId, rq.imdb);
       const library = require('../core/core').externalTracks;
       let ids = [rq.targetId];
       try { ids = await H.idsOf(rq.targetId); } catch {}

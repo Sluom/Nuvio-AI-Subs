@@ -3,10 +3,20 @@
 const digits = '0123456789٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹';
 const numeric = s => Number([...s].map(c => digits.indexOf(c) % 10).join(''));
 
-function parseVideoName(line) {
-  const stem = line.trim().replace(/\.(?:mkv|mp4|avi|mov|m4v|webm|ts|m2ts|wmv|mpg|mpeg)$/i, '');
+const VIDEO_EXT = /\.(?:mkv|mp4|avi|mov|m4v|webm|ts|m2ts|wmv|mpg|mpeg)$/i;
+
+function videoStemOf(line, requireExtension = false) {
+  const text = line.trim();
+  if (requireExtension && !VIDEO_EXT.test(text)) return null;
+  const stem = text.replace(VIDEO_EXT, '');
   if (!stem || /[\\/:*?"<>|\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(stem) ||
       stem.startsWith('.') || /[. ]$/.test(stem) || Buffer.byteLength(stem) > 245) return null;
+  return stem;
+}
+
+function parseVideoName(line) {
+  const stem = videoStemOf(line);
+  if (!stem) return null;
   const tokens = [...stem.matchAll(/(?<![\p{L}\p{N}])(s?)([0-9٠-٩۰-۹]{1,3})([ ._-]*e|x|-)([0-9٠-٩۰-۹]{1,4})(?![\p{L}\p{N}])/giu)];
   if (tokens.length !== 1) return null;
   const [m] = tokens;
@@ -39,4 +49,4 @@ function packNames(text, wanted) {
   return names;
 }
 
-module.exports = { parseVideoName, packNames };
+module.exports = { parseVideoName, packNames, videoStemOf };
