@@ -1993,6 +1993,24 @@ function applyReplaceRules(text, rules) {
   return out;
 }
 
+// /best receives an exact name span, rather than generating candidate splits.
+const evidenceFunctionWords = new Set(EXCLUDE_EXTRA_RAW.split(/\s+/).map(rawNorm));
+function acceptsNamePrefix(prefix, word, before, after) {
+  const bare = rawNorm(prefix);
+  if (!(PRE_OK.test(bare) || bare === 'أ') || !/^[وفبلكأ]/u.test(prefix)) return false;
+  const firstWord = word.split(/\s/u)[0];
+  const raw = rawNorm(word), key = bookKey(word);
+  if (evidenceFunctionWords.has(raw) || FUNC_RAW.has(raw) || NEVER.has(key) || TANWEEN_OR_END_SHADDA_YA.test(word)) return false;
+  if (needsSourceNameMark(word) && nameGuardAmbiguousContext(before, after, key)) return false;
+  const combined = prefix + firstWord;
+  if (standsAlone(bookKey(combined), combined) || evidenceFunctionWords.has(rawNorm(combined))) return false;
+  if (bare.length === 2) {
+    const inner = combined.slice(rawPrefixLength(prefix, 1));
+    if (standsAlone(bookKey(inner), inner) || evidenceFunctionWords.has(rawNorm(inner))) return false;
+  }
+  return true;
+}
+
 // Read-only name policy for the additive AI guard; ARA's book and source flags
 // retain their own author-mark policy, including its interrogative-alef rule.
 const AI_NAME_HARD = new Set(EXCLUDE_EXTRA_RAW.split(/\s+/).map(bookKey));
@@ -2037,7 +2055,7 @@ function nameGuardAmbiguousContext(before, after, key) {
 }
 
 module.exports = {
-  nameGuardForms, nameMarkSpans, nameGuardAmbiguousContext,
+  acceptsNamePrefix, nameGuardForms, nameMarkSpans, nameGuardAmbiguousContext,
   applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,

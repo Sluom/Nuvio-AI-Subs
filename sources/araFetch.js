@@ -1,3 +1,4 @@
+const { markProfile } = require('./mark-profile');
 const axios = require('axios');
 const crypto = require('crypto');
 const { getSubDL } = require('./subdl');
@@ -13,7 +14,7 @@ function forgetResults(imdbId, season, episode) {
     for (const key of [...resultCache.keys()]) if (key.startsWith(prefix)) resultCache.delete(key);
 }
 
-module.exports = { forgetResults, fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
+module.exports = { isHearingImpairedMeta, detectSdhInLines, forgetResults, fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
 
 const cleanPath = p => String(p || '').split('?')[0];
 
@@ -367,16 +368,35 @@ function computeReleaseTemplateInfo(item) {
     return { sortKey, sourceTier, groupKey, isSdh };
 }
 
+// Unknown measurements keep their original catalog positions.
+function preferMeasuredMarks(list, groupOf) {
+    const groups = new Map();
+    list.forEach((item, index) => {
+        const group = groupOf(item);
+        if (!group || !Number.isFinite(item._punct)) return;
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group).push(index);
+    });
+    const ordered = list.slice();
+    for (const positions of groups.values()) {
+        const candidates = positions.map(i => list[i]).sort((a, b) => b._punct - a._punct);
+        positions.forEach((index, i) => { ordered[index] = candidates[i]; });
+    }
+    return ordered;
+}
+
 function sortByConsistentTemplate(list) {
     if (!Array.isArray(list) || list.length <= 1) return list;
-    return list
-        .map((item, idx) => ({ item, idx, tpl: computeReleaseTemplateInfo(item) }))
-        .sort((a, b) => {
-            if (a.tpl.sortKey < b.tpl.sortKey) return -1;
-            if (a.tpl.sortKey > b.tpl.sortKey) return 1;
-            return a.idx - b.idx;
-        })
-        .map(x => x.item);
+    const templates = new Map(list.map(item => [item, computeReleaseTemplateInfo(item)]));
+    const ordered = list.slice().sort((a, b) => {
+        const left = templates.get(a).sortKey, right = templates.get(b).sortKey;
+        return left < right ? -1 : left > right ? 1 : 0;
+    });
+    if (!ordered.some(item => Number.isFinite(item._punct))) return ordered;
+    return preferMeasuredMarks(ordered, item => {
+        const { isSdh, sourceTier, groupKey } = templates.get(item);
+        return JSON.stringify([isSdh, !!item._badSpelling, sourceTier, groupKey]);
+    });
 }
 
 async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false, coverage = false) {
@@ -551,7 +571,7 @@ function isCleanArabicSrtText(text, cues) {
 function isCleanArabicAssText(text) {
     if (!text) return { ok: false, reason: 'empty' };
     const lines = String(text).split(/\r?\n/);
-    const dialogueParts = [];
+    const dialogueParts = [], marksLines = [];
     for (const line of lines) {
         if (!/^\s*Dialogue:/i.test(line)) continue;
         const parts = line.split(',');
@@ -560,7 +580,10 @@ function isCleanArabicAssText(text) {
             .replace(/\{[^}]*\}/g, ' ')
             .replace(/\\[nNh]/g, ' ')
             .trim();
-        if (cleaned) dialogueParts.push(cleaned);
+        if (cleaned) {
+            dialogueParts.push(cleaned);
+            if (!/karaoke|lyrics|song|opening|ending|^(?:op|ed)$/i.test(parts[3]?.trim()) && !/\\p[1-9]/i.test(rawDiag)) marksLines.push(cleaned);
+        }
     }
     if (dialogueParts.length < 8) {
         return { ok: false, reason: 'dialogues=' + dialogueParts.length };
@@ -579,7 +602,7 @@ function isCleanArabicAssText(text) {
     const sig = crypto.createHash('md5').update(normalizedForHash).digest('hex');
     const isSdhContent = detectSdhInLines(dialogueParts);
     const isBadSpelling = hasEgyptianSpelling(joined, 7);
-    return { ok: true, sig, isSdhContent, isBadSpelling };
+    return { ok: true, sig, isSdhContent, isBadSpelling, marks: markProfile(marksLines) };
 }
 
 function detectAssContent(text, item) {
@@ -622,7 +645,7 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
             }
             cacheBoth(text);
             const finalSdh = metaSdh || assCheck.isSdhContent;
-            return { ...s, format: 'ass', _sig: assCheck.sig, _verified: true, _isSdh: finalSdh, hearingImpaired: finalSdh, _badSpelling: assCheck.isBadSpelling };
+            return { ...s, format: 'ass', _sig: assCheck.sig, _punct: assCheck.marks.preference, _sdhMeta: metaSdh, _verified: true, _isSdh: finalSdh, hearingImpaired: finalSdh, _badSpelling: assCheck.isBadSpelling };
         }
 
         const cues = extractCuesUniversal(text);
@@ -636,8 +659,8 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
             .digest('hex');
         cacheBoth(text);
         const finalSdh = metaSdh || check.isSdhContent;
-        const punct = (check.cuesText.match(/["\u201C\u201D\u00AB\u00BB()]/g) || []).length;
-        return { ...s, format: 'srt', _sig: sig, _punct: punct, _verified: true, _isSdh: finalSdh, hearingImpaired: finalSdh, _badSpelling: check.isBadSpelling };
+        const punct = markProfile(cues.map(c => c.text)).preference;
+        return { ...s, format: 'srt', _sig: sig, _punct: punct, _sdhMeta: metaSdh, _verified: true, _isSdh: finalSdh, hearingImpaired: finalSdh, _badSpelling: check.isBadSpelling };
     } catch {
         return null;
     } finally {
@@ -785,7 +808,9 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'ass' && !v._bad)
         );
 
-        for (const v of siteVerifiedAss) {
+        const preferredCopies = preferMeasuredMarks(siteVerifiedAss, item => item._sig &&
+            JSON.stringify([item._sig, !!item._isSdh, !!item._badSpelling]));
+        for (const v of preferredCopies) {
             const u = cleanPath(v.url);
             if (seenUrls.has(u)) continue;
             seenUrls.add(u);
@@ -822,7 +847,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             if (!v._sig) continue;
             const key = srtGroupKey(v);
             const cur = bestBySig.get(key);
-            if (!cur || (v._punct || 0) > (cur._punct || 0)) bestBySig.set(key, v);
+            if (!cur || Number.isFinite(cur._punct) && v._punct > cur._punct && !!v._isSdh <= !!cur._isSdh && !!v._badSpelling <= !!cur._badSpelling) bestBySig.set(key, v);
         }
     }
 
@@ -1143,7 +1168,9 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
     await job.windowPromise;
 
-    const snapshot = job.verified.slice();
+    const snapshot = preview
+        ? job.verified.map(item => ({ ...item, _sig: cleanPath(item.url) }))
+        : job.verified.slice();
     const value = buildFinalArabicLists({
         legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre,
         verifiedZipItems: snapshot,

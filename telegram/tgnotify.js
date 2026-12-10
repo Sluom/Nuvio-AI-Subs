@@ -1538,7 +1538,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   }
 
   async function bestShowResults(session) {
-    const pages = [{ lines: [...session.head, ''], rows: [] }];
+    const pages = [{ lines: [...session.head, rtl('مدة الفحص '+session.duration+' ثانية'+(session.timedOut?' · انتهت المهلة':'')), ''], rows: [] }];
     let page = pages[0];
     const append = (lines, rows = []) => {
       if (page.lines.join('\n').length + lines.join('\n').length > 3650) {
@@ -1554,15 +1554,12 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       const winner = group.entries.find(r => r.track.track === group.winner && !r.duplicateOf);
       if (winner) {
         append([rtl((session.type === 'movie' ? 'أفضل ترجمة للفيلم: ' : 'أفضل ترجمة للحلقة بين التراكات المفحوصة: ') + ext + ' ' + winner.track.track + (winner.reason ? ' · ' + winner.reason : ''))]);
-        if (session.type === 'series') {
-          const distant = winner.remote;
-          const status = distant?.verdict === 'changed' && !distant.dub ? 'لا أوصي بتثبيت المصدر حالياً؛ ظهر اختلاف بالمعنى' :
-            distant?.verdict === 'kept' && winner.reference && !winner.dub && !distant.dub ? 'أرشّح تثبيت نفس الحزمة؛ حافظت على المعنى بالعينة' : 'التثبيت غير محسوم';
-          append([rtl(status + (winner.farEpisode ? ' · الحلقة المفحوصة ' + winner.farEpisode : ' · ما تحقق دليل من حلقة ثانية'))]);
-        }
       } else {
         append([rtl(ext + (group.compared === 1 ? ' · تراك فريد واحد متاح' : ' · ما انحسم ترشيح الحلقة'))]);
-        if (session.type === 'series') append([rtl('التثبيت غير محسوم')]);
+      }
+      if (session.type === 'series') {
+        const pin = group.entries.find(r=>r.track.track===group.pinWinner);
+        append([rtl(pin ? 'مرشّح التثبيت بين الحزم المفحوصة: ' + ext + ' ' + pin.track.track + ' · متوسط مشترك ' + pin.average + ' · مدى الدرجات ' + pin.range : 'ترشيح التثبيت غير محسوم')]);
       }
       for (const [index, result] of group.entries.entries()) {
         const lines = index === 0 ? [rtl(ext + ' — نتائج الفحص')] : [];
@@ -1573,10 +1570,27 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         if (score != null && !duplicateOf) lines.push(rtl(reference ? 'المعنى مفحوص مقابل مرجع ' + latin(reference) + (result.dub ? ' · ترجمة دبلجة، الدليل أضعف' : '') : 'دون تقييم دقة المعنى'));
         if (duplicateOf) lines.push(rtl('مطابق لمحتوى تراك ' + duplicateOf));
         if (track.name) lines.push(rtl('اسم الرفع: ') + latin(track.name));
+        const uploader = typeof track.uploader === 'string' ? track.uploader : track.uploader?.username || track.uploader?.userName;
+        if (typeof uploader === 'string' && uploader.trim()) lines.push(rtl('الرافع: ') + latin(uploader.trim().slice(0,80)));
         const pack = srcpins.packOf(track.url);
         if (pack) lines.push(rtl('معرّف الملف أو البكج: ') + latin(pack));
-        if (result.farEpisode && !duplicateOf) lines.push(rtl('المشهد البعيد · حلقة '+result.farEpisode+' · '+(result.remote?.verdict === 'kept' ? 'حافظ على المعنى' : result.remote?.verdict === 'changed' ? 'تغيّر المعنى' : 'غير واضح')));
-        if (!duplicateOf && (result.witnesses?.length || result.remote)) {
+        const pct = v => Number.isFinite(v) ? Math.round(v*10)/10 : '—';
+        if (!failed) {
+          lines.push(rtl('الأساسية ' + pct(result.base) + ' · النهائية ' + pct(score) + ' · إملاء مصري ' + (result.spellingPenalty ? '−40' : 'لم يتجاوز الحد') + ' · SDH ' + (result.sdhPenalty ? '−40' : 'دليل غير كافٍ')));
+          lines.push(rtl('المعنى ' + pct(result.accuracy) + ' · اللغة ' + pct(result.language) + ' · تغطية الحوار ' + pct(result.coverage) + ' · القراءة ' + pct(result.reading) + ' · الترقيم ' + pct(result.punctuation)));
+          const names=result.nameEvidence;
+          if (names) {
+            const n=names.counts;
+            const coverage = (marked,total,rate) => total ? marked+'/'+total+' ('+pct(rate)+'٪)' : 'بلا شواهد';
+            lines.push(rtl('أشخاص '+coverage(n.markedPerson,n.person,names.rates.person)+' · كيانات '+coverage(n.markedEntity,n.entity,names.rates.entity)));
+            lines.push(rtl('سلامة مواضع العلامات '+pct(names.rates.precision)+' · صحة نوعها '+pct(names.rates.type)+(names.limited?' · شواهد الأسماء محدودة':'')));
+          }
+          if(session.type==='series') {
+            lines.push(rtl('الحلقات المقروءة: '+(1+result.additional.length)+' · '+(result.additional.length ? result.additional.map(a=>a.episodeId.split(':').slice(1).join('×')+' '+pct(a.score)+'/100 ('+(a.identity==='owner'?'نفس الرافع والإصدار':'نفس الحزمة')+'، إملاء −'+a.spellingPenalty+'، SDH −'+a.sdhPenalty+')').join(' · ') : 'ثبات المصدر غير متحقق')));
+            if(result.observedAverage!=null) lines.push(rtl('متوسط الحلقات المفحوصة '+result.observedAverage+' · مدى الدرجات '+result.observedRange));
+          }
+        }
+        if (result.witnesses?.length || result.nameEvidence?.witnesses.length || result.additional?.length) {
           rows.push([{text:'🔍 اعرض الشاهد · '+ext+' '+track.track, style: trackStyle(ext), callback_data:'bw:'+session.token+':'+result.id}]);
         }
         if (reason && !duplicateOf) lines.push(rtl(reason.slice(0, 100)));
@@ -1737,7 +1751,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
     if (op === 'br' && session.stage === 'ready') {
       session.stage = 'running';
       session.at = Date.now();
-      session.bestDeadline = Date.now() + 86500;
+      session.bestDeadline = Date.now() + search.BEST_DURATION_MS;
       void runBest(session);
       await answerCb(cq, 'بدأ الفحص');
       return;
@@ -1772,9 +1786,18 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       if (!r) return answerCb(cq, 'الخيار غير متاح');
       await answerCb(cq);
       const describe = w => (w.verdict === 'changed' ? 'تغيّر المعنى' : 'حافظ على المعنى') + ' · ' + w.language + '\n' + w.text;
-      const parts = (r.witnesses || []).map(w => 'الحلقة المطلوبة · ' + describe(w));
-      if (r.remote) parts.push('حلقة ' + r.farEpisode + ' · ' + describe(r.remote));
-      return editMsg(session.msg, ['شاهد المقارنة · ' + r.id, ...parts].join('\n\n'), {inline_keyboard:[[{text:'رجوع للنتائج',callback_data:'bv:'+session.token+':'+session.page}]]});
+      const parts = [];
+      for (const episode of [r,...(r.additional||[])]) {
+        parts.push('الحلقة '+(episode.episodeId || session.targetId));
+        const marks=episode.markStats;
+        if (marks) parts.push('مؤشرات الملف: '+marks.quotes+' زوج تنصيص، '+marks.parens+' زوج أقواس، '+marks.unmatched+' علامات بلا زوج. صيغ متقاربة بالكتابة: '+marks.variantGroups+'.');
+        if (Number.isFinite(episode.base)) parts.push('الأساسية '+episode.base+' · النهائية '+episode.score+' · اللغة '+episode.language+' · تغطية الحوار '+episode.coverage+' · القراءة '+episode.reading+' · الترقيم '+(episode.punctuation??'—')+' · المعنى '+(episode.accuracy??'—'));
+        for (const w of (episode.witnesses||[]).slice(0,2)) parts.push(describe(w));
+        for (const w of (episode.nameEvidence?.witnesses||[]).slice(0,6)) {
+          parts.push('مشهد '+(w.scene+1)+' · مقطع '+w.line+' · '+w.word+' · '+({person:'شخص',entity:'كيان',ordinary:'كلمة عادية'})[w.kind]+' · '+({none:'بلا علامة',quote:'تنصيص',paren:'تقويس'})[w.mark]);
+        }
+      }
+      return editMsg(session.msg, ['شاهد المقارنة · ' + r.id, ...parts].join('\n').slice(0,3850), {inline_keyboard:[[{text:'رجوع للنتائج',callback_data:'bv:'+session.token+':'+session.page}]]});
     }
     if (op === 'bv' && !session.confirm && /^\d{1,2}$/.test(arg) && Number(arg) < session.pages) {
       session.page = Number(arg);

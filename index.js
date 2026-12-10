@@ -1665,6 +1665,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
+                    ...(preview ? { sdhMeta: corrSrtList[i]._sdhMeta ?? corrSrtList[i].hearingImpaired === true, uploader: corrSrtList[i].uploader } : {}),
                     rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source,
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
@@ -1681,6 +1682,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
+                    ...(preview ? { sdhMeta: corrAssList[i]._sdhMeta ?? corrAssList[i].hearingImpaired === true, uploader: corrAssList[i].uploader } : {}),
                     rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source,
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
@@ -1707,7 +1709,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const items = verified.filter(item => item.ext === ext);
                 const rest = pins.length ? pools[ext].map(aiPinItem).filter(item => !pins.some(pin => aiPins.matches(pin, item))) : [];
                 const { placed } = aiPins.applyPins([...items, ...rest], pins, ext);
-                const tracks = !hasArabic && pools[ext].length
+                const tracks = !preview && !hasArabic && pools[ext].length
                     ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext]) : [];
                 const urls = new Set(tracks.filter(Boolean).map(item => item.url));
                 const available = placed.filter(p => urls.has(p.item.url));
