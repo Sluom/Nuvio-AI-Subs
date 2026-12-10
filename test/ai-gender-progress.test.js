@@ -103,7 +103,9 @@ test('resuming a partial gender run after reloading modules does not replay fail
 });
 
 test('in-flight analysis persists completed slice before the next API request ends and survives a simulated Deploy', async () => {
-  const db = fakeDB(), cues = fixture(270), key = 'gender-active-deploy';
+  // Keep the fixture long enough for two annotation slices (including the merged tail).
+  const db = fakeDB(), cues = fixture(700), key = 'gender-active-deploy';
+  const last = cues.length - 1;
   const blocked = waitFor(), entered = waitFor();
   let rosterCalls = 0;
   const h = harness(cues, db, key, async ({prompt}) => {
@@ -119,9 +121,9 @@ test('in-flight analysis persists completed slice before the next API request en
   try {
     assert.equal(db.docs.get('gender-progress:'+key).phase,'started');
     assert.equal(db.maps.get('annot:'+key).get(0),'MF');
-    assert.equal(db.maps.get('annot:'+key).has(269),false);
+    assert.equal(db.maps.get('annot:'+key).has(last),false);
     const replacement = harness(cues,db,key,()=>assert.fail('replacement instance must not replay gender'));
-    const r = await replacement.analyze(reloaded(),[0,269]);
+    const r = await replacement.analyze(reloaded(),[0,last]);
     assert.equal(r.toDo[0].g,'MF');
     assert.equal(r.toDo[1].g,undefined);
     assert.equal(replacement.calls.length,0);

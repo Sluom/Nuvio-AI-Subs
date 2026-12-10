@@ -527,7 +527,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (lastR.namesComplete === false && translationCache[cacheKey]?.complete === false) {
                     translationCache[cacheKey].retryAfter = Date.now() + ROUND_PAUSE_MS;
                 }
-                if (isAiLabel && curExtra.managedAi && bothModelsFailed(lastR, attemptedModels)) {
+                if (isAiLabel && bothModelsFailed(lastR, attemptedModels)) {
                     notify.modelEvent({ kind: 'both-failed', label, trackNum: aiDoc?.n || trackNum, targetId,
                         model: roundPlan[0].model, other: AI_MODELS.find(m => m !== roundPlan[0].model), models: AI_MODELS });
                 }

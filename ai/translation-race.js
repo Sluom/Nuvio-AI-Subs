@@ -9,8 +9,8 @@ function selectAiModel(enabled, original, selected, batch) {
   return supported(chosen) ? { model: chosen } : { model: AI_MODELS[0], unsupported: chosen };
 }
 
-// Only this coordinator returns data to the owner of the line cache.
-async function raceTranslation(items, primary, recover, onHedge = () => {}) {
+// Only this coordinator passes accepted race results to the line-cache owner.
+async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}) {
   const other = alternate(primary);
   if (!other) return recover(items, primary, {});
   const controllers = [new AbortController(), new AbortController()];
@@ -18,10 +18,13 @@ async function raceTranslation(items, primary, recover, onHedge = () => {}) {
   const collected = new Map();
   let failures = 0, hedge = null, lastModel = null;
   const accept = (delta, model) => {
+    const fresh = new Map();
     for (const [id, text] of delta) if (wanted.has(id) && text && !collected.has(id)) {
       collected.set(id, text);
+      fresh.set(id, text);
       lastModel = model;
     }
+    if (fresh.size) onAccept(fresh, model);
   };
   const run = async (batch, model, idx, onFailure) => {
     if (!batch.length || controllers[idx].signal.aborted) return;

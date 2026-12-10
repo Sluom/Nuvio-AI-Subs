@@ -103,7 +103,7 @@ test('the real AI SRT handler rescues missing lines after ten seconds and reuses
   const real = require('../ai/ai');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [], writes = [];
-  let rescue = false, guardRequests = 0;
+  let guardRequests = 0;
   t.mock.method(db, 'loadMap', async () => new Map([[0, 'سطر مخزّن']]));
   t.mock.method(db, 'saveMap', async (ns, key, rows) => { writes.push({ ns, key, rows }); return true; });
   t.mock.method(axios, 'post', async (url, payload) => {
@@ -113,19 +113,18 @@ test('the real AI SRT handler rescues missing lines after ten seconds and reuses
     const items = JSON.parse(prompt.slice(prompt.lastIndexOf('Content to translate:\n') + 'Content to translate:\n'.length));
     calls.push([model, items.map(it => it.id)]);
     if (model === A && items[0].id === 1) return tr([{ id: 1, text: 'السطر الثاني' }]);
-    if (model === A || !rescue) return tr([]);
+    if (model === A) return tr([]);
     return tr(items.map(it => ({ id: it.id, text: 'إنقاذ ناجح' })));
   });
   const preloadedText = ['אחד','שתיים','שלוש'].map((text,i) => (i+1) + '\n00:00:0' + (i+1) + ',000 --> 00:00:0' + (i+2) + ',000\n' + text).join('\n\n');
   const pending = real.handleTranslationSrtDetailed(source, ['fixture-ai-rescue'], A, null, null, null, { preloadedText, srcLang: 'he', managedAi: true });
   await new Promise(setImmediate);
   assert.ok(calls.length >= 2);
-  assert.ok(calls.some(c => c[0] === B), 'the hedge was actually attempted');
+  assert.ok(calls.every(c => c[0] === A), 'malformed replies alone do not start a hedge; only the rescue uses B here');
   const beforeRescue = calls.length;
   t.mock.timers.tick(9999);
   await new Promise(setImmediate);
   assert.equal(calls.length, beforeRescue);
-  rescue = true;
   t.mock.timers.tick(1);
   const result = await pending;
   assert.equal(result.missing, 0);
