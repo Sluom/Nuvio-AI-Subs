@@ -33,6 +33,12 @@ const CORRECTOR_CHUNK = 120;
 const CORRECTOR_MAX_WORKERS = 16;
 const CORRECTOR_LAUNCH_GROUP = 8;
 const CORRECTOR_LAUNCH_DELAY_MS = 3000;
+const LONG_TRACK_THRESHOLD = 1600;
+const LONG_TRACK_CHUNK = 400;
+const LONG_TRACK_LAUNCH_DELAY_MS = 5000;
+const LONG_TRACK_MISSING_CHUNK = 100;
+const LONG_TRACK_MISSING_WAIT_MS = 5000;
+const GEMINI_CORRECTION_ATTEMPTS = 4;
 const CORRECTOR_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_WAIT_MS = 10000;
 const HEDGE_AFTER_FAILS = 2;
@@ -780,7 +786,8 @@ ${JSON.stringify(items)}`;
     }
     return { status: 'api_exhausted', map: new Map() };
   }
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const attempts = hook?.attemptLimit ?? GEMINI_CORRECTION_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (hook && hook.cancelled) return { status: 'cancelled', map: new Map() };
     let activeKey = hook?.firstKey;
     if (hook) hook.firstKey = null;
@@ -835,7 +842,7 @@ ${JSON.stringify(items)}`;
       console.log(`[تبريد طارئ - مصحح] (${shortModel(cleanModel)}) ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       try { require('../telegram/tgnotify').notify.apiError(status, shortModel(cleanModel)); } catch (e) {}
       if (hook && hook.onFail) hook.onFail();
-      if (attempt < 3) await delay(2000 + (Math.random() * 2000));
+      if (attempt + 1 < attempts) await delay(2000 + (Math.random() * 2000));
     }
   }
   return { status: 'api_exhausted', map: new Map() };
@@ -925,6 +932,179 @@ function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attem
       .then(m => { priMap = m; check(); });
   });
 }
+// A long phase uses the same Gemini request parser, cooldowns and alternate
+// model. Corrections and follow-ups share slots; a line has one owner at a time.
+async function runLongCorrection(items, keysArray, model, hedge, { context, accept, attempted, notifyCtx }) {
+  model = normalizeGeminiModelId(model || 'gemini-3.1-flash-lite');
+  const live = [...new Set(keysArray)].filter(k => !deadKeys.has(k));
+  if (!items.length || !live.length) return;
+  const now = Date.now();
+  const ready = live.filter(k => (keyCooldowns.get(k) || 0) <= now);
+  const cooling = live.filter(k => !ready.includes(k))
+    .sort((a, b) => keyCooldowns.get(a) - keyCooldowns.get(b));
+  const anchor = ready.length ? await acquireKey(ready, 0) : null;
+  const offset = Math.max(0, ready.indexOf(anchor));
+  const keys = [...ready.slice(offset), ...ready.slice(0, offset), ...cooling];
+  const firstLimit = Math.min(CORRECTOR_LAUNCH_GROUP, keys.length);
+  const secondLimit = Math.min(CORRECTOR_MAX_WORKERS - firstLimit, keys.length - firstLimit);
+  const pools = secondLimit ? [keys.slice(0, firstLimit), keys.slice(firstLimit, firstLimit + secondLimit)] : [keys, []];
+  if (secondLimit) keys.slice(firstLimit + secondLimit).forEach((k, i) => pools[i % 2].push(k));
+  const running = [0, 0], limits = [firstLimit, secondLimit];
+  const started = [false, false];
+  const leases = new Set(), waiters = new Set();
+  let secondOpen = !secondLimit;
+  const wakeKeys = () => { for (const wake of waiters) wake(); };
+  async function lease(pool) {
+    while (true) {
+      const candidates = (secondOpen ? keys : pool).filter(k => !deadKeys.has(k));
+      if (!candidates.length) return null;
+      const free = candidates.filter(k => !leases.has(k));
+      const now = Date.now();
+      const ready = free.filter(k => (keyCooldowns.get(k) || 0) <= now);
+      if (ready.length) {
+        const local = ready.filter(k => pool.includes(k));
+        const key = await acquireKey(local.length ? local : ready, 0);
+        if (!key || leases.has(key) || deadKeys.has(key) || (keyCooldowns.get(key) || 0) > Date.now()) continue;
+        leases.add(key);
+        return key;
+      }
+      const wait = Math.min(...free.map(k => (keyCooldowns.get(k) || 0) - now));
+      if (wait <= 0) continue;
+      await new Promise(resolve => {
+        let timer;
+        const wake = () => { clearTimeout(timer); waiters.delete(wake); resolve(); };
+        waiters.add(wake);
+        if (Number.isFinite(wait)) timer = setTimeout(wake, wait);
+      });
+    }
+  }
+  async function request(batch, pool) {
+    let activeModel = model, failures = 0;
+    const ctx = context(batch);
+    for (let attempt = 0; attempt < GEMINI_CORRECTION_ATTEMPTS; attempt++) {
+      const key = await lease(pool);
+      if (!key) return { status: 'no_keys' };
+      let reply;
+      try {
+        reply = await correctChunkStrict(batch, [key], activeModel, ctx, {
+          attempted, firstKey: key, attemptLimit: 1, onFail: () => { failures++; }
+        });
+      } finally {
+        leases.delete(key);
+        wakeKeys();
+      }
+      if (reply.status !== 'api_exhausted') return { ...reply, model: activeModel };
+      // The fast path used to race two models with identical IDs. On long
+      // tracks transfer ownership after the same choke threshold, never race.
+      if (hedge && activeModel === model && failures === HEDGE_AFTER_FAILS) {
+        activeModel = fallbackModelOf(model);
+        console.log(`[Corrector long] sequential fallback ${shortModel(model)} -> ${shortModel(activeModel)} | ${batch.length} lines`);
+        notifyModel({ ...notifyCtx, kind: 'choke', model: shortModel(model), other: shortModel(activeModel), fails: HEDGE_AFTER_FAILS });
+      }
+      if (attempt + 1 < GEMINI_CORRECTION_ATTEMPTS && !deadKeys.has(key)) await delay(2000 + Math.random() * 2000);
+    }
+    return { status: 'api_exhausted' };
+  }
+
+  const primary = [];
+  for (let i = 0; i < items.length; i += LONG_TRACK_CHUNK) primary.push(items.slice(i, i + LONG_TRACK_CHUNK));
+  let primaryLeft = primary.length;
+  const waiting = new Map(), queued = [], retries = new Map();
+  let idleTimer, waveTimer;
+  return new Promise(resolve => {
+    const enqueue = (reason, count) => {
+      const batch = [...waiting.values()].slice(0, count);
+      if (!batch.length) return;
+      for (const it of batch) waiting.delete(it.id);
+      queued.push({ batch: batch.sort((a, b) => a.id - b.id), reason });
+    };
+    const flush = reason => {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      while (waiting.size) enqueue(reason, LONG_TRACK_MISSING_CHUNK);
+    };
+    const defer = batch => {
+      for (const it of batch) {
+        const count = retries.get(it.id) || 0;
+        if (count < MAX_MISSING_RETRIES) {
+          retries.set(it.id, count + 1);
+          waiting.set(it.id, it);
+        }
+      }
+      if (!waiting.size) return;
+      console.log(`[Corrector long] missing buffered: ${waiting.size} lines`);
+      while (waiting.size >= LONG_TRACK_MISSING_CHUNK) enqueue('threshold', LONG_TRACK_MISSING_CHUNK);
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      if (!primaryLeft) flush('primary-finished');
+      else if (waiting.size) idleTimer = setTimeout(() => { flush('idle-timeout'); pump(); }, LONG_TRACK_MISSING_WAIT_MS);
+      pump();
+    };
+    async function run(batch, pool) {
+      const reply = await request(batch, pool);
+      if (reply.status === 'no_keys' || reply.status === 'api_exhausted') {
+        console.log(`[Corrector long] defer to rescue: ${reply.status} | ${batch.length} lines`);
+        return;
+      }
+      if ((reply.status === 'bad_ids' || reply.status === 'bad_format' ||
+          (reply.status === 'ok' && !reply.map.size)) && batch.length > 1) {
+        const mid = Math.ceil(batch.length / 2);
+        console.log(`[Corrector long] split malformed reply | ${batch.length} lines`);
+        await run(batch.slice(0, mid), pool);
+        await run(batch.slice(mid), pool);
+        return;
+      }
+      const pending = [];
+      for (const it of batch) {
+        const text = reply.map?.get(it.id);
+        if (text) accept.line(it.id, text, reply.model);
+        else pending.push(it);
+      }
+      accept.save();
+      if (reply.model && reply.model !== model && !pending.length)
+        notifyModel({ ...notifyCtx, kind: 'fallback-won', model: shortModel(reply.model), other: shortModel(model) });
+      if (pending.length) defer(pending);
+    }
+    function pump() {
+      if (!aliveKeyCount(keys)) {
+        primaryLeft -= primary.length;
+        primary.length = queued.length = 0;
+        waiting.clear();
+      }
+      for (let wave = 0; wave < (secondOpen ? 2 : 1); wave++) {
+        if (!aliveKeyCount(pools[wave]) && !(secondOpen && aliveKeyCount(keys))) continue;
+        while (running[wave] < limits[wave] && (queued.length || primary.length)) {
+          const isPrimary = !queued.length;
+          const job = isPrimary ? { batch: primary.shift() } : queued.shift();
+          const { batch } = job;
+          if (!isPrimary) console.log(`[Corrector long] missing launch: ${job.reason} | ${batch.length} lines`);
+          if (!started[wave]) {
+            started[wave] = true;
+            console.log(`[Corrector long] wave ${wave + 1}/${secondLimit ? 2 : 1} | up to ${limits[wave]} workers | ${LONG_TRACK_CHUNK} lines per base batch`);
+          }
+          running[wave]++;
+          void run(batch, pools[wave]).catch(e => {
+            console.log(`[مصحح] خطأ بمهمة (${shortModel(model)}): ${e && e.message}`);
+          }).finally(() => {
+            running[wave]--;
+            if (isPrimary && !--primaryLeft) flush('primary-finished');
+            pump();
+          });
+        }
+      }
+      if (running[0] || running[1] || primary.length || queued.length || waiting.size) return;
+      clearTimeout(waveTimer);
+      clearTimeout(idleTimer);
+      resolve();
+    }
+    if (secondLimit) waveTimer = setTimeout(() => {
+      secondOpen = true;
+      wakeKeys();
+      pump();
+    }, LONG_TRACK_LAUNCH_DELAY_MS);
+    pump();
+  });
+}
 const NAMES_PARALLEL = true;
 const secsOf = ms => (ms / 1000).toFixed(1);
 const namesCountOf = book => { try { const m = /\] (\d+):/.exec(describeBook(book) || ''); return m ? Number(m[1]) : null; } catch (e) { return null; } };
@@ -944,7 +1124,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     if (oldFile) console.log('\u200F[مصحح 🔃] ملف معكوس: أقلب مكان الثلاث نقاط (...)');
     cues = cues.map(c => ({ ...c, text: flipEllipsisText(c.text) }));
   }
-  const CHUNK = modelChunk(modelName);
   const namesModel = opts.namesModel || modelName;
   const cacheVersion = 'ARB2';
   const seriesTid = String(cacheKey).split('|')[0];
@@ -1013,6 +1192,11 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     toDo.push(item);
   });
   
+  const long = toDo.length > LONG_TRACK_THRESHOLD &&
+    /^gemini(?:-|$)/i.test(normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite'));
+  const CHUNK = long ? LONG_TRACK_CHUNK : modelChunk(modelName);
+  if (long) console.log(`[Corrector long] enabled | pending=${toDo.length} | base chunk=${LONG_TRACK_CHUNK}`);
+
   if (fromCache > 0) console.log(`\u200F[كاش الأسطر] ${fromCache} جاهز ⟵ أصحح الباقي (${toDo.length})`);
   
   const namesDeps = {
@@ -1157,8 +1341,26 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
   };
   
+  const runCorrection = (items, activeModel, hedge = false) => long
+    ? runLongCorrection(items, keysArray, activeModel, hedge, {
+      attempted: attemptedModels, notifyCtx: opts.notifyCtx,
+      context: batch => {
+        const ctx = buildChunkContext(cues, batch);
+        return { before: ctx.before.map(prepareForModel).filter(Boolean), after: ctx.after.map(prepareForModel).filter(Boolean) };
+      },
+      accept: {
+        line(id, text, sentModel) {
+          if (results[id] != null) return;
+          applyLine(id, text);
+          lastModel = sentModel || activeModel;
+        },
+        save: persistDirty
+      }
+    })
+    : runBatchWithModel(items, activeModel, hedge);
+
   if (toDo.length > 0) {
-    await runBatchWithModel(toDo, modelName, true);
+    await runCorrection(toDo, modelName, true);
   }
   
   let unprocessed = toDo.filter(it => results[it.id] == null);
@@ -1168,7 +1370,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     console.log(`\u200F[إنقاذ تلقائي 🚑] بقى ${unprocessed.length} سطر باختناق (${shortModel(primaryClean)}) ⟵ أنتظر ${FALLBACK_WAIT_MS / 1000} ث وأحوّل إلى (${shortModel(fallbackModel)})`);
     notifyModel({ ...opts.notifyCtx, kind: 'rescue', model: shortModel(primaryClean), other: shortModel(fallbackModel) });
     await delay(FALLBACK_WAIT_MS);
-    await runBatchWithModel(unprocessed, fallbackModel);
+    await runCorrection(unprocessed, fallbackModel);
     unprocessed = toDo.filter(it => results[it.id] == null);
     if (unprocessed.length > 0 && attemptedModels.has(normalizeGeminiModelId(primaryClean)) && attemptedModels.has(fallbackModel)) notifyModel({ ...opts.notifyCtx, kind: 'both-failed', model: shortModel(primaryClean), other: shortModel(fallbackModel) });
   }
