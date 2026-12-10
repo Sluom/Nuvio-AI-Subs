@@ -549,8 +549,6 @@ function makeBook(map) {
           if (fl[index] > 0 && !fl.rawAlef?.has(index)) return all;
         }
       }
-      if (p != null && matches.every(m => m.e.kind === 'person' && NO_BARE.has(m.key) &&
-          !ALWAYS_AMBIG.has(m.key) && !m.e.pinned)) return all;
       if (q != null && toks.length > 1 && !matches.some(m => m.a === 1 && m.b === probe.length - 1)) {
         // A quoted short utterance is not a bag of independent one-word names.
         const start = [...masked.slice(0, pos).matchAll(TOKEN_RE)].length;
@@ -1081,6 +1079,22 @@ const FALLBACK_NO_BARE = new Set(
   'الله الرب على إلى الى حتى متى لدى سوى عدا سعيد نور امل حياة سلام جميل غالي عزيز حبيب كريم صالح رحمة خير فرح ورد'
     .split(/\s+/).map(nameKey));
 const HARD = new Set(EXCLUDE_RAW.split(/\s+/).filter(Boolean).map(nameKey));
+// The original translator-mark policy (30e0e2c) uses these initial list
+// entries. Expansions guard bare occurrences; they do not veto classification
+// of an explicitly marked occurrence.
+const SOURCE_MARK_HARD = new Set([
+  ...ALWAYS_AMBIG_RAW.split(/\s+/).slice(0, 27),
+  ...EXCLUDE_EXTRA_RAW.split(/\s+/).slice(0, 37),
+  ...NEVER_STRONG_RAW.split(/\s+/)
+].map(nameKey));
+function sourceWordMark(flag, key, kind) {
+  const excl = SOURCE_MARK_HARD.has(key);
+  if (!excl && key.length >= NAME_MIN_LEN) {
+    if (kind === 'person') return 'q';
+    if (kind === 'entity') return 'p';
+  }
+  return flag === 1 || excl || kind === 'person' ? 'q' : 'p';
+}
 function collectNameCandidates(texts, eligible, max = 300, book = null) {
   const seen = new Map();
   texts.forEach((t, i) => {
@@ -1404,6 +1418,52 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     const n = maddaSplit(original);
     return n >= 0 && rawNorm(original).slice(n) === rawNorm(dst.words[q.first].raw);
   };
+  // This is a boundary repair, not another vote for the author's marks.
+  // Ask the existing name pass about a missing mark on the locally aligned
+  // phrase. The old pass leaves unclassified multi-word spans alone.
+  let authoredFlags;
+  const authoredMarks = (p, q = null) => {
+    const nested = src.pairs.some(other => other !== p &&
+      (other.open < p.open && p.close < other.close || p.open < other.open && other.close < p.close));
+    const words = src.words.slice(p.first, p.last + 1);
+    const writable = !nested && words.length <= 3 && words.every(w => ONE_WORD.test(w.raw)) &&
+      words.every((w, i) => !i || /^ +$/.test(src.visible.slice(words[i - 1].end, w.start)));
+    const phrase = words.map(w => w.raw).join(' ');
+    const parenthesized = p.left === '(';
+    const fromSplit = q && splitFromSource(p, q);
+    const entry = writable && ((fromSplit && book?.map.get(dst.words[q.first].key)) || book?.map.get(bookKey(phrase)));
+    if (!q && !sourcePrefix(p)) {
+      if (!writable || !book || (!entry && words.length !== 1)) return null;
+      if (book.size && words.length === 1) {
+        // Test the proposed mark in the corrected cue's context. Include
+        // pending boundary edits: an orphan closer may sit before كذلك.
+        const last = dst.words[p.end];
+        const end = dst.offsets[last.end - 1] + 1;
+        let tail = out.slice(end);
+        for (const [at, { len, value }] of [...edits].sort((a, b) => b[0] - a[0])) {
+          if (at < end) break;
+          const i = at - end;
+          tail = tail.slice(0, i) + value + tail.slice(i + len);
+        }
+        const marked = '"' + phrase + '"';
+        if (!stripNotNames(marked + tail).startsWith(marked)) return null;
+      }
+      if (!entry) {
+        authoredFlags ||= scanTranslator(src.visible).flags;
+        const token = [...src.visible.slice(0, words[0].start).matchAll(ARW_G)].length;
+        if (![1, 2].includes(authoredFlags[token])) return null;
+      }
+    }
+    if (!writable || !book) {
+      if (!q) return [p.left, p.right]; // source-proven prefix normalization
+      return (q.left === '(') === parenthesized ? [p.left, p.right] : [q.left, q.right];
+    }
+    const resolved = entry?.kind === 'person' ? 'q' : entry?.kind === 'entity' ? 'p'
+      : words.length === 1 ? sourceWordMark(parenthesized ? 2 : 1, nameKey(phrase), kinds?.get(nameKey(phrase))) : null;
+    if (!resolved) return q && (q.left === '(') !== parenthesized ? [q.left, q.right] : [p.left, p.right];
+    if ((resolved === 'p') === parenthesized) return [p.left, p.right];
+    return resolved === 'p' ? ['(', ')'] : ['"', '"'];
+  };
   const restoreWhole = p => {
     const w = src.words[p.first], startWord = dst.words[p.start], endWord = dst.words[p.end];
     if (p.first !== p.last || p.end !== p.start + 1 ||
@@ -1411,36 +1471,20 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     const from = dst.offsets[startWord.start], until = dst.offsets[endWord.end - 1] + 1;
     const local = out.slice(from, until);
     if (!/^[ء-ۓ \t"“”«»()„]+$/.test(local)) return false;
-    put(from, until - from, p.left + w.raw);
-    put(until, 0, p.right);
+    const [leftMark, rightMark] = authoredMarks(p) || [p.left, p.right];
+    put(from, until - from, leftMark + w.raw);
+    put(until, 0, rightMark);
     return true;
   };
   for (const q of dst.pairs) {
-    const owner = pairs.find(p => (p.start === q.first && p.end === q.last) || splitFromSource(p, q));
+    const owners = pairs.filter(p => (p.start === q.first && p.end === q.last) || splitFromSource(p, q));
+    // The outer quote and inner parentheses can cover the same tokens.
+    const owner = owners.find(p => (p.left === '(') === (q.left === '(')) || owners[0];
     if (owner) {
       editedPairs.add(owner);
-      if (NAME_QUOTE.test(owner.left)) {
-        const sourceWords = src.words.slice(owner.first, owner.last + 1);
-        const phrase = sourceWords.map(w => w.raw).join(' ');
-        const entry = book?.map.get(bookKey(phrase));
-        const kind = entry?.kind || (sourceWords.length === 1 && kinds?.get(nameKey(phrase)));
-        // A different mark type needs local classification, not just the draft's parentheses.
-        if (NAME_QUOTE.test(q.left) || kind !== 'entity') {
-          if (owner.left !== q.left || q.openLen !== 1) put(q.open, q.openLen, owner.left);
-          if (owner.right !== q.right || q.closeLen !== 1) put(q.close, q.closeLen, owner.right);
-        }
-      }
-      if (owner.left === '(' && q.left !== '(' && owner.first === owner.last) {
-        const k = src.words[owner.first].key;
-        const known = book?.map.get(k);
-        const prefixClass = splitFromSource(owner, q) && book?.map.get(dst.words[q.first].key);
-        const entry = prefixClass || known;
-        const classified = entry?.kind || kinds?.get(nameKey(src.words[owner.first].raw));
-        if (classified !== 'person' || (NO_BARE.has(k) && !ALWAYS_AMBIG.has(k) && !entry?.pinned)) {
-          put(q.open, q.openLen, owner.left);
-          put(q.close, q.closeLen, owner.right);
-        }
-      }
+      const [leftMark, rightMark] = authoredMarks(owner, q);
+      if (leftMark !== q.left || q.openLen !== 1) put(q.open, q.openLen, leftMark);
+      if (rightMark !== q.right || q.closeLen !== 1) put(q.close, q.closeLen, rightMark);
       continue;
     }
     const words = dst.words.slice(q.first, q.last + 1);
@@ -1499,22 +1543,25 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
       for (const at of edits.keys()) if (at > start && at < end) edits.delete(at);
       continue;
     }
+    const marks = authoredMarks(p);
+    if (!marks) continue;
+    const [leftMark, rightMark] = marks;
     const prefix = sourcePrefix(p);
     const outPrefix = dst.words[p.start - 1];
     if (prefix && outPrefix && rawNorm(prefix.raw) === rawNorm(outPrefix.raw) &&
       /^[ 	]*$/.test(out.slice(dst.offsets[outPrefix.end - 1] + 1, start))) {
       const at = dst.offsets[outPrefix.start];
-      put(at, start - at, shapePrefix(outPrefix.raw) + p.left);
+      put(at, start - at, shapePrefix(outPrefix.raw) + leftMark);
     } else if (prefix && exact && left[p.first - 1]?.[0] === p.start &&
       rawNorm(first.raw).startsWith(rawNorm(prefix.raw))) {
       const cut = rawPrefixLength(first.raw, rawNorm(prefix.raw).length);
       const at = dst.offsets[first.start], stop = dst.offsets[first.start + cut];
-      if (stop !== undefined && stop > at) put(at, stop - at, shapePrefix(first.raw.slice(0, cut)) + p.left);
-      else put(start, 0, p.left);
+      if (stop !== undefined && stop > at) put(at, stop - at, shapePrefix(first.raw.slice(0, cut)) + leftMark);
+      else put(start, 0, leftMark);
     } else {
-      put(start, 0, p.left);
+      put(start, 0, leftMark);
     }
-    put(end, 0, p.right);
+    put(end, 0, rightMark);
   }
   // The formatter may consume space after a damaged quote run. Restore only
   // an authored separator between uniquely aligned words at a repaired boundary.
@@ -1752,8 +1799,7 @@ function collectNameCandidatesT(texts, eligible, flagsArr, max = 300, book = nul
       [...masked.matchAll(ARW_G)].forEach((m, j) => {
         if (!want.includes(fl[j])) return;
         const w = m[0], k = nameKey(w);
-        if (k.length < NAME_MIN_LEN || KNOWN_MARK_ENTITIES.has(k) || HARD.has(k) || seen.has(k) ||
-            needsSourceNameMark(w, book)) return;
+        if (k.length < NAME_MIN_LEN || KNOWN_MARK_ENTITIES.has(k) || SOURCE_MARK_HARD.has(k) || seen.has(k)) return;
         if (book && book.lookup(w, fl.rawAlef?.has(j))) return;
         const ex = masked.replace(PH_RE, '').replace(/["()]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
         seen.set(k, { w, ex });
@@ -1789,10 +1835,9 @@ function propagateNamesT(texts, eligible, kinds, book, flagsArr) {
       const f = fl ? fl[start] : -1;
       const wordLevel = f >= 0 && !excl && k.length >= NAME_MIN_LEN && tw.has(k);
       let t2;
-      if (wordLevel && kind === 'person') t2 = 'q';
+      if (f === 1 || f === 2) t2 = sourceWordMark(f, k, kind);
+      else if (wordLevel && kind === 'person') t2 = 'q';
       else if (wordLevel && kind === 'entity') t2 = 'p';
-      else if (f === 1) t2 = 'q';
-      else if (f === 2) t2 = kind === 'person' ? 'q' : 'p';
       else if (f === 0 && (allowUnwrap || excl)) t2 = null;
       else return all;
       return t2 === null ? word : (t2 === 'q' ? '"' + word + '"' : '(' + word + ')');
