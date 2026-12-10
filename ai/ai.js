@@ -936,7 +936,16 @@ function needsTranslation(text, anyScript = false) {
   if (DRAWING_RE.test(raw)) return false;
   const t = raw.replace(/<[^>]*>|\{[^}]*\}|\\N|\\n/g, '');
   if (anyScript) return /\p{L}/u.test(t);
-  return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(t);
+  // Script blocks include punctuation, digits and vowel marks. Test the
+  // visible letters in those same blocks, not the raw Unicode range.
+  const letters = t
+    .replace(/\\h|&(?:amp|lt|gt|quot|apos|nbsp|ensp|emsp|thinsp|lrm|rlm|zwnj|zwj|hellip|ndash|mdash|lsquo|rsquo|ldquo|rdquo);/gi, '')
+    .replace(/&#(x[\da-f]+|\d+);/gi, (_, entity) => {
+      const cp = /^x/i.test(entity) ? parseInt(entity.slice(1), 16) : Number(entity);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/[^\p{L}]|[ـー]/gu, '');
+  return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(letters);
 }
 async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false, managed = false, guardOptions = null) {
   const attemptedModels = new Set();
