@@ -25,7 +25,8 @@ const VAR = /^[\p{Script=Greek}a-zA-Z]$/u;
 const PRODUCT_CONTEXT = /(?:هاتف|منتج|علامة|شركة|تطبيق|جهاز|إصدار|نظام|حاسوب)\s*$/u;
 const CLITIC = /^(?:[وف][بكل]?|[بكل])?ـ?$/u;
 const CONTROLS = /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu;
-const normalized = s => s.normalize('NFKC').replace(CONTROLS, '');
+// U+0640 is a letter in Script=Common; ignore it only in the inspection copy.
+const normalized = s => s.normalize('NFKC').replace(CONTROLS, '').replace(/\u0640/g, '');
 
 function inspect(text) {
   let addresses = 0;

@@ -68,3 +68,83 @@ test('rejects empty, malformed and markup-only outcomes distinctly from intentio
   assert.equal(valid('Wait.','انتظر �'),'invalid');
   assert.equal(valid('Wait.','انتظر.'),null);
 });
+
+const ameliaSource = "So what do you think they'll do to Amelia?";
+const ameliaTranslation = 'إذن، برأيك ماذا سيفعلون بـ"أميليا"؟';
+
+test('accepts the exact translation of The Nice Guys cue 348 and all listed Arabic prefixes with tatweel', () => {
+  assert.equal(valid(ameliaSource, ameliaTranslation), null);
+  for (const spelling of ['بـ"أميليا"', 'لـ"أحمد"', 'كـ"ساسكي"', 'فـ"خالد"',
+    'سـ"محمد"', 'تـ"محمد"', 'نـ"محمد"', 'يـ"محمد"', 'بــــ"أميليا"', 'الأمـــر', 'مَرْحَــباً']) {
+    assert.equal(valid(ameliaSource, spelling), null, spelling);
+  }
+  assert.equal(valid('We work with NASA.', 'نعمل بـNASA.'), null);
+});
+
+test('tatweel alone is not Arabic content and cannot mask foreign or mixed words', () => {
+  for (const [candidate, reason] of [
+    ['ـ', 'empty'], ['ـــ', 'empty'], ['<i>ــ</i>\\N{\\i1}ــ', 'empty'],
+    ['ــ 123 ــ', 'no-arabic'], ['NASAــ', 'no-arabic'],
+    ['ـStill English.ـ', 'foreign-dialogue'], ['استـــخدم Eـnglish', 'foreign-dialogue'],
+    ['أميـlia', 'mixed-script'], ['عــربيةـLatin', 'mixed-script'],
+    ['قــופר', 'foreign-script'], ['قــनाम', 'foreign-script']
+  ]) {
+    assert.equal(valid(ameliaSource, candidate), reason, candidate);
+  }
+});
+
+for (const format of ['SRT', 'ASS']) {
+  test(`AI ${format} accepts tatweel on the first translation attempt and preserves the exact text in cache and output`, async t => {
+    const axios = require('axios');
+    const db = require('../core/core').database;
+    const engine = require('../ai/ai');
+    const sourceUrl = `https://example.invalid/tatweel-${format.toLowerCase()}`;
+    const key = `null|${sourceUrl}`;
+    const translationCalls = [];
+    const cached = new Map();
+    const writes = [];
+    const lines = [];
+    const realAss = format === 'ASS';
+    const event = 'Dialogue: 0,0:22:53.24,0:22:55.79,Default,,0,0,0,,';
+    const preloadedText = realAss
+      ? '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n' + event + ameliaSource + '\n'
+      : '1\n00:22:53,248 --> 00:22:55,792\n' + ameliaSource + '\n\n';
+    const run = realAss ? engine.handleTranslationAssDetailed : engine.handleTranslationSrtDetailed;
+    t.mock.method(console, 'log', line => lines.push(String(line)));
+    t.mock.method(db, 'loadMap', async (ns, id) => ns === 'line' && id === key ? new Map(cached) : new Map());
+    t.mock.method(db, 'saveMap', async (ns, id, rows) => {
+      if (ns === 'line') {
+        assert.equal(id, key);
+        writes.push(...rows);
+        for (const [cue, value] of rows) cached.set(cue, value);
+      }
+      return true;
+    });
+    t.mock.method(db, 'loadDoc', async () => null);
+    t.mock.method(db, 'saveDoc', async () => true);
+    t.mock.method(axios, 'post', async (_endpoint, body) => {
+      const prompt = body.contents[0].parts[0].text;
+      const marker = 'Content to translate:\n';
+      if (prompt.startsWith('AI NAME GUARD.')) return { data: { candidates: [{ content: { parts: [{ text: '[]' }] } }] } };
+      const requests = JSON.parse(prompt.split(marker).at(-1));
+      translationCalls.push(requests);
+      return { data: { candidates: [{ content: { parts: [{ text: JSON.stringify([{ id: 0, text: ameliaTranslation }]) }] } }] } };
+    });
+    t.after(() => engine.shared.dropLineCaches(id => id === key));
+    const options = { preloadedText, resumeAi: true, managedAi: true };
+    const args = [sourceUrl, [`test-tatweel-${format}`], 'gemini-3.5-flash-lite', null, null, null, options];
+    const result = await run(...args);
+    assert.equal(result.missing, 0);
+    assert.equal(translationCalls.length, 1);
+    assert.equal(translationCalls[0][0].text, ameliaSource);
+    assert.deepEqual(writes, [[0, ameliaTranslation]]);
+    assert.ok(result.content.split('\n').includes((realAss ? event : '') + ameliaTranslation));
+    assert.ok(!lines.some(line => line.startsWith('[AI rejected line] ')));
+    engine.shared.dropLineCaches(id => id === key);
+    const restored = await run(...args);
+    assert.equal(restored.missing, 0);
+    assert.equal(restored.content, result.content);
+    assert.equal(translationCalls.length, 1);
+    assert.deepEqual(writes, [[0, ameliaTranslation]]);
+  });
+}
