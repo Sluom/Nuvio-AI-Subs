@@ -718,7 +718,6 @@ const BATCH_REASONS_MAX = 8;
 const BATCH_WAITING_MAX = 6;
 const batchReports = new Map();
 const batchWaiting = new Set();
-const batchPersistence = () => settings.get('persistent_batches') === true;
 const batchStorageError = 'تعذّر حفظ حالة الدفعة في قاعدة البيانات. جرّب مرة ثانية.';
 const batchBusy = 'في دفعة نشطة أو بانتظار الاستئناف. اكتب /stop لإيقافها.';
 async function durableBatchLive() {
@@ -887,7 +886,7 @@ async function recoverBatches() {
   if (batchRecovering) return;
   batchRecovering = true;
   try {
-    const doc = batchPersistence() && await batchState.read();
+    const doc = await batchState.read();
     const paused = doc?.state && new Date(doc.until) <= new Date();
     const terminal = paused && (doc.state.batch.final || doc.stopRequested || doc.state.batch.stopped);
     const notice = paused && !terminal && await batchState.takeNotice(doc);
@@ -947,7 +946,6 @@ function launchRunner(b) {
 async function onBatchResume(cq) {
   const key = cq.data.slice(3);
   if (!batchReportKey.test(key)) return answerCb(cq, 'زر غير صالح');
-  if (!batchPersistence()) return answerCb(cq, 'حفظ الدفعات مطفأ من الإعدادات.');
   if (activeBatch || batchAdmission) return answerCb(cq, batchBusy);
   batchAdmission = true;
   try {
@@ -1438,8 +1436,7 @@ async function onBatchRetryCallback(cq) {
       rawOverride: rep.rawOverride || (rep.model ? configWithModel(getCtx().rawConfig, rep.model) : ''),
       stopped: false, nextAt: 0, runKey: newBatchKey(), rep,
       retryIds: list.map(r => rep.eps.indexOf(r)), offset: 0 };
-    const claim = batchPersistence() ? await batchState.claim(snapshot(rb))
-      : await durableBatchLive() ? null : { local: true };
+    const claim = await batchState.claim(snapshot(rb));
     if (!claim) { rep.retrying = false; return await answerCb(cq, batchBusy); }
     ownBatch(rb, claim.owner);
     trackRep(rep);
@@ -1646,7 +1643,7 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   if (activeBatch || batchAdmission) return batchNotice(b, [batchBusy]);
   batchAdmission = true;
   try {
-    if (batchPersistence() && chat) {
+    if (chat) {
       // Freeze the actual supported default too; don't persist any credentials.
       const savedModel = settings.get('corrector_model');
       const cfg = getCtx()?.rawConfig ? batchConfigOf(getCtx().rawConfig) || {} : {};
@@ -1730,7 +1727,7 @@ const isBatchActive = () => !!activeBatch;
 return {
   GAP_CHOICES_MIN, gapMinOf, batchLineText, BATCH_PICK_TEXT, takeCount, askCount,
   onCountCallback, getMeta, seriesPlan, nextInSeries, allBatchPlan, leftInSeason,
-  nextOf, pickBatchTrack, batchPersistence, recoverBatches, onBatchResume,
+  nextOf, pickBatchTrack, recoverBatches, onBatchResume,
   onBatchResult, onBatchDownload, onBatchRetryCallback, startBatch, stopBatch,
   startBatchRecovery, stopBatchRecovery, isBatchActive
 };

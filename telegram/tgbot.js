@@ -1078,7 +1078,7 @@ const { createBatchController } = require('./telegram-support');
 const {
   GAP_CHOICES_MIN, gapMinOf, batchLineText, BATCH_PICK_TEXT, takeCount, askCount,
   onCountCallback, getMeta, seriesPlan, nextInSeries, allBatchPlan, leftInSeason,
-  nextOf, pickBatchTrack, batchPersistence, recoverBatches, onBatchResume,
+  nextOf, pickBatchTrack, recoverBatches, onBatchResume,
   onBatchResult, onBatchDownload, onBatchRetryCallback, startBatch, stopBatch,
   startBatchRecovery, stopBatchRecovery, isBatchActive
 } = createBatchController({
@@ -1199,7 +1199,6 @@ function settingsText() {
   const aiModel = currentCorrectorModel();
   if (settings.get('show_ai_always') && !aiModelSupported(aiModel)) L.push(rtl('⚠️ موديل المصحح غير مدعوم للـAI؛ سيستخدم AI Gemini 3.1 Lite.'));
   L.push(rtl('🤖 عرض AI دائماً (' + SRC_NAME[settings.source('show_ai_always')] + '): ' + onOff(settings.get('show_ai_always'))));
-  L.push(rtl('💾 حفظ الدفعات بعد إعادة التشغيل: ' + onOff(batchPersistence())));
   L.push('');
   L.push(rtl('الترتيب يشمل الحلقات الجديدة فقط، والمثبتة تحتاج /clear.'));
   L.push(rtl('أو اكتب مثلاً: ') + latin('/slots subdl,subsource,wyzie,any'));
@@ -1224,7 +1223,6 @@ function settingsKeyboard() {
   const cp = CORRECTOR_PRESETS.map((m, i) => ({ text: (m.id === cm ? '✅ ' : '') + m.label, callback_data: 'st:cm:' + i }));
   rows.push(cp.slice(0, 2), cp.slice(2));
   rows.push([withStyle(tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a'), 'primary')]);
-  rows.push([tgl('💾 حفظ الدفعات', batchPersistence(), 'b')]);
   return { inline_keyboard: rows };
 }
 
@@ -1263,9 +1261,6 @@ async function onSettingsCallback(cq) {
     r = await settings.set('corrector_model', CORRECTOR_PRESETS[Number(arg)].id);
   } else if (op === 'a') {
     r = await settings.set('show_ai_always', !settings.get('show_ai_always'));
-  } else if (op === 'b') {
-    r = await settings.set('persistent_batches', !batchPersistence());
-    if (batchPersistence()) void recoverBatches();
   } else {
     await answerCb(cq);
     return;

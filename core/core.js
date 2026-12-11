@@ -959,8 +959,7 @@ const settings = (() => {
     search_model: { env: 'SEARCH_GEMINI_MODEL', fromEnv: trimEnv, def: '' },
     corrector_model: { env: null, fromEnv: trimEnv, def: '' },
     serpapi_key: { env: 'SERPAPI_KEY', fromEnv: trimEnv, def: '' },
-    show_ai_always: { env: 'SHOW_AI_ALWAYS', fromEnv: v => v === '1', def: false },
-    persistent_batches: { env: null, def: true }
+    show_ai_always: { env: 'SHOW_AI_ALWAYS', fromEnv: v => v === '1', def: false }
   };
 
   let overrides = {};

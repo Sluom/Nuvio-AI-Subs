@@ -201,36 +201,57 @@ for (const [ai, ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']])
   });
 }
 
-test('setting defaults on and can be disabled and reenabled through Telegram without automatically dispatching', async t => {
-  assert.equal(settings.get('persistent_batches'), true);
+test('a stored legacy false is ignored by the settings loader and is not writable', async t => {
+  const loads = t.mock.method(db, 'loadDoc', async () => ({ persistent_batches: false }));
+  const writes = t.mock.method(db, 'saveDoc', async () => true);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  assert.equal(await settings.load(), true);
+  assert.ok(loads.mock.calls.some(({ arguments: args }) => args[0] === 'cfg' && args[1] === 'settings'));
+  assert.equal(settings.get('persistent_batches'), undefined);
+  assert.equal((await settings.set('persistent_batches', false)).ok, false);
+  assert.equal(writes.mock.callCount(), 0);
+});
+
+test('Telegram no longer shows or toggles batch persistence, including from an old button', async t => {
   const f = fixture(t);
   const a = f.fresh();
   await f.start(a);
   await until(()=>f.doc()?.state?.batch.started===1);
-  const k=f.doc().state.key;
-  f.advance(LEASE_MS+1);
-  const b=f.fresh();
-  await f.callback(b,'st:b');
-  assert.equal(f.flags.persistent_batches,false);
-  await b.recoverBatches();
-  await f.callback(b,'bs:'+k);
-  assert.equal(f.notices().length,0);
-  assert.equal(f.launched.length,1);
-  await f.callback(b,'st:b');
-  await until(()=>f.notices().length===1);
-  assert.equal(f.launched.length,1);
-  await b.stopBatch(chat.id);
+  const state = clone(f.doc());
+  assert.doesNotMatch(a.settingsText(), /حفظ الدفعات/);
+  assert.ok(!a.settingsKeyboard().inline_keyboard.flat().some(b=>b.callback_data==='st:b' || /حفظ الدفعات/.test(b.text)));
+  await f.callback(a,'st:b');
+  assert.equal(settings.set.mock.callCount(),0);
+  assert.ok(f.telegram.some(m=>m.method==='answerCallbackQuery' && m.callback_query_id==='cb'));
+  assert.deepEqual(f.doc(),state);
+  await a.stopBatch(chat.id);
   await until(()=>!f.doc()?.state);
-  assert.equal(f.launched.length,1);
 });
 
-test('disabled option preserves volatile batch execution without persistent rows', async t => {
+test('legacy false cannot stop a new checkpoint, recovery notice or manual resume after restart', async t => {
   const f=fixture(t);
   f.flags.persistent_batches=false;
   const a=f.fresh();
-  await f.start(a,1);
-  await until(()=>f.launched.length===1 && !a.isBatchActive());
-  assert.equal(f.collection.rows.size,0);
+  await f.start(a);
+  await until(()=>f.doc()?.state?.batch.started===1);
+  const k=f.doc().state.key;
+  f.advance(LEASE_MS+600001);
+  const b=f.fresh({fromDb:true});
+  await b.recoverBatches();
+  assert.equal(f.notices().length,1);
+  assert.equal(f.launched.length,1);
+  assert.equal(f.doc().state.key,k);
+  await f.callback(b,'bs:'+k);
+  assert.equal(f.flags.persistent_batches,false);
+  assert.ok(f.telegram.some(m=>/استؤنفت الدفعة بنجاح/.test(m.text||'')));
+  assert.equal(f.doc().state.key,k);
+  await immediate();
+  t.mock.timers.tick(5);
+  await until(()=>f.doc()?.state?.batch.started===2);
+  assert.deepEqual(f.launched.map(u=>u.searchParams.get('id')),[id(1),id(2)]);
+  await b.stopBatch(chat.id);
+  await until(()=>!f.doc()?.state);
+  assert.equal(f.launched.length,2);
 });
 
 test('a different live instance can send /stop to the owner and prevent the next dispatch', async t => {
@@ -517,7 +538,7 @@ for (const [ai,ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']]) 
     assert.equal(c.rows.get(key).reportUntil,undefined);
   });
 
-  test(label+': retry from a saved report with persistence off loads the existing config after restart', async t => {
+  test(label+': retry from a saved report with a legacy false setting keeps its config and persists progress', async t => {
     const f=fixture(t,{ai,ext,isReady:false});
     f.flags.persistent_batches=false;
     const bot=f.fresh({fromDb:true});
@@ -529,6 +550,11 @@ for (const [ai,ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']]) 
       gapMs:600000,count:1,startId:id(1),text:'report',entities:[],final:'finished',ended:true,done:true,retrying:false,
       eps:[{kind:'ep',id:id(1),season:1,ep:1,storageId:id(1),track:f.track,path:'/'+pathRef(rawPath),res:true,
         ...(ai?{aiKey:aiJobs.fromPath(rawPath).key}:{}),result:{kind:'partial',targetId:id(1)}}] });
+    const activeAtLaunch=[];
+    f.setLaunch(() => {
+      activeAtLaunch.push(clone(f.doc()?.state));
+      return { status: 200, headers: { 'content-disposition': 'attachment; filename=Trans-Track-1.' + ext }, data: 'fixture' };
+    });
     await f.callback(bot,'bq:'+key);
     const launched=await until(()=>f.launched[0]);
     const cfg=JSON.parse(decodeURIComponent(launched.pathname.split('/')[1]));
@@ -538,7 +564,9 @@ for (const [ai,ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']]) 
     assert.equal(launched.searchParams.get('track'),String(f.track));
     assert.equal(launched.searchParams.get('nopf'),'1');
     assert.equal(launched.searchParams.get('airetry'),ai?'1':null);
-    assert.equal(f.doc(),undefined);
+    assert.equal(activeAtLaunch.length,1);
+    assert.equal(activeAtLaunch[0].kind,'retry');
+    assert.equal(activeAtLaunch[0].report.key,key);
     const updated=await until(()=>f.collection.rows.get('report:'+C+':'+key)?.report.retryRun &&
       f.collection.rows.get('report:'+C+':'+key)?.report.done);
     assert.equal(updated,true);
