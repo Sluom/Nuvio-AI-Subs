@@ -228,6 +228,37 @@ test('Telegram no longer shows or toggles batch persistence, including from an o
   await until(()=>!f.doc()?.state);
 });
 
+test('Telegram settings put resets above the correct slots and give search models a read-only heading', async t => {
+  const f = fixture(t);
+  const bot = f.fresh();
+  f.flags.search_model = 'gemini-3.5-flash-lite';
+  const rows = bot.settingsKeyboard().inline_keyboard;
+  assert.deepEqual(rows.map(row=>row.map(b=>b.callback_data)), [
+    ['st:sd'], ['st:s:0','st:s:1','st:s:2','st:s:3'],
+    ['st:rd'], ['st:r:0','st:r:1','st:r:2','st:r:3'],
+    ['st:mh'], ['st:m:0','st:m:1'], ['st:m:2','st:m:3'],
+    ['st:cmh'], ['st:cm:0','st:cm:1'], ['st:cm:2','st:cm:3'], ['st:a']
+  ]);
+  assert.ok(rows.slice(0,2).flat().every(b=>b.style==='danger'));
+  assert.ok(rows.slice(2,4).flat().every(b=>b.style==='success'));
+  assert.equal(rows[10][0].style,'primary');
+  assert.deepEqual(rows[4],[{text:'🔍 موديل البحث',callback_data:'st:mh'}]);
+  assert.equal(rows[5][0].text,'✅ 3.5 lite');
+  const clear = t.mock.method(settings,'clear',async () => ({ok:true,saved:true}));
+  const events = f.telegram.length;
+  await f.callback(bot,'st:mh');
+  assert.deepEqual(f.telegram.slice(events), [{
+    method:'answerCallbackQuery',callback_query_id:'cb',text:'اختر موديل البحث من الأزرار تحته.'
+  }]);
+  assert.equal(settings.set.mock.callCount(),0);
+  assert.equal(clear.mock.callCount(),0);
+  await f.callback(bot,'st:sd');
+  await f.callback(bot,'st:rd');
+  assert.deepEqual(clear.mock.calls.map(c=>c.arguments),[['ass_slots'],['srt_slots']]);
+  await f.callback(bot,'st:m:2');
+  assert.equal(f.flags.search_model,'gemini-3.1-flash-lite');
+});
+
 test('legacy false cannot stop a new checkpoint, recovery notice or manual resume after restart', async t => {
   const f=fixture(t);
   f.flags.persistent_batches=false;

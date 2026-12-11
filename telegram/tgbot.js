@@ -1212,11 +1212,12 @@ function settingsKeyboard() {
   const model = String(settings.get('search_model') || '').trim();
   const tgl = (label, v, op) => ({ text: label + ': ' + (v ? 'شغّال' : 'مطفأ'), callback_data: 'st:' + op });
   const rows = [];
-  rows.push(slots.map((n, i) => ({ text: (i + 1) + ': ' + slotLabel(n), style: trackStyle('ass'), callback_data: 'st:s:' + i })));
   rows.push([{ text: '↩️ ترتيب ASS الافتراضي', style: trackStyle('ass'), callback_data: 'st:sd' }]);
-  rows.push(srtSlots.map((n, i) => ({ text: 'SRT ' + (i + 1) + ': ' + slotLabel(n), style: trackStyle('srt'), callback_data: 'st:r:' + i })));
+  rows.push(slots.map((n, i) => ({ text: (i + 1) + ': ' + slotLabel(n), style: trackStyle('ass'), callback_data: 'st:s:' + i })));
   rows.push([{ text: '↩️ ترتيب SRT الافتراضي', style: trackStyle('srt'), callback_data: 'st:rd' }]);
+  rows.push(srtSlots.map((n, i) => ({ text: 'SRT ' + (i + 1) + ': ' + slotLabel(n), style: trackStyle('srt'), callback_data: 'st:r:' + i })));
   const mp = MODEL_PRESETS.map((m, i) => ({ text: (m.id === model ? '✅ ' : '') + m.label, callback_data: 'st:m:' + i }));
+  rows.push([{ text: '🔍 موديل البحث', callback_data: 'st:mh' }]);
   rows.push(mp.slice(0, 2), mp.slice(2));
   rows.push([{ text: '🧠 موديل المصحح الأساسي', callback_data: 'st:cmh' }]);
   const cm = currentCorrectorModel();
@@ -1253,6 +1254,9 @@ async function onSettingsCallback(cq) {
   } else if (op === 'm') {
     const m = MODEL_PRESETS[clamp(parseInt(arg, 10) || 0, 0, MODEL_PRESETS.length - 1)];
     r = await settings.set('search_model', m.id);
+  } else if (op === 'mh') {
+    await answerCb(cq, 'اختر موديل البحث من الأزرار تحته.');
+    return;
   } else if (op === 'cmh') {
     await answerCb(cq, 'اختر موديل المصحح الأساسي من الأزرار تحته.');
     return;
