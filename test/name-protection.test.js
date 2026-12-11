@@ -312,12 +312,12 @@ test('long generated spans cannot bypass protected names or replace authored dia
   assert.equal(one('قال (جامعة بغداد الوطنية).', 'قال (جامعة بغداد الوطنية)!', all([])), 'قال (جامعة بغداد الوطنية)!');
 });
 
-test('source quote glyphs win over mixed or stacked output quote glyphs', () => {
+test('every source or output quote glyph is written as one straight quote', () => {
   const b = all(['علي','ندى','ليث','ساسكي']);
   for (const [l,r] of [['"','"'],['«','»'],['“','”'],['„','”']]) {
     for (const draft of ['«علي»', '“علي”', '«""علي""»', '""علي""', 'علي']) {
       const orig = 'قال ' + l + 'علي' + r + '.';
-      const want = 'قال، ' + l + 'علي' + r + '!';
+      const want = 'قال، "علي"!';
       const once = one(orig, 'قال، ' + draft + '!', b);
       assert.equal(once, want, draft + ' / ' + orig);
       assert.equal(one(orig, once, b), want, 'second pass ' + draft);
@@ -325,8 +325,8 @@ test('source quote glyphs win over mixed or stacked output quote glyphs', () => 
   }
   assert.equal(one('ردّ ب"لـيث".', 'ردّ بــ«""لـيث""»!', b), 'ردّ بـ"لـيث"!');
   assert.equal(one('قال علي.', 'قال «""علي""»!', b), 'قال علي!');
-  assert.equal(one('قال ب„علي”.', 'قال ب„علي”!', b), 'قال بـ„علي”!');
-  assert.equal(one('قال «بعلي».', 'قال "بعلي"!', b), 'قال بـ«علي»!');
+  assert.equal(one('قال ب„علي”.', 'قال ب„علي”!', b), 'قال بـ"علي"!');
+  assert.equal(one('قال «بعلي».', 'قال "بعلي"!', b), 'قال بـ"علي"!');
 });
 
 test('all protected raw list words with all twelve prefixes in stale dual-entry books', () => {

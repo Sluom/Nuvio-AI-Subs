@@ -375,7 +375,7 @@ test('a source-split quoted name is shaped even with an empty or unavailable nam
       assert.equal(one(orig, 'قال ' + prefix + 'مجهول هنا', b), want);
     }
     assert.equal(one('قال ب(مجهول)', 'قال ب(مجهول)', b), 'قال ب(مجهول)', 'unknown parentheses are not a person classification');
-    assert.equal(one('قال و«مجهول»', 'قال و«مجهول»', b), 'قال و«مجهول»');
+    assert.equal(one('قال و«مجهول»', 'قال و«مجهول»', b), 'قال و"مجهول"');
   }
 });
 

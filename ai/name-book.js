@@ -569,6 +569,7 @@ function makeBook(map) {
   const allowedNew = (m, fl, i0, i1) => {
     const marks = fl && i0 >= 0 && i1 >= i0 ? fl.slice(i0, i1 + 1) : [];
     const authored = marks.length > 0 && marks.every(f => f === 1 || f === 2 || (m.n > 1 && f === 3));
+    if (m.marked && !m.question && !m.sourceOnly && !m.badCtx && fl?.innerMarks?.has(i0 + ':' + i1)) return true;
     if (m.question) return authored && fl.rawAlef?.has(i0);
     if (m.sourceOnly || m.e.ambig || NO_BARE.has(m.key) || needsSourceNameMark(m.raw, protectionBook)) return authored;
     return authored || !m.badCtx;
@@ -1056,9 +1057,23 @@ function enforceHint(lines, q) {
   if (q === 'whole' || q === 'close') last.body = last.body.replace(/((?:\uE000\d+\uE001|\s)*)$/, '"$1');
   return split.map(s => s.dash + s.body);
 }
+// Collapse redundant glyphs, preserving a shared closing/opening boundary
+// between two neighboring spans and the original locations of formatting tags.
+function collapseQuoteRuns(text) {
+  if (!/["“”„«»]{2}/u.test(text)) return text;
+  const edits = [];
+  for (const p of nameMarkSpans(text, true).pairs) {
+    if (p.openLen > 1) edits.push([p.open, p.openLen, p.left]);
+    if (p.closeLen > 1) edits.push([p.close, p.closeLen, p.right]);
+  }
+  for (const [at, length, mark] of edits.sort((a, b) => b[0] - a[0])) {
+    text = text.slice(0, at) + mark + text.slice(at + length);
+  }
+  return text;
+}
 function fixMarks(text, q = null) {
-  const { masked, tags } = maskTags(text);
-  let lines = masked.split('\n');
+  const { masked, tags } = maskTags(collapseQuoteRuns(text));
+  let lines = masked.replace(/[“”„«»]/g, '"').split('\n');
   if (q) {
     const forced = enforceHint(lines, q);
     if (forced) lines = forced;
@@ -1257,6 +1272,57 @@ function alignNameTokens(a, b) {
   }
   return { left, right, exact: false };
 }
+function sourceMaddaName(src, dst, q, right) {
+  if (q.first !== q.last || !right[q.first] || right[q.first][0] !== right[q.first][1]) return false;
+  const original = src.words[right[q.first][0]].raw;
+  const n = maddaSplit(original);
+  return n >= 0 && rawNorm(original).slice(n) === rawNorm(dst.words[q.first].raw);
+}
+
+// An outer dialogue delimiter is not evidence for an ambiguous word inside it.
+function protectedInnerMark(src, dst, q, right, book) {
+  const words = dst.words.slice(q.first, q.last + 1);
+  const phrase = words.map(w => w.raw).join(' ');
+  if (q.left !== '(' && sourceMaddaName(src, dst, q, right)) return false;
+  const protectedWhole = needsSourceNameMark(phrase, book);
+  const compound = words.length > 1 && book?.map.get(bookKey(phrase));
+  return protectedWhole || (!compound && words.some(w => needsSourceNameMark(w.raw, book)));
+}
+
+// A mark strictly inside an authored phrase and a mark crossing its boundary
+// are different cases. Only the former can retain a local model decision.
+function insideSourcePhrase(overlaps, q, right, src, dst, book) {
+  if (!overlaps.length || protectedInnerMark(src, dst, q, right, book)) return false;
+  return overlaps.every(p => {
+    if (p.first >= p.last || q.first < p.start || q.last > p.end) return false;
+    if (q.first === p.start && q.last === p.end) return false;
+    const matched = right.slice(q.first, q.last + 1);
+    if (!matched.every(r => r && p.first <= r[0] && r[1] <= p.last)) return false;
+    // Keep the guard against splitting a complete utterance into individual
+    // quoted words (e.g. "سام" "هنا"), with no surrounding phrase context.
+    return !right.slice(p.start, p.end + 1).every((_, n) =>
+      dst.pairs.some(m => m.first === p.start + n && m.last === m.first));
+  });
+}
+
+function innerModelMarks(orig, fin) {
+  if (!/[()"“”„«»]/.test(orig) || !/[()"“”„«»]/.test(fin)) return null;
+  const src = nameMarkSpans(orig, true), dst = nameMarkSpans(fin, true);
+  if (!src.pairs.some(p => p.first < p.last) || !dst.pairs.length) return null;
+  const { left, right } = alignNameTokens(src.words.map(w => nameKey(w.raw)), dst.words.map(w => nameKey(w.raw)));
+  const pairs = src.pairs.filter(p => left[p.first] && left[p.last])
+    .map(p => ({ ...p, start: left[p.first][0], end: left[p.last][1] }));
+  const marks = new Set();
+  for (const q of dst.pairs) {
+    if (!insideSourcePhrase(pairs.filter(p => q.first <= p.end && q.last >= p.start), q, right, src, dst)) continue;
+    const words = dst.words.slice(q.first, q.last + 1);
+    if (!words.every(w => ONE_WORD.test(w.raw))) continue;
+    const start = [...dst.visible.slice(0, words[0].start).matchAll(ARW_G)].length;
+    marks.add(start + ':' + (start + words.length - 1));
+  }
+  return marks;
+}
+
 function translatorFlags(orig, fin) {
   const o = scanTranslator(orig);
   const ft = [...maskTags(fin).masked.matchAll(ARW_G)].map(m => nameKey(m[0]));
@@ -1273,6 +1339,8 @@ function translatorFlags(orig, fin) {
     // A prefix split off a longer marked word is not itself marked.
     return f > 0 && i === end && a[i].length > k.length && left[i][0] === j && PRE_SHAPED.test(k) ? 0 : f;
   });
+  const inner = innerModelMarks(orig, fin);
+  if (inner?.size) Object.defineProperty(flags, 'innerMarks', { value: inner });
   return Object.defineProperty(flags, 'rawAlef', { value: rawAlef });
 }
 const PRE_ONLY = /^(?:[وف][بلك]?|[بلك])$/;
@@ -1335,6 +1403,42 @@ function needsSourceNameMark(raw, book) {
   return raw[0] === 'أ' && (NO_BARE.has(key.slice(1)) || entries?.get(key.slice(1))?.ambig === true);
 }
 
+// Whole-dialogue cues bypass the ordinary name pass. Reapply their existing
+// quote hint only if the model or an old cache marked a protected word inside.
+function repairWholeDialogue(orig, text, book) {
+  if (orig === text || !/[()"“”„«»]/.test(text)) return text;
+  const src = nameMarkSpans(orig, true), dst = nameMarkSpans(text, true);
+  const outer = src.pairs.find(p => p.left !== '(' && p.first === 0 && p.last === src.words.length - 1);
+  if (!outer || !dst.pairs.some(q => q.first === q.last)) return text;
+  const { right } = alignNameTokens(src.words.map(w => nameKey(w.raw)), dst.words.map(w => nameKey(w.raw)));
+  const edits = [];
+  for (const q of dst.pairs) {
+    const match = right[q.first];
+    if (q.first !== q.last || !match || match[0] !== match[1]) continue;
+    if (src.pairs.some(p => p.first === match[0] && p.last === match[1])) continue;
+    if (protectedInnerMark(src, dst, q, right, book)) {
+      edits.push([q.open, q.openLen], [q.close, q.closeLen]);
+    }
+  }
+  if (!edits.length) return text;
+  for (const [at, length] of edits.sort((a, b) => b[0] - a[0])) {
+    text = text.slice(0, at) + text.slice(at + length);
+  }
+  return fixMarks(text, 'whole');
+}
+
+// The whole-cue hint wraps terminal punctuation too. For typographic dialogue
+// the translator can explicitly put that punctuation after the closing glyph.
+function finishWholeDialogue(orig, text, book) {
+  const repaired = repairWholeDialogue(orig, text, book);
+  const outside = orig.replace(TAG_RE, '').trimEnd().match(/[»”“]([.…!؟?،,؛:]+)$/u);
+  if (!outside) return repaired;
+  const { masked, tags } = maskTags(repaired);
+  const adjusted = masked.replace(/([.…!؟?،,؛:]+)(["“”„«»])(?=(?:\s|\uE000\d+\uE001)*$)/u,
+    (end, punctuation, mark) => punctuation === outside[1] ? mark + punctuation : end);
+  return unmaskTags(adjusted, tags);
+}
+
 // Reconcile only quote/parenthesis positions, never replace the corrected cue.
 function keepSourceNameMarks(orig, out, book, kinds = null) {
   if (!orig || !/[()"“”«»„ـ]/.test(orig + out)) return out;
@@ -1365,6 +1469,38 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     put(p.close, p.closeLen, '');
     removed.add(p);
   };
+  let scanned;
+  const sourceFlag = word => {
+    const scan = (scanned ||= scanTranslator(src.visible));
+    const i = scan.toks.findIndex(t => t.a === word.start && t.b === word.end);
+    return scan.flags[i];
+  };
+  const individuallyMarked = word => [1, 2].includes(sourceFlag(word));
+  const authorizedBySource = q => {
+    if (q.first !== q.last) return false;
+    const match = right[q.first];
+    if (!match || match[0] !== match[1]) return false;
+    const i = match[0], word = src.words[i];
+    return left[i][0] === q.first && left[i][1] === q.last &&
+      rawNorm(word.raw) === rawNorm(dst.words[q.first].raw) && individuallyMarked(word);
+  };
+  // Alternating quote pairing sees two dialogue fragments around a nested
+  // name. Their facing delimiters can also tightly enclose the name itself.
+  const quotes = src.pairs.filter(p => NAME_QUOTE.test(p.left));
+  for (let j = 1; j < quotes.length; j++) {
+    const prev = quotes[j - 1], next = quotes[j];
+    const first = prev.last + 1, last = next.first - 1;
+    if (first > last || src.offsets[src.words[first].start - 1] !== prev.close ||
+        src.offsets[src.words[last].end] !== next.open) continue;
+    const start = left[first]?.[0], end = left[last]?.[1];
+    if (start == null || end !== start + last - first) continue;
+    const words = src.words.slice(first, last + 1);
+    if (!words.every((w, n) => right[start + n]?.[0] === first + n && right[start + n][1] === first + n &&
+        rawNorm(w.raw) === rawNorm(dst.words[start + n].raw) &&
+        (first === last ? individuallyMarked(w) : sourceFlag(w) === 3))) continue;
+    pairs.push({ first, last, start, end, left: '"', right: '"', open: prev.close,
+      close: next.open, nestedExplicit: true });
+  }
   const editedPairs = new Set();
 
   // Earlier unwrapping can leave an invented prefix tatweel after the quotes are gone.
@@ -1412,16 +1548,9 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     if (direct || standsAlone(first.key, first.raw) || !isPrefixRaw(prefix.raw)) return false;
     return true;
   };
-  const maddaAllowed = q => {
-    if (q.first !== q.last || !right[q.first] || right[q.first][0] !== right[q.first][1]) return false;
-    const original = src.words[right[q.first][0]].raw;
-    const n = maddaSplit(original);
-    return n >= 0 && rawNorm(original).slice(n) === rawNorm(dst.words[q.first].raw);
-  };
   // This is a boundary repair, not another vote for the author's marks.
   // Ask the existing name pass about a missing mark on the locally aligned
   // phrase. The old pass leaves unclassified multi-word spans alone.
-  let authoredFlags;
   const authoredMarks = (p, q = null) => {
     const nested = src.pairs.some(other => other !== p &&
       (other.open < p.open && p.close < other.close || p.open < other.open && other.close < p.close));
@@ -1433,6 +1562,11 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     const fromSplit = q && splitFromSource(p, q);
     const entry = writable && ((fromSplit && book?.map.get(dst.words[q.first].key)) || book?.map.get(bookKey(phrase)));
     if (!q && !sourcePrefix(p)) {
+      if (p.nestedExplicit && writable && (!book || !entry)) {
+        const marked = '"' + phrase + '"';
+        return stripNotNames(marked + out.slice(dst.offsets[dst.words[p.end].end - 1] + 1)).startsWith(marked)
+          ? ['"', '"'] : null;
+      }
       if (!writable || !book || (!entry && words.length !== 1)) return null;
       if (book.size && words.length === 1) {
         // Test the proposed mark in the corrected cue's context. Include
@@ -1448,11 +1582,7 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
         const marked = '"' + phrase + '"';
         if (!stripNotNames(marked + tail).startsWith(marked)) return null;
       }
-      if (!entry) {
-        authoredFlags ||= scanTranslator(src.visible).flags;
-        const token = [...src.visible.slice(0, words[0].start).matchAll(ARW_G)].length;
-        if (![1, 2].includes(authoredFlags[token])) return null;
-      }
+      if (!entry && !individuallyMarked(words[0])) return null;
     }
     if (!writable || !book) {
       if (!q) return [p.left, p.right]; // source-proven prefix normalization
@@ -1489,14 +1619,19 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     }
     const words = dst.words.slice(q.first, q.last + 1);
     const phrase = words.map(w => w.raw).join(' ');
-    const overlap = pairs.some(p => q.first <= p.end && q.last >= p.start);
+    const overlaps = pairs.filter(p => q.first <= p.end && q.last >= p.start);
+    // The previous name pass already chose this mark inside the translator's
+    // phrase. Distinguish containment from a mark crossing an authored boundary.
+    if (insideSourcePhrase(overlaps, q, right, src, dst, book) && !overlaps.some(p =>
+      book?.map.has(bookKey(src.words.slice(p.first, p.last + 1).map(w => w.raw).join(' '))))) continue;
+    const overlap = overlaps.length > 0;
     // The legacy book lookup ignores non-Arabic tokens. Do not let a match on
     // just 'علي' approve the wider, unlicensed span 'علي 123'.
     const knownCompound = words.length > 1 && (book?.map.has(bookKey(phrase)) ||
       (words.every(w => ONE_WORD.test(w.raw)) && book?.lookup(phrase)));
     const protect = needsSourceNameMark(phrase, book) ||
       (words.length > 1 && !knownCompound && words.some(w => needsSourceNameMark(w.raw, book)));
-    if (overlap || (protect && !maddaAllowed(q))) {
+    if ((overlap || (protect && !sourceMaddaName(src, dst, q, right))) && !authorizedBySource(q)) {
       const matched = q.first === q.last && right[q.first];
       const w = matched && matched[0] === matched[1] && src.words[matched[0]];
       const x = w && left[matched[0]];
@@ -1546,6 +1681,12 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
     const marks = authoredMarks(p);
     if (!marks) continue;
     const [leftMark, rightMark] = marks;
+    // A damaged outer delimiter can hide a tight inner pair from the parser.
+    // Account for pending removals before deciding whether both marks survive.
+    const opening = out[start - 1], closing = out[end];
+    if (!edits.has(start - 1) && !edits.has(end) && (leftMark === '('
+      ? opening === '(' && closing === ')'
+      : NAME_QUOTE.test(opening || '') && NAME_QUOTE.test(closing || ''))) continue;
     const prefix = sourcePrefix(p);
     const outPrefix = dst.words[p.start - 1];
     if (prefix && outPrefix && rawNorm(prefix.raw) === rawNorm(outPrefix.raw) &&
@@ -1595,21 +1736,42 @@ function keepSourceNameMarks(orig, out, book, kinds = null) {
   for (const [pos, { len, value }] of [...edits].sort((a, b) => b[0] - a[0])) {
     out = out.slice(0, pos) + value + out.slice(pos + len);
   }
-  return out;
+  return straightVisibleQuotes(out);
+}
+// An unwrapping pass (including exclusions) may have already consumed the
+// marks. Restore only the prefix boundary proven by the same authored token.
+function restoreBarePrefixSpacing(orig, text) {
+  if (orig === text || !/(?:^|[^\p{L}\p{M}])[وفبلكأ][ً-ٰٟـ]*(?:[بلك][ً-ٰٟـ]*)?[ \t]+[ء-ي]/u.test(text.replace(TAG_RE, ''))) return text;
+  const src = nameMarkSpans(orig, true), dst = nameMarkSpans(text, true);
+  const { left } = alignNameTokens(src.words.map(w => nameKey(w.raw)), dst.words.map(w => nameKey(w.raw)));
+  for (let j = left.length - 1; j >= 0; j--) {
+    const range = left[j];
+    if (!range || range[1] !== range[0] + 1) continue;
+    const prefix = dst.words[range[0]], stem = dst.words[range[1]], original = src.words[j].raw;
+    if (!isPrefixRaw(prefix.raw) || rawNorm(original) !== rawNorm(prefix.raw + stem.raw)) continue;
+    const start = dst.offsets[prefix.start], end = dst.offsets[stem.start];
+    const gapStart = dst.offsets[prefix.end - 1] + 1;
+    // Never consume markup, line breaks, punctuation or a surviving delimiter.
+    const gap = text.slice(gapStart, end);
+    if (!/^[ \t]+$/u.test(gap.replace(TAG_RE, '')) || gapStart - start !== prefix.raw.length) continue;
+    const authored = original.slice(0, rawPrefixLength(original, rawNorm(prefix.raw).length));
+    if (authored.replace(/ـ/g, '') !== prefix.raw.replace(/ـ/g, '')) continue;
+    const tags = gap.match(TAG_RE) || [];
+    text = text.slice(0, start) + authored + tags.join('') + text.slice(end);
+  }
+  return text;
+}
+
+function straightVisibleQuotes(text) {
+  if (!/[“”„«»]/u.test(text)) return text;
+  return text.replace(/\{[^}]*\}|<[^>]*>|[“”„«»]/gu, part => part.length === 1 ? '"' : part);
 }
 const JOIN_INNER = /^[ء-ٰٟ-ۓ ]+$/;
 // Reuse source positions after a model or the line cache split an originally glued token.
 function joinSplitPrefixes(orig, out, book, stats = null, kinds = null) {
   if (typeof out !== 'string' || !/["“”„«»()ـ]/.test(orig + out)) return out;
   const entries = book?.map;
-  // Parse adjacent quote glyphs as one delimiter before recognizing a glued prefix.
-  if (/["“”„«»]{2}/u.test(out)) {
-    const repairs = nameMarkSpans(out, true).pairs.flatMap(p => [
-      ...(p.openLen > 1 ? [[p.open, p.openLen, p.left]] : []),
-      ...(p.closeLen > 1 ? [[p.close, p.closeLen, p.right]] : [])
-    ]);
-    for (const [at, len, glyph] of repairs.sort((a, b) => b[0] - a[0])) out = out.slice(0, at) + glyph + out.slice(at + len);
-  }
+  out = collapseQuoteRuns(out);
   const { masked, tags } = maskTags(out);
   const toks = [...masked.matchAll(ARW_G)];
   if (!toks.length) return keepSourceNameMarks(orig, out, book, kinds);
@@ -1838,7 +2000,7 @@ function propagateNamesT(texts, eligible, kinds, book, flagsArr) {
       if (f === 1 || f === 2) t2 = sourceWordMark(f, k, kind);
       else if (wordLevel && kind === 'person') t2 = 'q';
       else if (wordLevel && kind === 'entity') t2 = 'p';
-      else if (f === 0 && (allowUnwrap || excl)) t2 = null;
+      else if (f === 0 && (allowUnwrap || (excl && !fl?.innerMarks?.has(start + ':' + start)))) t2 = null;
       else return all;
       return t2 === null ? word : (t2 === 'q' ? '"' + word + '"' : '(' + word + ')');
     });
@@ -2059,5 +2221,5 @@ module.exports = {
   applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,
-  fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, tidyQuotes, tidyParens, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT
+  collapseQuoteRuns, finishWholeDialogue, straightVisibleQuotes, restoreBarePrefixSpacing, fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey, tidyQuotes, tidyParens, TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT, propagateNamesT
 };

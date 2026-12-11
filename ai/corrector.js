@@ -10,7 +10,7 @@ const { validId: validAraId, mapKeys: araMapKeys } = require('../core/ara-clear'
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
 const {
-  fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
+  collapseQuoteRuns, finishWholeDialogue, straightVisibleQuotes, restoreBarePrefixSpacing, fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
   describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson,
@@ -464,17 +464,17 @@ function prepareForModel(rawText) {
 // ASS line/space controls and tatweel do not count as dialogue.
 const hasCorrectionContent = text => /[\p{L}\p{N}]/u.test(text.replace(/\\[Nnh]|ـ/g, ''));
 const prepareCorrectionContext = lines => lines.map(prepareForModel).filter(hasCorrectionContent);
-const QUOTE_CH = /["“”]/g;
+const QUOTE_CH = /"/g;
 const quoteWords = s => (s.replace(QUOTE_CH, '').match(/[\p{L}\p{N}]+/gu) || []).length;
 function quoteHint(rawText) {
-  const t = String(rawText == null ? '' : rawText).replace(/\{[^}]*\}|<[^>]*>/g, '');
+  const t = String(rawText == null ? '' : rawText).replace(TAG_RE, '').replace(/[“”„«»]/g, '"');
   const lines = t.split(LINE_SPLIT).map(l => l.trim()).filter(Boolean);
   if (!lines.length) return null;
   if (lines.some(l => /^[-–—]/.test(l) || /[-–—]$/.test(l))) {
     const per = lines.map(l => {
       const s = l.replace(/^[-–—]\s*/, '');
-      const st = /^["“”]/.test(s);
-      const en = /["“”][.…!؟?،,؛\s]*$/.test(s);
+      const st = /^"/.test(s);
+      const en = /"[.…!؟?،,؛\s]*$/.test(s);
       const n = (s.match(QUOTE_CH) || []).length;
       if (st && en) return n === 2 && quoteWords(s) > 2 ? 'whole' : null;
       if (st) return n === 1 ? 'open' : null;
@@ -483,12 +483,12 @@ function quoteHint(rawText) {
     });
     return per.some(Boolean) ? per : null;
   }
-  const total = (t.match(/["“”]/g) || []).length;
+  const total = (t.match(/"/g) || []).length;
   if (!total) return null;
   let edge = 0, startFirst = false, endLast = false;
   lines.forEach((l, i) => {
-    const st = /^["“”]/.test(l);
-    const en = /["“”][.…!؟?،,؛\s]*$/.test(l);
+    const st = /^"/.test(l);
+    const en = /"[.…!؟?،,؛\s]*$/.test(l);
     const onlyQuote = l.replace(/[.…!؟?،,؛\s]/g, '').length === 1;
     if (st) { edge++; if (i === 0) startFirst = true; }
     if (en && !(st && onlyQuote)) { edge++; if (i === lines.length - 1) endLast = true; }
@@ -1197,7 +1197,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     if (!needsCorrection(c.text)) { results[i] = c.text; return; }
     if (cache.has(i)) {
-      const saved = cache.get(i);
+      const saved = collapseQuoteRuns(cache.get(i));
       results[i] = typeof saved === 'string' && saved.includes('\n') && saved.includes('(') ? repairParens(saved) : saved;
       fromCache++;
       return;
@@ -1500,6 +1500,13 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     outTexts = outTexts.map((t, i) => eligible[i] ? keepSplitPerson(cues[i].text, t, book, blocked) : t);
     if (prefixStats.split) console.log(`\u200F[الأسماء ✂] ضبطت تنصيص السوابق في ${prefixStats.split} موضع`);
 
+    outTexts = outTexts.map((t, i) => {
+      if (localCues.has(i) || DRAWING_RE.test(cues[i].text)) return t;
+      const joined = needsCorrection(cues[i].text) ? restoreBarePrefixSpacing(cues[i].text, t) : t;
+      const dialogue = !eligible[i] && quoteHint(cues[i].text) === 'whole'
+        ? finishWholeDialogue(cues[i].text, joined, book) : joined;
+      return straightVisibleQuotes(dialogue);
+    });
     const changed = [];
     outTexts.forEach((t, i) => {
       if (!localCues.has(i) && namesComplete && cache.has(i) && t !== cache.get(i)) {
@@ -1508,7 +1515,11 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       }
     });
     if (changed.length) saveTrackMap('line', lineCacheKey, changed);
-    outTexts = outTexts.map((t, i) => localCues.has(i) ? results[i] : applyNameExclusions(cues[i].text, t, blocked));
+    outTexts = outTexts.map((t, i) => {
+      if (localCues.has(i)) return results[i];
+      const filtered = applyNameExclusions(cues[i].text, t, blocked);
+      return eligible[i] && filtered !== t ? restoreBarePrefixSpacing(cues[i].text, filtered) : filtered;
+    });
     if (Array.isArray(pins?.r) && pins.r.length) outTexts = outTexts.map((t, i) => (eligible[i] ? applyReplaceRules(t, pins.r) : t));
     
     if (Date.now() - tNames > 20000) console.log(`\u200F[مرحلة الأسماء ⏱ بطيئة] ${secsOf(Date.now() - tNames)} ثانية (انتظار القاموس ${secsOf(tBookWait)} + تصنيف ${secsOf(tCls)} + تطبيق وحفظ) | ${namesLoadedFromCache ? 'قاموس من الكاش' : 'قاموس جديد'}`);
@@ -1532,6 +1543,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       all: missing === toDo.length && fromCache === 0
     };
   }
+  outTexts = outTexts.map((t, i) => localCues.has(i) || DRAWING_RE.test(cues[i].text) ? t : straightVisibleQuotes(t));
   return { texts: outTexts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels: [...attemptedModels] };
 }
 
