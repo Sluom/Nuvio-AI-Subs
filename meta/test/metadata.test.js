@@ -1,7 +1,12 @@
 'use strict';
+
+const { describe } = require('node:test');
+
+describe('episode-rating.test.js', () => {
+'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { getEpisodeRating, warm, _test } = require('../meta/episodeRating');
+const { getEpisodeRating, warm, _test } = require('../../meta/episodeRating');
 
 const ep = (season, episode, score, airDate, votes) => ({ season, episode, score, airDate: airDate || null, votes: votes || null });
 const day = s => _test.airDay(s);
@@ -231,4 +236,5 @@ test('anime asked by absolute number is mapped back to the numbering Nuvio shows
     const none = {};
     assert.equal(await getEpisodeRating('tt0000040:1:30', 'k', none), null);
     assert.equal(none.result, 'no_rating_for_episode');
+});
 });

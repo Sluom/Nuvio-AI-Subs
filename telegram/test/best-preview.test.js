@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 test('two fresh /best previews follow changed slots while preserving ordinary list, order and first-slot pin', async (t) => {
   const express = require('express');
   const axios = require('axios');
-  const { settings, database, sourcePins, prefetch } = require('../core/core');
+  const { settings, database, sourcePins, prefetch } = require('../../core/core');
   const empty = async () => [];
   let slot = 'subdl',
     searches = 0,
@@ -57,7 +57,7 @@ test('two fresh /best previews follow changed slots while preserving ordinary li
     ['subdl', 'getSubDL'],
     ['subsource', 'getSubSource']
   ]) {
-    t.mock.method(require('../sources/' + site), method, async ({ languages, language }) => {
+    t.mock.method(require('../../sources/' + site), method, async ({ languages, language }) => {
       if ((site === 'subdl' && !languages?.includes('AR')) || (site === 'subsource' && language !== 'arabic'))
         return [];
       searches++;
@@ -69,9 +69,9 @@ test('two fresh /best previews follow changed slots while preserving ordinary li
     ['wyzie', 'getWyzieAss'],
     ['hebHindi', 'getHebHindiSubs']
   ]) {
-    t.mock.method(require('../sources/' + module), method, empty);
+    t.mock.method(require('../../sources/' + module), method, empty);
   }
-  const { shared } = require('../ai/ai');
+  const { shared } = require('../../ai/ai');
   t.mock.method(shared, 'fetchAndExtractSub', async (url) => {
     const text = url === items.subdl.url ? 'عاد «علي» إلى البيت.' : 'قالت ليلى إنها هنا.';
     return Array.from(
@@ -87,7 +87,7 @@ test('two fresh /best previews follow changed slots while preserving ordinary li
         text
     ).join('\n\n');
   });
-  const app = require('../index');
+  const app = require('../../index');
   const route = app._router.stack.find((s) => [s.route?.path].flat().includes('/subtitles/:type/:reqId(*)')).route
     .stack[0].handle;
   async function preview() {
@@ -108,7 +108,7 @@ test('two fresh /best previews follow changed slots while preserving ordinary li
     );
     return res.body.subtitles.filter((s) => s.url.includes('/stream-ara.srt'));
   }
-  const original = require('../sources/araFetch');
+  const original = require('../../sources/araFetch');
   const args = {
     imdbId: 'tt9023456',
     season: '1',

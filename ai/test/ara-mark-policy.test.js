@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const root = path.resolve(__dirname, '..');
+const root = path.resolve(__dirname, '../..');
 const reference = process.env.NUVIO_TRANSLATOR_REFERENCE;
 const prefixes = ['و', 'ف', 'ب', 'ل', 'ك', 'أ', 'وب', 'ول', 'وك', 'فب', 'فل', 'فك'];
 const cases = [];
@@ -169,7 +169,7 @@ function loadPipeline(t, checkout, cases) {
 function nestedAmbiguousCases() {
   // The production export is the union of the ambiguity and exclusion lists.
   // Include the interrogative alef form derived by the production prefix rule.
-  const words = [...new Set([...require('../ai/name-book').EXCLUDE_RAW.split(/\s+/), 'أليس'])];
+  const words = [...new Set([...require('../../ai/name-book').EXCLUDE_RAW.split(/\s+/), 'أليس'])];
   const fixtures = [];
   for (const [open, close] of [
     ['"', '"'],

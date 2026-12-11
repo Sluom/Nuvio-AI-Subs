@@ -67,12 +67,12 @@ const load = Module._load;
 Module._load = function(request,...rest) {
   return request === 'mongodb' ? {MongoClient:FakeMongo} : load.call(this,request,...rest);
 };
-const { database: db, prefetch } = require('../core/core');
+const { database: db, prefetch } = require('../../core/core');
 Module._load = load;
-const bot = require('../telegram/tgbot');
-const notify = require('../telegram/tgnotify').notify;
-const core = require('../core/ara-clear');
-const { keyOf } = require('../core/ai-jobs');
+const bot = require('../../telegram/tgbot');
+const notify = require('../../telegram/tgnotify').notify;
+const core = require('../../core/ara-clear');
+const { keyOf } = require('../../core/ai-jobs');
 
 const url = filename => 'https://dl.subdl.com/' + filename + '.srt';
 const output = text => ({ data:{ candidates:[{ content:{ parts:[{ text:JSON.stringify(text) }] } }] } });
@@ -84,16 +84,16 @@ const legacyKey = (id,ext,u) => 'ARA-' + ext.toUpperCase() + '_' + id + '_' + u 
 const orderKey = id => 'corr_pins_' + id + corrector().TRACKS_TAG;
 const maps = (id,u) => core.mapKeys(id,u,corrector().CORRECTOR_REV);
 const rawKey = (id,n) => id + '_track' + n + corrector().TRACKS_TAG;
-const corrector = () => require('../ai/corrector');
-const shared = () => require('../ai/ai').shared;
+const corrector = () => require('../../ai/corrector');
+const shared = () => require('../../ai/ai').shared;
 const sleep = () => new Promise(r => setTimeout(r,5));
 async function until(check) {
   for(let n=0;n<300;n++) { const r=await check(); if(r) return r; await sleep(); }
   assert.fail('background work did not finish');
 }
 function reload() {
-  for(const mod of ['../index','../ai/corrector','../ai/ai']) delete require.cache[require.resolve(mod)];
-  return require('../index');
+  for(const mod of ['../../index','../../ai/corrector','../../ai/ai']) delete require.cache[require.resolve(mod)];
+  return require('../../index');
 }
 function rig(t, altId) {
   t.mock.method(express.application, 'listen', () => ({}));
@@ -102,7 +102,7 @@ function rig(t, altId) {
   t.mock.method(notify,'modelEvent', () => {});
   t.mock.method(notify,'titleOf', async () => 'Fixture');
   t.mock.method(notify,'describeEpisode', async () => ({ text:'Fixture episode',alt:null }));
-  const src = require('../sources/araFetch');
+  const src = require('../../sources/araFetch');
   t.mock.method(src,'getRawArabicSubContent',async()=>captions);
   t.mock.method(axios,'get',async()=>({data:Buffer.from(captions),status:200,headers:{'content-type':'text/plain'}}));
   const calls=[], messages=[];
@@ -390,7 +390,7 @@ test('an old batch ZIP still downloads a legacy result that remains stored after
   assert.equal((await db.loadDoc('job',key)).content,old);
   assert.equal(await db.loadDoc('job',jobKey(id,'srt',2)),null);
 
-  const {packs,downloads}=require('../telegram/tglibrary');
+  const {packs,downloads}=require('../../telegram/tglibrary');
   const Zip=require('adm-zip');
   let menu, archive;
   packs.init({slugTitle:downloads.slugTitle,fileNameOf:downloads.fileNameOf,

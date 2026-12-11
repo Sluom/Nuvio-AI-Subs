@@ -3,17 +3,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const axios = require('axios');
 const express = require('express');
-const { externalTracks, database, prefetch } = require('../core/core');
-const { _test } = require('../meta/episodeRating');
-const { shared } = require('../ai/ai');
+const { externalTracks, database, prefetch } = require('../../core/core');
+const { _test } = require('../../meta/episodeRating');
+const { shared } = require('../../ai/ai');
 
 test('the rating badge is added only to the live playback copy of ASS and SRT tracks', async t => {
   _test.reset();
   t.mock.method(express.application, 'listen', () => ({}));
   t.mock.method(prefetch, 'scheduleNextEpisodePrefetch', () => {});
   let rawBody;
-  t.mock.method(require('../sources/araFetch'), 'getRawArabicSubContent', async () => rawBody);
-  const app = require('../index');
+  t.mock.method(require('../../sources/araFetch'), 'getRawArabicSubContent', async () => rawBody);
+  const app = require('../../index');
   const route = path => app._router.stack.find(s => [s.route?.path].flat().includes(path)).route.stack[0].handle;
   const respond = () => ({ setHeader() {}, set() {}, type() { return this; }, send(content) { this.content = content; } });
 

@@ -2,8 +2,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const axios = require('axios');
-const { displayTrackNumber, fromPath } = require('../core/ai-jobs');
-const { database: db, settings, aiSourcePins, prefetch } = require('../core/core');
+const { displayTrackNumber, fromPath } = require('../../core/ai-jobs');
+const { database: db, settings, aiSourcePins, prefetch } = require('../../core/core');
 
 const episode = 'tt9201901:1:1';
 const url = 'https://dl.subdl.com/subtitle/fiction.zip';
@@ -52,9 +52,9 @@ function harness(t) {
     process.env.TELEGRAM_BOT_TOKEN = 'test-fixture';
     process.env.TELEGRAM_CHAT_ID = '123';
     try {
-      notify = require('../telegram/tgnotify').notify;
-      downloads = require('../telegram/tglibrary').downloads;
-      bot = require('../telegram/tgbot');
+      notify = require('../../telegram/tgnotify').notify;
+      downloads = require('../../telegram/tglibrary').downloads;
+      bot = require('../../telegram/tgbot');
     } finally {
       if (oldToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN; else process.env.TELEGRAM_BOT_TOKEN = oldToken;
       if (oldChat === undefined) delete process.env.TELEGRAM_CHAT_ID; else process.env.TELEGRAM_CHAT_ID = oldChat;

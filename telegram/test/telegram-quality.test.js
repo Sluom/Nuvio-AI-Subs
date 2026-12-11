@@ -1,10 +1,15 @@
 'use strict';
+
+const { describe } = require('node:test');
+
+describe('best-quality.test.js', () => {
+'use strict';
 const test = require('node:test'),
   assert = require('node:assert/strict');
-const { grade, verifyNames, sdhPenalty, commonBasis } = require('../telegram/best-quality');
-const { markProfile } = require('../sources/mark-profile');
+const { grade, verifyNames, sdhPenalty, commonBasis } = require('../../telegram/best-quality');
+const { markProfile } = require('../../sources/mark-profile');
 const { scenes, bestProfile, bestSignature, episodeWinner, deepEpisodes, episodeCatalog, parseJudgement } =
-  require('../telegram/tgsearch').bestEvidence;
+  require('../../telegram/tgsearch').bestEvidence;
 const perfect = { language: 100, coverage: 100, punctuation: 100, accuracy: 100, reading: 100, reference: 'en' };
 for (const [names, egypt, sdh, score] of [
   [100, 0, 0, 100],
@@ -163,8 +168,8 @@ test('missing references and malformed judgements never invent scores; weak veri
 });
 
 test('two-stage examination scores each actual package independently and returns partial results under deadline', async (t) => {
-  const search = require('../telegram/tgsearch'),
-    { shared } = require('../ai/ai'),
+  const search = require('../../telegram/tgsearch'),
+    { shared } = require('../../ai/ai'),
     axios = require('axios');
   const sceneData = fixture('srt', true, 42),
     alternate = sceneData.replaceAll('اليوم', 'غداً');
@@ -267,8 +272,8 @@ test('two-stage examination scores each actual package independently and returns
 });
 
 test('season coverage inspects availability only, including uncertain and missing releases', async (t) => {
-  const search = require('../telegram/tgsearch');
-  const shared = require('../ai/ai').shared;
+  const search = require('../../telegram/tgsearch');
+  const shared = require('../../ai/ai').shared;
   const base = 'https://dl.subdl.com/subtitle/';
   const track = { source: 'subdl', ext: 'srt', url: base + '100.zip', name: 'Group S01 WEB-DL' };
   const rows = new Map([
@@ -289,7 +294,7 @@ test('season coverage inspects availability only, including uncertain and missin
   t.mock.method(shared, 'subtitleEntryNames', async (url) => [
     'S0' + url.slice(base.length, base.length + 1) + 'E01.srt'
   ]);
-  t.mock.method(require('../sources/subdl'), 'fetchOfficial', async ({ season, episode }) => {
+  t.mock.method(require('../../sources/subdl'), 'fetchOfficial', async ({ season, episode }) => {
     catalogCalls.push(episode);
     if (season === 5) throw Error('temporary catalog outage');
     return rows.has(season) ? [rows.get(season)] : [];
@@ -310,8 +315,8 @@ test('season coverage inspects availability only, including uncertain and missin
 });
 
 test('regular SRT and ASS prefer measurable marking within a release tier and preserve a matching pin', async (t) => {
-  const ara = require('../sources/araFetch');
-  const { settings } = require('../core/core');
+  const ara = require('../../sources/araFetch');
+  const { settings } = require('../../core/core');
   const get = settings.get.bind(settings);
   t.mock.method(settings, 'get', (k) => (/^(srt|ass)_slots$/.test(k) ? 'subdl' : get(k)));
   for (const ext of ['srt', 'ass']) {
@@ -411,8 +416,8 @@ test('an unmarked competitor cannot hide swapped mark types on another track', (
 });
 
 test('Telegram result pages retain format buttons, witness, coverage-only action and explicit pin confirmation', async (t) => {
-  const { createBestMenu } = require('../telegram/tgnotify');
-  const { sourcePins } = require('../core/core');
+  const { createBestMenu } = require('../../telegram/tgnotify');
+  const { sourcePins } = require('../../core/core');
   const tracks = ['srt', 'ass'].flatMap((ext) =>
     Array.from({ length: 4 }, (_, i) => ({
       ext,
@@ -584,8 +589,8 @@ test('prefix witnesses keep full names and exclude unsupported splits and ambigu
 });
 
 test('pin recommendations require independent packages scoring a shared extra episode', async (t) => {
-  const search = require('../telegram/tgsearch');
-  const { shared } = require('../ai/ai');
+  const search = require('../../telegram/tgsearch');
+  const { shared } = require('../../ai/ai');
   const tracks = [1, 2].map((i) => ({
     source: 'subdl',
     ext: 'srt',
@@ -691,4 +696,289 @@ test('marked and bare occurrences of the same Arabic name share the coverage den
     evidence.witnesses.map((w) => w.start),
     claims.slice(0, 6).map((c) => c.start)
   );
+});
+});
+
+describe('best-evidence.test.js', () => {
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {alignment, scenes, evidence, packEpisodes, spellingPenalty, episodeScore, episodeWinner} = require('../../telegram/tgsearch').bestEvidence;
+
+function profile(text, transform = t=>t) {
+  const cues = Array.from({length:120},(_,i)=>{
+    const time=i*5+i%7;
+    return {start:transform(time),end:transform(time+2),text:text+' '+i,top:false};
+  }).sort((a,b)=>a.start-b.start);
+  return {lines:cues,cues};
+}
+test('aligns frame-rate drift, keeps individual reference and falls back for other files',()=>{
+  const ref = profile('reference');
+  const valid = profile('العربية',t=>(t+30)*25/24);
+  const invalid = profile('أخرى',t=>t*2+4000);
+  assert.ok(alignment(ref.lines,valid.lines));
+  assert.equal(alignment(ref.lines,invalid.lines),null);
+  const [good,bad]=scenes([valid,invalid],[{language:'ja',profile:ref}],3);
+  assert.equal(good.length,3);
+  assert.ok(good.every(s=>s.reference.length && s.arabic.length));
+  assert.ok(bad.every(s=>!s.reference.length && s.arabic.length));
+  assert.deepEqual(evidence(good[0],{verdict:'kept',ref:0,ar:0}).text,
+    good[0].reference[0].text+'\n'+good[0].arabic[0].text);
+  assert.equal(evidence(good[0],{verdict:'changed',ref:999,ar:0}),null);
+  assert.equal(evidence(bad[0],{verdict:'changed',ref:0,ar:0}),null);
+});
+
+test('one unaligned file does not erase verified accuracy in a close comparison',()=>{
+  const a={common:78,accuracy:98,reference:'ja'}, b={common:82,accuracy:60,reference:'ja'};
+  assert.equal(episodeWinner([a,b,{common:64,reference:null}]),a);
+  assert.equal(episodeWinner([a,b,{common:80,reference:null}]),null);
+  assert.equal(episodeWinner([a,{...a}]),null);
+});
+
+test('only unambiguous season, episode and format can confirm a distant archive member',()=>{
+  const pack=packEpisodes(['S01E01.srt','folder/S01E12.srt','Season 2/13.srt','13.srt','S01E13.ass','other/S01E12.srt','S01E20.srt'],1,'srt');
+  assert.equal(pack.get(1),'S01E01.srt');
+  assert.equal(pack.get(12),null);
+  assert.equal(pack.get(13),undefined);
+  assert.equal(pack.get(20),'S01E20.srt');
+});
+
+test('reads only the named subtitle from a multi-season pack', async t => {
+  const Zip = require('adm-zip');
+  const { shared } = require('../../ai/ai');
+  const zip = new Zip();
+  zip.addFile('S01E12.srt',Buffer.from('الموسم الأول'));
+  zip.addFile('S02E12.srt',Buffer.from('الموسم الثاني'));
+  const bytes = zip.toBuffer();
+  t.mock.method(shared.axios,'get',async()=>({status:200,data:bytes,headers:{}}));
+  const url = 'https://dl.subdl.com/exact-member-test.zip';
+  assert.equal(await shared.subtitleArchiveMember(url,'','S02E12.srt'),'الموسم الثاني');
+  assert.equal(await shared.subtitleArchiveMember(url,'','S03E12.srt'),null);
+});
+
+test('five distinct spellings apply one silent deduction to the score and winner', () => {
+  const cues = ['فى', 'الذى', 'التى', 'وفى', 'والذى', 'والتى'].map(text => ({text}));
+  assert.equal(spellingPenalty([...cues.slice(0, 4), cues[0]]), 0);
+  assert.equal(spellingPenalty(cues.slice(0, 5)), 40);
+  const flagged = {common: 94, accuracy: 94, reference: 'en', spellingPenalty: spellingPenalty(cues)};
+  const clean = {common: 80, accuracy: 80, reference: 'en'};
+  assert.equal(episodeScore(flagged, true), 54);
+  assert.equal(episodeScore(flagged, false), 54);
+  assert.equal(episodeScore({...flagged, common: 21}, false), 0);
+  assert.equal(episodeWinner([flagged, clean]), clean);
+  const unaligned = {...clean, reference: null};
+  assert.equal(episodeWinner([flagged, unaligned]), unaligned);
+});
+});
+
+describe('ai-source-priority.test.js', () => {
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const axios = require('axios');
+const { database: db, settings, aiSourcePins, sourcePins, prefetch } = require('../../core/core');
+const { notify } = require('../../telegram/tgnotify');
+
+const sites = {
+    dl: ['https://dl.subdl.com/subtitle/', 'subdl'],
+    subs: ['https://api.subsource.net/api/v1/subtitles/', 'subsource'],
+    os: ['https://subs.strem.io/', 'os_mirror'],
+    legacy: ['https://dl.opensubtitles.org/en/download/sub/', 'os_legacy']
+};
+const candidate = (site, id, ext, extras = {}) => ({
+    url: sites[site][0] + id + '.' + ext,
+    fileName: id + '.' + ext, lang: 'eng', format: ext,
+    _source: sites[site][1], ...extras
+});
+const legacy = item => ({
+    SubDownloadLink: item.url, SubFileName: item.fileName,
+    SubFormat: item.format, IDSubtitleFile: item.url
+});
+const turn = () => new Promise(setImmediate);
+const latch = () => { let resolve; const pending = new Promise(r => { resolve = r; }); return { pending, resolve }; };
+let next = 0;
+
+function setup(t, {
+    dl = [], subs = [], os = [], fallback = [], pri = [], rejected = [], pins = [],
+    enable = true, arabic = { srt: [], ass: [], correctorSrt: [] }
+} = {}) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const calls = [], writes = new Map();
+    const id = 'tt815' + String(++next).padStart(4, '0');
+    const get = settings.get.bind(settings);
+    t.mock.method(settings, 'get', key => key === 'show_ai_always' ? enable : get(key));
+    t.mock.method(require('express').application, 'listen', () => ({}));
+    t.mock.method(require('../../sources/araFetch'), 'getArabicSubsForCorrection', async () => arabic);
+    t.mock.method(require('../../sources/hebHindi'), 'getHebHindiSubs', async () => pri);
+    t.mock.method(require('../../sources/subdl'), 'getSubDL', async args => {
+        assert.equal(args.imdbId, id);
+        calls.push('dl');
+        return await (typeof dl === 'function' ? dl() : dl);
+    });
+    t.mock.method(require('../../sources/subsource'), 'getSubSource', async args => {
+        assert.equal(args.imdbId, id);
+        assert.equal(args.language, 'english');
+        calls.push('subs');
+        return await (typeof subs === 'function' ? subs() : subs);
+    });
+    t.mock.method(axios, 'get', async (url, opts) => {
+        if (url.startsWith('https://opensubtitles-v3.strem.io/subtitles/')) {
+            calls.push('os');
+            return { data: { subtitles: await (typeof os === 'function' ? os() : os) } };
+        }
+        if (opts?.responseType === 'arraybuffer') {
+            calls.push('download:' + url);
+            assert.ok(pins.length, 'normal search must not download subtitle files');
+            return { status: 200, data: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nvalid pinned subtitle\n') };
+        }
+        return { data: {} };
+    });
+    t.mock.method(global, 'fetch', async url => {
+        assert.match(url, /^https:\/\/rest\.opensubtitles\.org\/search\//);
+        calls.push('legacy');
+        return { ok: true, json: async () => fallback.map(legacy) };
+    });
+    t.mock.method(aiSourcePins, 'forSeries', async () => pins);
+    t.mock.method(sourcePins, 'forSeries', async () => []);
+    t.mock.method(prefetch, 'alternateEpisodeListId', async () => null);
+    t.mock.method(notify, 'titleOf', async () => '');
+    t.mock.method(db, 'loadDoc', async () => null);
+    t.mock.method(db, 'saveDoc', async () => true);
+    t.mock.method(db, 'loadList', async (_key, hash) => hash === 'ai-slots'
+        ? { pool: [], slots: [], rejected, repairs: [] } : null);
+    t.mock.method(db, 'saveList', async (key, hash, _id, data) => {
+        if (hash === 'ai-slots') writes.set(key, data);
+        return true;
+    });
+    const filename = require.resolve('../../index');
+    delete require.cache[filename];
+    const app = require(filename);
+    const route = app._router.stack.find(s => [s.route?.path].flat().includes('/subtitles/:type/:reqId(*)')).route.stack[0].handle;
+    return {
+        calls, writes,
+        start: async () => {
+            const res = { set(){}, setHeader(){}, json(value){this.body=value;return value;} };
+            await route({ params: { type:'movie', reqId:id+'.json' }, query:{ bgq:'1', manual:'1' },
+                headers:{host:'nuvio.test'} }, res);
+            return res.body.subtitles;
+        },
+        async done(promise) {
+            await turn();
+            for (let i = 0; i < 3; i++) { t.mock.timers.tick(1000); await turn(); }
+            return promise;
+        }
+    };
+}
+const sources = (tracks, ext) => tracks.filter(x => x.id.startsWith('nuvio-ai-' + ext))
+    .map(track => new URL(track.url).searchParams.get('url'));
+const pool = (f, ext) => [...f.writes.entries()].find(([key]) => key.includes(':' + ext + ':'))?.[1].pool || [];
+
+test('AI starts the three English providers concurrently and selects SubDL, SubSource, then OS for both formats', async t => {
+    const slow = latch(), medium = latch(), fast = latch();
+    const dl = [candidate('dl','dl-sdh','srt'), candidate('dl','dl','ass')];
+    const subs = [candidate('subs','subs','srt'), candidate('subs','subs','ass')];
+    const os = ['srt', 'ass'].flatMap(ext => [0,1,2,3].map(i => candidate('os','os-'+i,ext,{_source:undefined})));
+    const f = setup(t,{dl:() => slow.pending, subs:() => medium.pending, os:() => fast.pending});
+    const p = f.start();
+    await turn();
+    assert.deepEqual([...f.calls].sort(), ['dl','os','subs']);
+    fast.resolve(os); await turn();
+    medium.resolve(subs); await turn();
+    assert.equal(f.calls.includes('legacy'), false, 'do not decide before SubDL responds');
+    slow.resolve(dl);
+    const tracks = await f.done(p);
+    for (const ext of ['srt','ass']) {
+        const expected = [...dl,...subs,...os].filter(x => x.format === ext).slice(0,4).map(x => x.url);
+        assert.deepEqual(sources(tracks, ext), expected);
+    }
+    assert.equal(f.calls.includes('legacy'), false);
+    assert.equal(tracks.find(x=>x.id==='nuvio-ai-ass-3').source, 'opensubtitles');
+    assert.deepEqual(tracks.filter(x=>x.id.startsWith('nuvio-ai-ass')).map(x=>new URL(x.url).searchParams.get('track')),['7','8','9','10']);
+});
+
+for (const short of ['srt','ass']) {
+    test(`only the shortage in ${short.toUpperCase()} admits legacy entries after primary results`, async t => {
+        const full = short === 'ass' ? 'srt' : 'ass';
+        const primary = [candidate('dl','first',short), candidate('subs','second',short)];
+        const primaryFull = [0,1,2,3].map(i => candidate('os','full-'+i,full));
+        const fallback = [candidate('legacy','backup-a',short),candidate('legacy','backup-b',short),candidate('legacy','ignored',full)];
+        const f = setup(t,{dl:primary.slice(0,1),subs:primary.slice(1),os:primaryFull,fallback});
+        const tracks = await f.done(f.start());
+        assert.deepEqual(sources(tracks,short), [...primary, ...fallback.slice(0,2)].map(x => x.url));
+        assert.deepEqual(sources(tracks,full), primaryFull.map(x => x.url));
+        assert.ok(f.calls.includes('legacy'));
+        assert.equal(pool(f,full).some(x => x._source === 'os_legacy'),false);
+    });
+}
+
+test('invalid, duplicate and previously rejected hits do not prevent English fallback', async t => {
+    const dl = candidate('dl','same','ass');
+    const blocked = candidate('subs','rejected','ass');
+    const broken = candidate('os','invalid','ass',{url:'not-a-url'});
+    const flagged = candidate('os','known-bad','ass',{_bad:true});
+    const srtRow = candidate('os','ordinary','srt');
+    const backup = ['ass','srt'].flatMap(ext => [1,2,3].map(i => candidate('legacy','rescue-'+i,ext)));
+    const f = setup(t,{dl:[dl],subs:[dl,blocked],os:[broken,flagged,srtRow],rejected:[blocked.url],fallback:backup});
+    const tracks = await f.done(f.start());
+    assert.deepEqual(sources(tracks,'ass'),[dl,...backup.filter(x=>x.format==='ass')].map(x=>x.url));
+    assert.deepEqual(sources(tracks,'srt'),[srtRow,...backup.filter(x=>x.format==='srt')].map(x=>x.url));
+});
+
+test('ordinary non-English slots keep their order and Hebrew first slots count toward the SRT limit', async t => {
+    const heb = [candidate('os','he1','srt',{lang:'heb'}),candidate('os','he2','srt',{lang:'heb'})];
+    const english = [candidate('dl','en1','srt'),candidate('subs','en2','srt')];
+    const ass = [0,1,2,3].map(i => candidate('os','full-'+i,'ass'));
+    const french = candidate('os','fr','srt',{lang:'fre'});
+    const german = candidate('dl','de','srt',{lang:'ger'});
+    const hindi = candidate('os','hi','srt',{lang:'hin'});
+    const f = setup(t,{dl:[english[0],german],subs:[english[1]],os:[...ass,french],pri:[...heb,hindi]});
+    const tracks = await f.done(f.start());
+    assert.deepEqual(sources(tracks,'srt'),[...heb,...english].map(x=>x.url));
+    assert.deepEqual(pool(f,'srt').map(x=>x.url),[...heb,...english,french,german,hindi].map(x=>x.url));
+    assert.equal(f.calls.includes('legacy'),false);
+});
+
+test('AI off with Arabic available does not start English searches or change the Arabic list', async t => {
+    const f = setup(t,{enable:false,arabic:{srt:[candidate('dl','arabic','srt',{lang:'ara'})],ass:[],correctorSrt:[]}});
+    const tracks = await f.done(f.start());
+    assert.equal(tracks.length,2);
+    assert.ok(tracks.every(x=> /\/stream-(ara|raw)\.srt/.test(x.url)));
+    assert.deepEqual(f.calls,[]);
+});
+
+test('without Arabic the existing AI fallback still searches the three providers', async t => {
+    const f = setup(t,{enable:false,dl:[candidate('dl','no-ar','srt')],fallback:[candidate('legacy','backup','ass')]});
+    const tracks = await f.done(f.start());
+    assert.ok(['dl','subs','os','legacy'].every(x=>f.calls.includes(x)));
+    assert.equal(sources(tracks,'srt').length,1);
+    assert.equal(sources(tracks,'ass').length,1);
+});
+
+test('an explicit legacy pin remains available ahead of the ordinary provider order', async t => {
+    const pin = candidate('legacy','pinned-release','srt');
+    const full = ['srt','ass'].flatMap(ext=>[1,2,3,4].map(i=>candidate('os','normal-'+i,ext)));
+    const f = setup(t,{os:full,fallback:[pin],pins:[{kind:'srt',track:1,lang:'eng',site:'os_legacy',name:pin.fileName}]});
+    const tracks = await f.done(f.start());
+    assert.equal(sources(tracks,'srt')[0],pin.url);
+    assert.equal(tracks.find(x=>x.sourcePinned)?.id,'nuvio-ai-srt-1');
+    assert.ok(f.calls.includes('download:'+pin.url));
+    assert.equal(pool(f,'ass').some(x=>x._source==='os_legacy'), false);
+});
+
+for (const ext of ['srt', 'ass']) {
+    test(`${ext.toUpperCase()} fills four slots when the first 19 of 23 primary candidates were rejected`, async t => {
+        const other = ext === 'srt' ? 'ass' : 'srt';
+        const rejected = Array.from({length:19}, (_, i) => candidate('dl','rejected-'+i,ext));
+        const dl = candidate('dl','valid-dl',ext);
+        const subs = candidate('subs','valid-subs',ext);
+        const os = [candidate('os','valid-os-1',ext),candidate('os','valid-os-2',ext)];
+        const completeOther = Array.from({length:4}, (_, i) => candidate('os','other-'+i,other));
+        const f = setup(t,{dl:[...rejected,dl],subs:[subs],os:[...os,...completeOther],rejected:rejected.map(x=>x.url)});
+        const tracks = await f.done(f.start());
+        const expected = [dl,subs,...os].map(x=>x.url);
+        assert.deepEqual(sources(tracks,ext),expected);
+        assert.deepEqual(pool(f,ext).map(x=>x.url),expected);
+        assert.equal(f.calls.includes('legacy'),false,'the four valid primary candidates are sufficient');
+    });
+}
 });

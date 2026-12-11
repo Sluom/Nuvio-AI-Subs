@@ -2,9 +2,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const axios = require('axios');
-const { database: db, settings, aiSourcePins, sourcePins } = require('../core/core');
-const ara = require('../sources/araFetch');
-const { notify } = require('../telegram/tgnotify');
+const { database: db, settings, aiSourcePins, sourcePins } = require('../../core/core');
+const ara = require('../../sources/araFetch');
+const { notify } = require('../../telegram/tgnotify');
 const release = 'Fixture.S01E02.Group';
 const fallbackName = 'Other.S01E02.Backup';
 const srt = '1\n00:00:01,000 --> 00:00:03,000\nFixture subtitle.\n';
@@ -40,15 +40,15 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
   const writes = [], events = [], verified = [];
   t.mock.method(settings, 'get', key => key === 'show_ai_always' ? enabled : get(key));
   t.mock.method(ara, 'getArabicSubsForCorrection', async () => ({ srt: [], ass: [], correctorSrt: [] }));
-  t.mock.method(require('../sources/subdl'), 'getSubDL', async ({ imdbId, season, episode }) => {
+  t.mock.method(require('../../sources/subdl'), 'getSubDL', async ({ imdbId, season, episode }) => {
     const f = cases.get([imdbId, season, episode].join(':'));
     if (!f) return [];
     f.searches++;
     return f.sources(f.searches);
   });
-  t.mock.method(require('../sources/subsource'), 'getSubSource', async () => []);
-  t.mock.method(require('../sources/hebHindi'), 'getHebHindiSubs', async () => []);
-  t.mock.method(require('../core/core').prefetch, 'alternateEpisodeListId', async () => null);
+  t.mock.method(require('../../sources/subsource'), 'getSubSource', async () => []);
+  t.mock.method(require('../../sources/hebHindi'), 'getHebHindiSubs', async () => []);
+  t.mock.method(require('../../core/core').prefetch, 'alternateEpisodeListId', async () => null);
   t.mock.method(aiSourcePins, 'forSeries', async id => cases.get(id)?.pins || []);
   t.mock.method(aiSourcePins, 'changedSince', async () => false);
   t.mock.method(aiSourcePins, 'remove', async () => assert.fail('a missing AI pin was removed'));
@@ -86,7 +86,7 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
     return { data: {} };
   });
 
-  const app = require('../index');
+  const app = require('../../index');
   const route = app._router.stack.find(s => [s.route?.path].flat().includes('/subtitles/:type/:reqId(*)')).route.stack[0].handle;
   let number = 0;
   function fixture({ ext = 'srt', initially = true, payload = () => ext === 'ass' ? ass : srt,
@@ -183,7 +183,7 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
 });
 
 test('priority AI retry uses ARA wait policy even when the ordinary budget has run out', async () => {
-  const { createPinRetry } = require('../core/ai-pin-retry');
+  const { createPinRetry } = require('../../core/ai-pin-retry');
   const waits = [];
   const find = createPinRetry({ waits:[10000,20000], cooldown:1800000, budget:60000,
     now: () => 65000, sleep: async ms => waits.push(ms) });
@@ -198,7 +198,7 @@ test('priority AI retry uses ARA wait policy even when the ordinary budget has r
 });
 
 test('Hebrew and Hindi pin retries search the exact provider, not the cached general list', async t => {
-  const { getHebHindiPinSources } = require('../sources/hebHindi');
+  const { getHebHindiPinSources } = require('../../sources/hebHindi');
   const calls = [];
   const args = { type: 'series', targetId: 'tt8234100:1:2' };
   t.mock.method(axios, 'get', async url => {
