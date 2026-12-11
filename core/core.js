@@ -67,6 +67,14 @@ const database = (() => {
           await ensureTtlIndex(d, 'docs', 'updatedAt_1', ttlSeconds);
           await ensureTtlIndex(d, 'maps', 'updatedAt_1', ttlSeconds);
           primaryDb = d;
+          // Only active episode tickets have jobUntil. Batch checkpoints and
+          // report buttons deliberately have no TTL.
+          void Promise.resolve(d.collection('telegramBatches').createIndex({ jobUntil: 1 }, {
+            name: 'episode_lease_ttl', expireAfterSeconds: 0
+          })).catch(e => console.log('[MongoDB] batch episode lease index: ' + e.message));
+          void Promise.resolve(d.collection('telegramBatches').createIndex({ chat: 1, pending: 1 }, {
+            name: 'pending_batch_reports', partialFilterExpression: { pending: true }
+          })).catch(e => console.log('[MongoDB] batch report index: ' + e.message));
           void Promise.resolve(d.collection('docs').createIndex({ 'value.ai.id': 1 }, {
             name: 'ai_job_episode_lookup', partialFilterExpression: { 'value.ai.id': { $exists: true } }
           })).catch(e => console.log('[MongoDB] AI job index: ' + e.message));
@@ -951,7 +959,8 @@ const settings = (() => {
     search_model: { env: 'SEARCH_GEMINI_MODEL', fromEnv: trimEnv, def: '' },
     corrector_model: { env: null, fromEnv: trimEnv, def: '' },
     serpapi_key: { env: 'SERPAPI_KEY', fromEnv: trimEnv, def: '' },
-    show_ai_always: { env: 'SHOW_AI_ALWAYS', fromEnv: v => v === '1', def: false }
+    show_ai_always: { env: 'SHOW_AI_ALWAYS', fromEnv: v => v === '1', def: false },
+    persistent_batches: { env: null, def: true }
   };
 
   let overrides = {};

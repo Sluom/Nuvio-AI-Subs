@@ -374,7 +374,7 @@ function aiTrackMeta(item) {
     return { site: d._site || d._source || '', name: d.name || '', pinLang: d.lang || '' };
 }
 
-function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false }) {
+function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false, batchEpisode = null }) {
     const requestedKey = cacheKey;
     const aiTask = extraKeys?.aiTask;
     if (aiTask && !aiGate.begin(aiTask)) return;
@@ -435,7 +435,12 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
             } catch { }
         };
         try {
+            if (batchEpisode && !await batchEpisode.alive()) {
+                dropIfNotDone();
+                return;
+            }
             for (let round = 1; round <= roundPlan.length; round++) {
+                if (round > 1 && batchEpisode && !await batchEpisode.alive()) return;
                 const step = roundPlan[round - 1];
                 activeModel = step.model;
                 if (step.round === 1) phaseAttempts.clear();
@@ -553,6 +558,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         dropIfNotDone();
         console.error('[ARA queue] ' + (e?.name || 'Error'));
     });
+    return queued;
 }
 
 async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList, isPrefetch = false) {
@@ -2145,6 +2151,12 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
     const araVersion = isCorrector ? araClear.version(targetId) : null;
     const araBlocked = () => isCorrector && (araClear.blocked(targetId) || araVersion !== araClear.version(targetId));
     const wait = () => sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+    const dispatchOwner = req.query.nopf === '1' && /^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(req.socket?.remoteAddress || '')
+        ? req.headers['x-nuvio-batch-lease'] : null;
+    const batchPaused = () => {
+        res.setHeader('x-nuvio-batch-paused', '1');
+        return res.status(409).send('Batch dispatch paused');
+    };
     let araGeneration = null;
     if (isCorrector && araClear.validId(targetId)) {
         if (araBlocked()) return wait();
@@ -2195,59 +2207,84 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         }
     }
     if (!cached) {
-        let stored = await db.loadDoc('job', primaryCacheKey);
-        if (araGeneration && stored?.ara?.generation !== araGeneration) stored = null;
-        if (!araBlocked() && araGeneration && primaryCacheKey !== legacyUrlCacheKey && !stored?.content) {
-            // This is the first opportunity to identify a legacy URL-keyed
-            // result that was not discoverable when /clear ran.
-            const deleted = await db.deleteDoc('job', legacyUrlCacheKey);
-            if (deleted < 0) console.log('[ARA clear] could not remove a legacy result | ' + targetId);
-        }
-        if ((!stored || !stored.content) && isPinnedCorrector && !araGeneration) {
-            stored = await db.loadDoc('job', legacyUrlCacheKey);
-        }
-        if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
-            return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
-        }
-        if (araBlocked()) return wait();
-        if (!translationCache[primaryCacheKey]) {
-            if (stored && stored.content) {
-                translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true, ...(araGeneration ? { araGeneration } : {}) };
-                console.log('[MongoDB] ' + label + ' Track ' + trackNum + ': جاهز من mongo');
-            } else {
-                if (targetId) {
-                    const exempt = isPrefetch || String(req.query.nopf || '') === '1';
-                    const g = burstCheck(targetId, label + ' ' + trackNum, exempt);
-                    if (g.blocked) {
-                        console.log('[حاجز] تجاهلت ' + label + ' Track ' + trackNum + ' للحلقة ' + targetId + ': وصل بعد ' + (g.ms / 1000).toFixed(1) + ' ث من ' + g.last.desc + ' ⟵ ' + burstSrc(req));
-                        res.setHeader('Cache-Control', 'no-store');
+        let batchEpisode;
+        try {
+            if (dispatchOwner) {
+                if (typeof dispatchOwner !== 'string' || !await tgbot.batchDispatch(dispatchOwner)) return batchPaused();
+                batchEpisode = await tgbot.holdBatchEpisode([label, targetId, trackNum].join('|'));
+                if (!batchEpisode) return wait(); // a previous server still owns this exact episode/track
+            }
+            let stored = await db.loadDoc('job', primaryCacheKey);
+            if (araGeneration && stored?.ara?.generation !== araGeneration) stored = null;
+            if (!araBlocked() && araGeneration && primaryCacheKey !== legacyUrlCacheKey && !stored?.content) {
+                // This is the first opportunity to identify a legacy URL-keyed
+                // result that was not discoverable when /clear ran.
+                const deleted = await db.deleteDoc('job', legacyUrlCacheKey);
+                if (deleted < 0) console.log('[ARA clear] could not remove a legacy result | ' + targetId);
+            }
+            if ((!stored || !stored.content) && isPinnedCorrector && !araGeneration) {
+                stored = await db.loadDoc('job', legacyUrlCacheKey);
+            }
+            if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
+                return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+            }
+            if (araBlocked()) return wait();
+            if (!translationCache[primaryCacheKey]) {
+                if (stored && stored.content) {
+                    translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true, ...(araGeneration ? { araGeneration } : {}) };
+                    console.log('[MongoDB] ' + label + ' Track ' + trackNum + ': جاهز من mongo');
+                } else {
+                    if (targetId) {
+                        const exempt = isPrefetch || String(req.query.nopf || '') === '1';
+                        const g = burstCheck(targetId, label + ' ' + trackNum, exempt);
+                        if (g.blocked) {
+                            console.log('[حاجز] تجاهلت ' + label + ' Track ' + trackNum + ' للحلقة ' + targetId + ': وصل بعد ' + (g.ms / 1000).toFixed(1) + ' ث من ' + g.last.desc + ' ⟵ ' + burstSrc(req));
+                            res.setHeader('Cache-Control', 'no-store');
+                            return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+                        }
+                        console.log('[بدء] ' + label + ' Track ' + trackNum + ' ' + targetId + (isPrefetch ? ' (خلفية)' : (exempt ? ' (بوت)' : '')) + ' ⟵ ' + burstSrc(req));
+                    }
+                    const aiEnabled = !isCorrector && showAiAlways();
+                    const resumeManaged = retryAi && AI_MODELS.includes(cfg.batchCorrectorModel);
+                    const managedAi = aiEnabled || resumeManaged;
+                    // Off keeps the historical translation model; an existing
+                    // managed notification may still resume its original model.
+                    const selection = selectAiModel(managedAi, cfg.translationModel,
+                        aiEnabled ? settings.get('corrector_model') : '', managedAi ? cfg.batchCorrectorModel : '');
+                    if (!isCorrector) console.log('[AI model] ' + selection.model + (selection.unsupported ? ' (إعداد AI غير مدعوم، استخدمت 3.1 Lite)' : ''));
+                    const item = slotKey && await aiSlots.describe(slotKey, targetUrl);
+                    if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
                         return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
                     }
-                    console.log('[بدء] ' + label + ' Track ' + trackNum + ' ' + targetId + (isPrefetch ? ' (خلفية)' : (exempt ? ' (بوت)' : '')) + ' ⟵ ' + burstSrc(req));
+                    const aiTask = !isCorrector ? { ext, id: targetId, track: Number(trackNum), n: aiJobs.numberOf(ext, trackNum),
+                        url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item) } : null;
+                    const batchDispatch = dispatchOwner ? await tgbot.batchDispatch(dispatchOwner) : null;
+                    if (dispatchOwner && !batchDispatch) return batchPaused();
+                    // The database/cache lookup above can overlap another request.
+                    // Retain the original in-process gate for all streams.
+                    if (dispatchOwner && (translationCache[primaryCacheKey] || araBlocked() ||
+                        !isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version()))) return wait();
+                    const queued = startTranslationJob({
+                        cacheKey: primaryCacheKey, handler, targetUrl,
+                        userKeys: cfg.keys, userModel: isCorrector ? batchDispatch?.model || selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
+                        extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial, ...(araGeneration ? { araGeneration } : {}) },
+                        trackNum, label, targetId, kitsuId, isPrefetch, batchEpisode
+                    });
+                    if (queued && batchEpisode) {
+                        const ticket = batchEpisode;
+                        batchEpisode = null; // keep ticket while queued or running, including across a Deploy overlap
+                        void queued.finally(() => ticket.release()).catch(() => {});
+                    }
                 }
-                const aiEnabled = !isCorrector && showAiAlways();
-                const resumeManaged = retryAi && AI_MODELS.includes(cfg.batchCorrectorModel);
-                const managedAi = aiEnabled || resumeManaged;
-                // Off keeps the historical translation model; an existing
-                // managed notification may still resume its original model.
-                const selection = selectAiModel(managedAi, cfg.translationModel,
-                    aiEnabled ? settings.get('corrector_model') : '', managedAi ? cfg.batchCorrectorModel : '');
-                if (!isCorrector) console.log('[AI model] ' + selection.model + (selection.unsupported ? ' (إعداد AI غير مدعوم، استخدمت 3.1 Lite)' : ''));
-                const item = slotKey && await aiSlots.describe(slotKey, targetUrl);
-                if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
-                    return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
-                }
-                const aiTask = !isCorrector ? { ext, id: targetId, track: Number(trackNum), n: aiJobs.numberOf(ext, trackNum),
-                    url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item) } : null;
-                startTranslationJob({
-                    cacheKey: primaryCacheKey, handler, targetUrl,
-                    userKeys: cfg.keys, userModel: isCorrector ? selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
-                    extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial, ...(araGeneration ? { araGeneration } : {}) },
-                    trackNum, label, targetId, kitsuId, isPrefetch
-                });
             }
+            cached = translationCache[primaryCacheKey];
+        } catch (e) {
+            if (!dispatchOwner) throw e;
+            console.log('[دفعة] تعذر حجز تشغيل حلقة الدفعة؛ لم يُبدأ طلب جديد.');
+            return batchPaused();
+        } finally {
+            if (batchEpisode) await batchEpisode.release().catch(() => {});
         }
-        cached = translationCache[primaryCacheKey];
     }
     const isReady = !!(cached && cached.status === 'done');
     const adjDesc = (isPinnedCorrector && !isPrefetch) ? { label, targetId, trackNum, ext, tracksTag: TRACKS_TAG } : null;
@@ -2306,8 +2343,7 @@ app.all(['/stream-ara.ass', '/:config/stream-ara.ass'],
 app.listen(PORT, () => {
     console.log('✅ Nuvio AI Subs Server is LIVE on port ' + PORT);
     db.init();
-    settings.load();
-    tgbot.start();
+    tgbot.start(settings.load());
 });
 
 module.exports = app;

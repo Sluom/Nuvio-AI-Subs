@@ -2,13 +2,14 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const db = require('../core/core').database;
+const { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, HEARTBEAT_MS } = require('./batch-state');
 const srcpins = require('../core/core').sourcePins;
 const aiJobs = require('../core/ai-jobs');
 const { displayTrackNumber } = aiJobs;
 const menuTrackNumber = t => t.ai && t.ext === 'ass'
   ? displayTrackNumber(t.ext, t.track, true) : t.displayNumber || t.track;
 const aiPins = require('../core/core').aiSourcePins;
-const { supported: aiModelSupported } = require('../ai/translation-race');
+const { supported: aiModelSupported, selectAiModel } = require('../ai/translation-race');
 let aiClear = async () => ({ failed: 1 });
 const registerAiClear = fn => { aiClear = fn; };
 let lastAi = null;
@@ -21,7 +22,7 @@ async function lastAiOf() {
   if (!lastAi) lastAi = (await db.loadDoc('adj', 'last-ai'))?.d || null;
   return lastAi;
 }
-const { CORRECTOR_REV, TRACKS_TAG, isMistralModel, geminiModelFor } = require('../ai/corrector');
+const { CORRECTOR_REV, TRACKS_TAG, isMistralModel, geminiModelFor, selectCorrectorModel } = require('../ai/corrector');
 let notify = null;
 try { notify = require('./tgnotify').notify; } catch (e) { notify = null; }
 let filler = null;
@@ -41,6 +42,7 @@ const { seriesInfoFromTarget, bookKey } = require('../ai/name-book');
 const TG_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TG_CHAT = String(process.env.TELEGRAM_CHAT_ID || '').trim();
 const ENABLED = !!(TG_TOKEN && TG_CHAT);
+const batchState = createBatchState(db, TG_CHAT);
 const API = 'https://api.telegram.org/bot';
 const PORT = process.env.PORT || 7000;
 
@@ -497,13 +499,14 @@ async function onOrderCallback(cq) {
   await editMsg(cq.message, out.join('\n'));
 }
 
-async function retryEpisode(targetId, ext, track, mode, rawOverride) {
+async function retryEpisode(targetId, ext, track, mode, rawOverride, beforeStart, batch) {
   const cleared = await clearTrack(targetId, ext, track, mode === 'z');
   const type = /^tt\d+$/.test(targetId) ? 'movie' : 'series';
   const tracks = await fetchTracks(type, targetId, rawOverride).catch(() => null);
   const t = tracks && tracks.find(x => x.ext === ext && x.track === track);
   if (!t) return { state: 'notfound', cleared };
-  const started = await startPath(t.path, true);
+  if (beforeStart) await beforeStart(t);
+  const started = await startPath(t.path, true, batch);
   console.log('[إعادة تجهيز] ' + targetId + ' ' + ext.toUpperCase() + ' ' + track + (mode === 'z' ? ' (من الصفر)' : ' (الناقص فقط)') + (started === null ? ': تعذر البدء' : started ? ': بدأ' : ': جاهز') + (cleared.failed ? ' | خطوة مسح فشلت' : ''));
   return { state: started === null ? 'failed' : started ? 'started' : 'ready', cleared, selected: t };
 }
@@ -622,14 +625,19 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
   return out;
 }
 
-async function startPath(path, nopf) {
+async function startPath(path, nopf, batch) {
   try {
     const aiPath = aiJobs.fromPath(path);
     const resume = aiPath && nopf && !path.includes('&airetry=1') && settings.get('show_ai_always');
     const res = await axios.get('http://127.0.0.1:' + PORT + path + (nopf ? '&nopf=1' : '') + (resume ? '&airetry=1' : ''), {
-      headers: { 'x-forwarded-host': (ctx && ctx.host) || ('127.0.0.1:' + PORT), 'x-forwarded-proto': (ctx && ctx.proto) || 'https' },
+      headers: { 'x-forwarded-host': (ctx && ctx.host) || ('127.0.0.1:' + PORT), 'x-forwarded-proto': (ctx && ctx.proto) || 'https', ...(batch?.owner ? { 'x-nuvio-nonote': '1', 'x-nuvio-batch-lease': batch.owner } : {}) },
       timeout: START_TIMEOUT_MS, validateStatus: () => true, responseType: 'text'
     });
+    if (batch?.owner && res.headers?.['x-nuvio-batch-paused'] === '1') {
+      const e = new Error('batch dispatch no longer owned');
+      e.batchLease = true;
+      throw e;
+    }
     if (aiPath) {
       const fname = String(res.headers?.['content-disposition'] || '');
       if (res.status !== 200 || !/Trans-(?:Track|Wait|Partial)/i.test(fname)) return null;
@@ -637,6 +645,7 @@ async function startPath(path, nopf) {
     }
     return /قيد التنفيذ/.test(String(res.data || ''));
   } catch (e) {
+    if (e.batchLease) throw e;
     return null;
   }
 }
@@ -803,10 +812,13 @@ async function onGapCallback(cq) {
   await editMsg(cq.message, r.head.concat(rtl(BATCH_PICK_TEXT)).join('\n'), { inline_keyboard: trackRows(m[1], r) });
 }
 
+function batchConfigOf(raw) {
+  try { return JSON.parse(raw); } catch { return JSON.parse(decodeURIComponent(raw)); }
+}
+
 function configWithModel(raw, model) {
   try {
-    let d;
-    try { d = JSON.parse(decodeURIComponent(raw)); } catch (e) { d = JSON.parse(raw); }
+    const d = batchConfigOf(raw);
     if (!d || typeof d !== 'object') return null;
     d.batchCorrectorModel = model;
     return JSON.stringify(d);
@@ -1317,6 +1329,259 @@ const BATCH_REASONS_MAX = 8;
 const BATCH_WAITING_MAX = 6;
 const batchReports = new Map();
 const batchWaiting = new Set();
+const batchPersistence = () => settings.get('persistent_batches') === true;
+const batchStorageError = 'تعذّر حفظ حالة الدفعة في قاعدة البيانات. جرّب مرة ثانية.';
+const batchBusy = 'في دفعة نشطة أو بانتظار الاستئناف. اكتب /stop لإيقافها.';
+async function durableBatchLive() {
+  const doc = await batchState.read();
+  return !!doc?.state && new Date(doc.until) > new Date();
+}
+const batchReportKey = /^(?:[0-9a-f]{8}|[0-9a-f]{24})$/;
+const newBatchKey = () => crypto.randomBytes(12).toString('hex');
+let batchRecoveryTimer;
+let batchRecovering = false;
+let batchAdmission = false;
+
+function hydrateReport(saved) {
+  const { eps, retryRun, ...fields } = saved;
+  const rep = { ...fields, eps: [], byId: new Map(), timer: null, durable: true };
+  for (const row of eps) {
+    const rec = addRec(rep, { ...row, ...(row.res === null && row.dispatching ? { res: undefined } : {}) });
+    if (row.altId) setAlt(rep, rec, row.altId);
+  }
+  rep.retryRun = retryRun ? { stopped: retryRun.stopped, recs: retryRun.indexes.map(i => rep.eps[i]).filter(Boolean) } : null;
+  return rep;
+}
+
+function writeReport(rep, leased = false) {
+  if (!rep.durable) return Promise.resolve();
+  const saved = reportSnapshot(rep);
+  const write = (rep.reportWrite || Promise.resolve()).catch(() => {}).then(async () => {
+    rep.reportVersion = await batchState.saveReport(saved, rep.reportVersion, leased);
+  }).catch(e => {
+    if (e.code === 'REPORT_OWNERSHIP_LOST') forgetStaleReport(rep);
+    throw e;
+  });
+  rep.reportWrite = write;
+  return write;
+}
+
+function forgetStaleReport(rep) {
+  rep.reportLost = true;
+  if (rep.timer) clearTimeout(rep.timer);
+  rep.timer = null;
+  batchWaiting.delete(rep);
+  if (batchReports.get(rep.key) === rep) batchReports.delete(rep.key);
+}
+
+function persistBatch(b) {
+  if (!b.owner) return Promise.resolve();
+  const state = snapshot(b);
+  const write = (b.write || Promise.resolve()).then(async () => {
+    if (await batchState.save(b.owner, state)) {
+      b.stopped = true;
+      wakeBatch(b);
+    }
+  });
+  b.write = write;
+  return write;
+}
+
+function wakeBatch(b) {
+  if (b.timer) clearTimeout(b.timer);
+  if (b.wake) b.wake();
+}
+
+function loseBatch(b, error) {
+  if (b.lost || b.released) return;
+  b.lost = true;
+  wakeBatch(b);
+  logErr('تعذر حفظ الدفعة؛ أوقفت إطلاق حلقات جديدة', error);
+  if (error?.message !== 'batch lease lost' && !error?.batchLease) {
+    batchNotice(b, ['⚠️ تعذّر حفظ تقدم الدفعة؛ توقفت عن بدء حلقات جديدة.']);
+  }
+}
+
+function ownBatch(b, owner) {
+  b.owner = owner;
+  b.rep.durable = !!owner || !!b.rep.durable;
+  b.rep.runner = b;
+  b.rep.runKey = b.runKey;
+  activeBatch = b;
+  if (owner) {
+    b.heartbeat = setInterval(() => {
+      // A checkpoint already extends the lease. Do not write an older
+      // snapshot on a heartbeat, or queue unbounded writes during an outage.
+      if (b.heartbeatBusy || b.lost) return;
+      b.heartbeatBusy = true;
+      batchState.save(owner).then(stop => {
+        if (stop && !b.released) { b.stopped = true; wakeBatch(b); }
+      }).catch(e => loseBatch(b, e)).finally(() => { b.heartbeatBusy = false; });
+    }, HEARTBEAT_MS);
+    b.heartbeat.unref?.();
+  }
+}
+
+async function releaseBatch(b, terminal) {
+  clearInterval(b.heartbeat);
+  try {
+    if (b.owner && terminal && !b.lost) {
+      await b.write;
+      await batchState.finish(b.owner);
+    } else if (b.owner && !b.lost) await batchState.pause(b.owner);
+  } finally {
+    b.released = true;
+    if (b.rep.runner === b) b.rep.runner = null;
+    if (activeBatch === b) activeBatch = null;
+  }
+}
+
+function restoredRun(state) {
+  const b = { ...state.batch, runKey: state.key, rep: hydrateReport(state.report), restored: true };
+  // Reuse the existing Telegram context for service keys. The original batch
+  // model override, not the operator's current selection, drives this batch.
+  b.rawOverride = b.model ? configWithModel(ctx?.rawConfig, b.model) : '';
+  b.firstPath = pathFor(b.firstRef, b.rawOverride || ctx?.rawConfig);
+  return b;
+}
+
+async function findReport(key) {
+  if (!batchReportKey.test(key)) return null;
+  // Read across instances; local-only reports still work with persistence off.
+  const local = batchReports.get(key);
+  if (local && (!local.durable || local.retrying && activeBatch?.rep === local)) return local;
+  return (await batchState.loadReport(key).then(r => r && hydrateReport(r))) || local || null;
+}
+
+async function savedBatchResult(rep, rec) {
+  const done = () => ({ kind: 'done', pin: 'none', pinRetry: false, secs: 0, doneBy: '', ts: Date.now() });
+  if (rep.ai) {
+    if (!rec.aiKey) return null;
+    const rows = await db.aiJobsByEpisode([rec.storageId || rec.id, rec.id]);
+    const match = rows?.find(d => d.ext === rep.ext && (d.key === rec.aiKey || d.requestedKey === rec.aiKey || d.linkKey === rec.aiKey));
+    if (match) {
+      return { ...done(), jobKey: match.key, targetId: match.id };
+    }
+    const legacy = await db.loadDoc('job', rec.aiKey);
+    return legacy?.content ? { ...done(), jobKey: rec.aiKey, targetId: rec.storageId || rec.id } : null;
+  }
+  for (const id of new Set([rec.storageId || rec.id, rec.altId || rec.id, rec.id])) {
+    const stored = await db.loadDoc('job', trackKey('ARA-' + rep.ext.toUpperCase(), id, rec.track || rep.track));
+    if (stored?.content) return { ...done(), targetId: id };
+  }
+  return null;
+}
+
+async function recoverLaunched(b) {
+  // Only invoked after a manual claim. Already saved episodes merely regain
+  // their report status; an interrupted job reuses its original stream/cache.
+  for (const rec of b.rep.eps) {
+    if (b.stopped || b.lost) break;
+    if (rec.kind !== 'ep' || rec.result || (rec.res !== true && !rec.retrying) || rec === b.rep.eps[b.pending?.index]) continue;
+    const saved = await savedBatchResult(b.rep, rec);
+    if (saved) {
+      rec.result = saved; rec.retrying = false;
+    } else if (pathRef(rec.path)) {
+      if (b.nextAt > Date.now()) await sleepFor(b, b.nextAt - Date.now());
+      await persistBatch(b);
+      if (b.stopped || b.lost) break;
+      const r = await startPath(pathFor(pathRef(rec.path), b.rawOverride || ctx?.rawConfig), true, b);
+      rec.res = r;
+      rec.retrying = false;
+      b.nextAt = Date.now() + (r ? (b.retryIds ? b.rep.gapMs || batchGapMs(b.retryIds.length) : b.gapMs || batchGapMs(b.count)) : READY_GAP_MS);
+    }
+    await persistBatch(b);
+  }
+}
+
+async function recoverBatches() {
+  if (batchRecovering) return;
+  batchRecovering = true;
+  try {
+    const doc = batchPersistence() && await batchState.read();
+    const paused = doc?.state && new Date(doc.until) <= new Date();
+    const terminal = paused && (doc.state.batch.final || doc.stopRequested || doc.state.batch.stopped);
+    const notice = paused && !terminal && await batchState.takeNotice(doc);
+    if (notice) {
+      const { batch: b, report: rep } = doc.state;
+      const n = doc.state.kind === 'retry' ? b.offset : b.started || 0;
+      const total = doc.state.kind === 'retry' ? b.retryIds.length : b.count;
+      const completed = rep.eps.filter(r => r.kind === 'ep' && recIcon(r) !== '❔' && !['🧩', '❌'].includes(recIcon(r))).length;
+      try {
+        const msg = await tg('sendMessage', { chat_id: b.chat.id, text: [
+          rtl(doc.state.kind === 'retry' ? '⏸ توقفت دفعة إعادة المتعثرة عند إعادة التشغيل' : '⏸ توقفت دفعة التجهيز عند إعادة التشغيل'),
+          ...b.head.slice(0, 1),
+          rtl((b.ai ? 'AI ' : 'ARA ') + b.ext.toUpperCase() + ' ' + displayTrackNumber(b.ext, b.track, b.ai) +
+            ' · أُرسلت ' + n + '/' + total + ' · جاهزة بحسب التقرير: ' + completed)
+        ].join('\n'), reply_markup: { inline_keyboard: [[{ text: '▶️ استئناف الدفعة', callback_data: 'bs:' + doc.state.key }]] } });
+        if (!msg?.message_id) throw new Error('batch notice not acknowledged');
+      } catch (e) { await batchState.releaseNotice(doc, notice); throw e; }
+      await batchState.confirmNotice(doc, notice);
+    }
+    if (terminal && !activeBatch && !batchAdmission) {
+      // Terminal checkpoint: restore report publication, never dispatch.
+      const claim = await batchState.claim(null, doc.state.key);
+      if (claim) {
+        const b = restoredRun(claim.state);
+        b.stopped = b.stopped || claim.stopped;
+        ownBatch(b, claim.owner);
+        launchRunner(b);
+      }
+    }
+    for (const { report: saved } of await batchState.pendingReports()) {
+      if ([...batchWaiting].some(rep => rep.key === saved.key)) continue;
+      const rep = hydrateReport(saved);
+      for (const rec of rep.eps) {
+        if (rec.kind !== 'ep' || rec.result || (rec.res !== true && !rec.retrying)) continue;
+        rec.result = await savedBatchResult(rep, rec);
+        if (rec.result) rec.retrying = false;
+      }
+      if (!pendingOf(rep) || rep.deadline <= Date.now()) await finalizeReport(rep);
+    }
+  } catch (e) { logErr('تعذر استعادة حالة الدفعات', e); }
+  finally { batchRecovering = false; }
+}
+
+function launchRunner(b) {
+  const work = async () => {
+    if (b.restored && !b.stopped && !b.final) await recoverLaunched(b);
+    if (b.retryIds) return runRetry(b.rep, b, b.retryIds.map(i => b.rep.eps[i]).filter(Boolean));
+    return runBatch(b);
+  };
+  work().catch(async e => {
+    loseBatch(b, e);
+    batchWaiting.delete(b.rep);
+    await releaseBatch(b, false).catch(() => {});
+  });
+}
+
+async function onBatchResume(cq) {
+  const key = cq.data.slice(3);
+  if (!batchReportKey.test(key)) return answerCb(cq, 'زر غير صالح');
+  if (!batchPersistence()) return answerCb(cq, 'حفظ الدفعات مطفأ من الإعدادات.');
+  if (activeBatch || batchAdmission) return answerCb(cq, batchBusy);
+  batchAdmission = true;
+  try {
+    if (!ctx) await loadCtx();
+    if (!ctx) return await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول.');
+    const claim = await batchState.claim(null, key);
+    if (!claim) return await answerCb(cq, 'الدفعة شغالة أو انتهت، أو أن النسخة السابقة لم تتوقف بعد.');
+    if (claim.state.kind === 'batch' && claim.state.batch.ai && !settings.get('show_ai_always') && !claim.state.batch.stopped && !claim.stopped) {
+      await batchState.pause(claim.owner);
+      return await answerCb(cq, 'فعّل عرض AI من الإعدادات قبل الاستئناف.');
+    }
+    const b = restoredRun(claim.state);
+    b.stopped = b.stopped || claim.stopped;
+    ownBatch(b, claim.owner);
+    trackRep(b.rep);
+    await answerCb(cq, b.stopped ? 'الدفعة موقوفة.' : 'استؤنفت الدفعة ✅').catch(() => {});
+    if (!b.stopped) await batchNotice(b, ['▶️ استؤنفت الدفعة بنجاح', ...b.head.slice(0, 1)]);
+    launchRunner(b);
+  } catch (e) {
+    logErr('تعذر استئناف الدفعة', e);
+    await answerCb(cq, batchStorageError);
+  } finally { batchAdmission = false; }
+}
 
 const pad2 = n => (n < 10 ? '0' : '') + n;
 const mmss = s => Math.floor(s / 60) + ':' + pad2(s % 60);
@@ -1343,7 +1608,7 @@ const trackOfPath = path => { const m = /[?&]track=(\d+)/.exec(String(path || ''
 
 function newBatchRep(b) {
   return {
-    key: crypto.randomBytes(4).toString('hex'), chat: b.chat, msg: null, ai: b.ai, ext: b.ext, track: b.track, allMode: b.allMode,
+    key: newBatchKey(), chat: b.chat, msg: null, ai: b.ai, ext: b.ext, track: b.track, allMode: b.allMode,
     title: b.title, head: b.head.slice(0, 1), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
     startedAt: Date.now(), final: '', eps: [], byId: new Map(), ended: false, done: false, timer: null, retrying: false,
     durationSec: 0, slowText: undefined, retryRun: null, text: '', entities: []
@@ -1363,7 +1628,7 @@ function addRec(rep, rec) {
   rep.eps.push(rec);
   if (rec.kind === 'ep') {
     rep.byId.set(rec.id, rec);
-    if (rep.ai && rec.storageId && !rep.byId.has(rec.storageId)) rep.byId.set(rec.storageId, rec);
+    if ((rep.ai || rep.durable) && rec.storageId && !rep.byId.has(rec.storageId)) rep.byId.set(rec.storageId, rec);
   }
   return rec;
 }
@@ -1562,17 +1827,47 @@ function sendReport(rep, text, entities, markup) {
 }
 
 async function finalizeReport(rep) {
-  if (rep.done) return;
+  if (rep.done || rep.finalizing || rep.reportLost) return;
+  rep.finalizing = true;
+  if (rep.durable) {
+    try {
+      await rep.reportWrite;
+      const version = await batchState.claimReport(rep.key, rep.reportVersion);
+      if (!version) {
+        // Recovery will read the current snapshot again. Never attach a
+        // new revision to the stale report already held in memory.
+        forgetStaleReport(rep);
+        return;
+      }
+      rep.reportVersion = version;
+    } catch (e) {
+      logErr('تعذر حجز تقرير الدفعة', e);
+      forgetStaleReport(rep);
+      return;
+    } finally { rep.finalizing = false; }
+  }
   rep.done = true;
   if (rep.timer) { clearTimeout(rep.timer); rep.timer = null; }
   batchWaiting.delete(rep);
   try {
+    if (rep.durable) for (const rec of rep.eps) {
+      if (rec.kind !== 'ep' || rec.result || (rec.res !== true && !rec.retrying)) continue;
+      rec.result = await savedBatchResult(rep, rec);
+      if (rec.result) rec.retrying = false;
+    }
     const out = buildBatchReport(rep);
     rep.text = out.text;
     rep.entities = out.entities;
-    await sendReport(rep, out.text, out.entities, out.markup);
+    if (rep.durable && !await batchState.reportOwned(rep.key, rep.reportVersion)) {
+      forgetStaleReport(rep);
+      return;
+    }
+    try { await sendReport(rep, out.text, out.entities, out.markup); }
+    catch (e) { if (!rep.durable || !/message is not modified/i.test(e.message)) throw e; }
+    await writeReport(rep, true);
     console.log('[دفعة] تقرير الدفعة انبعث (' + rep.eps.filter(r => r.kind === 'ep').length + ' حلقة' + (rep.retryRun ? ' | بعد إعادة المتعثرة' : '') + ')');
   } catch (e) {
+    if (rep.durable) rep.done = false;
     console.log('[دفعة] تعذر تحديث رسالة التقرير: ' + scrub(e && e.message) + ' ⟵ عمل الإضافة لم يتأثر.');
   }
 }
@@ -1582,32 +1877,58 @@ function pendingOf(rep) {
 }
 
 function checkFinalize(rep) {
-  if (!rep.ended || rep.done) return;
+  if (!rep.ended || rep.done || rep.reportLost) return;
   if (rep.timer) { clearTimeout(rep.timer); rep.timer = null; }
   if (pendingOf(rep) === 0) { finalizeReport(rep).catch(() => {}); return; }
-  rep.timer = setTimeout(() => { rep.timer = null; finalizeReport(rep).catch(() => {}); }, BATCH_REPORT_WAIT_MS);
+  rep.timer = setTimeout(() => { rep.timer = null; finalizeReport(rep).catch(() => {}); },
+    rep.durable ? Math.max(0, rep.deadline - Date.now()) : BATCH_REPORT_WAIT_MS);
   if (rep.timer.unref) rep.timer.unref();
 }
 
-function attachReport(rep, msg) {
+async function attachReport(rep, msg) {
   rep.ended = true;
   rep.msg = msg && msg.message_id ? msg : null;
   if (!rep.chat || !rep.eps.some(r => r.kind === 'ep')) { batchWaiting.delete(rep); return; }
   batchReports.set(rep.key, rep);
   while (batchReports.size > BATCH_REPORT_KEEP) batchReports.delete(batchReports.keys().next().value);
+  if (rep.durable) {
+    rep.deadline ||= Date.now() + BATCH_REPORT_WAIT_MS;
+    if (rep.runner?.restored) {
+      const old = await batchState.loadReport(rep.key);
+      if (old?.runKey === rep.runKey) {
+        // If this run already archived its snapshot, hand off to report
+        // recovery instead of overwriting progress made since the checkpoint.
+        if (!old.retrying) {
+          batchWaiting.delete(rep);
+          batchReports.set(rep.key, hydrateReport(old));
+          return;
+        }
+        // The retry can crash just after marking the report as retrying,
+        // before the new revision reaches the active batch checkpoint.
+        await batchState.save(rep.runner.owner);
+        rep.reportVersion = old.reportVersion;
+      }
+    }
+    rep.archived = true;
+    await writeReport(rep);
+  }
   checkFinalize(rep);
 }
 
 function onBatchResult(r) {
   if (!r || !batchWaiting.size) return;
   for (const rep of [...batchWaiting]) {
+    if (rep.runner?.lost) continue;
     const rec = rep.byId.get(r.targetId) || (r.altId ? rep.byId.get(r.altId) : null);
     if (!rec || rec.kind !== 'ep' || r.label !== (rep.ai ? '' : 'ARA-') + rep.ext.toUpperCase()) continue;
     if (rec.track && r.trackNum && rec.track !== r.trackNum) continue;
     if (rep.ai && rec.aiKey && r.requestedKey && rec.aiKey !== r.requestedKey && rec.aiKey !== r.jobKey && rec.aiKey !== r.linkKey) continue;
-    if (rec.res !== true && !rec.retrying && !(rep.ai && rec.res === undefined)) continue;
+    if (rec.res !== true && !rec.retrying && !((rep.ai || rep.durable && rec.dispatching) && rec.res === undefined)) continue;
     rec.result = r;
     rec.retrying = false;
+    const runner = rep.runner;
+    if (runner?.owner && !rep.archived) persistBatch(runner).catch(e => loseBatch(runner, e));
+    else if (rep.durable && rep.ended && !rep.finalizing && (!runner || rep.archived)) writeReport(rep).catch(e => logErr('تعذر حفظ نتيجة حلقة الدفعة', e));
     checkFinalize(rep);
   }
 }
@@ -1615,39 +1936,92 @@ if (notify && notify.onResult) notify.onResult(onBatchResult);
 
 async function runRetry(rep, rb, list) {
   const gap = rep.gapMs || batchGapMs(list.length);
-  const processed = [];
+  const processed = list.slice(0, rb.offset || 0);
   try {
-    for (let i = 0; i < list.length && !rb.stopped; i++) {
-      if (i > 0) { await sleepFor(rb, gap); if (rb.stopped) break; }
+    for (let i = rb.offset || 0; !rb.final && i < list.length && !rb.stopped && !rb.lost; i++) {
+      if (i > 0 && !rb.pending) {
+        await sleepFor(rb, rb.owner ? rb.nextAt - Date.now() : gap);
+        if (rb.stopped || rb.lost) break;
+      }
       const rec = list[i];
-      processed.push(rec);
-      const prev = rec.result;
-      rec.result = null;
-      rec.retrying = true;
-      rec.startedAt = Date.now();
+      const interrupted = !!rb.pending;
+      const prev = interrupted ? rb.pending.prev : rec.result;
       const tid = (prev && prev.targetId) || rec.altId || rec.id;
-      if (rep.ai && prev?.jobKey) rec.aiKey = prev.jobKey;
-      const r = rep.ai ? await retryAiPath(rec.path) :
-        await retryEpisode(tid, rep.ext, rec.track || rep.track, 'm', rep.rawOverride || undefined).catch(() => ({ state: 'failed' }));
+      const mark = () => {
+        rec.result = null;
+        rec.retrying = true;
+        rec.startedAt = Date.now();
+        if (rep.ai && prev?.jobKey) rec.aiKey = prev.jobKey;
+      };
+      // Fence clearing/fetching without committing a false "dispatched"
+      // state. A crash before prepare() must leave the old result intact.
+      if (!interrupted && rb.owner && await batchState.save(rb.owner)) rb.stopped = true;
+      if (rb.stopped || rb.lost) break;
+      processed.push(rec);
+      if (!rb.owner) mark();
+      const prepare = async selected => {
+        mark();
+        if (selected) {
+          Object.assign(rec, { storageId: selected.targetId || tid, site: selected.site, url: selected.url });
+          rec.path = selected.path;
+          if (!rep.byId.has(rec.storageId)) rep.byId.set(rec.storageId, rec);
+        }
+        rb.pending = { index: rep.eps.indexOf(rec), prev: prev || null, ref: pathRef(rec.path) };
+        await persistBatch(rb);
+        if (rb.stopped || rb.lost) throw new Error('batch stopped');
+      };
+      let r;
+      if (rb.pending || rb.owner && rep.ai) {
+        if (!rb.pending) await prepare();
+        else await persistBatch(rb);
+        const path = pathFor(rb.pending.ref, rb.rawOverride || ctx?.rawConfig);
+        const saved = interrupted && await savedBatchResult(rep, rec);
+        if (saved) rec.result = saved;
+        if (rec.result?.kind === 'done') r = { state: 'ready' };
+        else if (rb.stopped || rb.lost) break;
+        else r = path ? (rep.ai ? await retryAiPath(path, rb) : await startPath(path, true, rb).then(x =>
+          ({ state: x === null ? 'failed' : x ? 'started' : 'ready' }))) : { state: 'failed' };
+      } else {
+        // Archived reports keep only a source reference. Restore the
+        // existing add-on context even when this retry runs without a lease.
+        const aiPath = rep.ai && rep.durable ? pathFor(pathRef(rec.path), rb.rawOverride || ctx?.rawConfig) : rec.path;
+        r = rep.ai ? await retryAiPath(aiPath, rb) :
+          await retryEpisode(tid, rep.ext, rec.track || rep.track, 'm', rb.rawOverride || rep.rawOverride || undefined, rb.owner ? prepare : null, rb)
+            .catch(e => { if (rb.owner) throw e; return { state: 'failed' }; });
+      }
       if (r.selected && r.state !== 'failed') Object.assign(rec, { storageId: r.selected.targetId || tid, site: r.selected.site, url: r.selected.url });
-      if (r.state === 'started') { if (rec.res === null) rec.res = true; continue; }
-      rec.retrying = false;
-      rec.result = r.state === 'ready' ? { kind: 'done', pin: 'none', pinRetry: false, secs: 0, doneBy: '', ts: Date.now() } : prev;
+      if (r.state === 'started') {
+        if (rec.res === null) rec.res = true;
+      } else {
+        rec.retrying = false;
+        rec.result = r.state === 'ready' ? rec.result || { kind: 'done', pin: 'none', pinRetry: false, secs: 0, doneBy: '', ts: Date.now() } : rec.result || prev;
+      }
+      rb.offset = i + 1;
+      rb.pending = null;
+      rb.nextAt = Date.now() + gap;
+      await persistBatch(rb);
     }
   } catch (e) {
+    if (rb.owner && !rb.stopped) throw e;
     console.log('[دفعة] خطأ بإعادة المتعثرة: ' + scrub(e && e.message));
   }
-  if (activeBatch === rb) activeBatch = null;
+  if (rb.lost) { batchWaiting.delete(rep); return releaseBatch(rb, false); }
+  if (rb.stopped && rb.pending) {
+    const rec = rep.eps[rb.pending.index];
+    if (!rec.result) rec.result = rb.pending.prev;
+    rec.retrying = false;
+  }
   rep.retrying = false;
   rep.retryRun = { recs: processed, stopped: !!rb.stopped };
   rep.done = false;
-  rep.ended = true;
-  trackRep(rep);
-  checkFinalize(rep);
+  rb.final = 'retry-ended';
+  await persistBatch(rb);
+  await attachReport(rep, rep.msg);
+  await releaseBatch(rb, true);
 }
 
 async function onBatchDownload(cq) {
-  const rep = batchReports.get(cq.data.slice(3));
+  const rep = await findReport(cq.data.slice(3)).catch(e => { logErr('تعذر قراءة تقرير الدفعة', e); return null; });
   if (!rep || rep.chat?.id !== cq.message.chat.id) return answerCb(cq, 'انتهت صلاحية تقرير الدفعة.');
   if (rep.retrying || !rep.done) return answerCb(cq, 'انتظر تحديث التقرير بعد إعادة الناقص.');
   await answerCb(cq);
@@ -1655,58 +2029,87 @@ async function onBatchDownload(cq) {
 }
 
 async function onBatchRetryCallback(cq) {
-  const m = /^bq:([0-9a-f]{8})$/.exec(String(cq.data || ''));
-  if (!m) { await answerCb(cq, 'زر غير صالح'); return; }
-  const rep = batchReports.get(m[1]);
-  if (!rep) { await answerCb(cq, 'انتهت صلاحية هذا الزر (السيرفر انعاد تشغيله). ابدأ دفعة جديدة.'); return; }
-  if (activeBatch || rep.retrying) { await answerCb(cq, 'في دفعة شغالة حالياً، اكتب /stop لإيقافها أول.'); return; }
-  const list = retryListOf(rep);
-  if (!list.length) { await answerCb(cq, 'ما في حلقات متعثرة.'); return; }
-  if (!ctx) await loadCtx();
-  if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
-  await answerCb(cq, 'جاري إعادة التجهيز...');
-  rep.retrying = true;
-  const rb = { chat: rep.chat, stopped: false, timer: null, wake: null, nextAt: 0 };
-  activeBatch = rb;
-  trackRep(rep);
-  if (!rep.msg && cq.message && cq.message.message_id) rep.msg = cq.message;
-  const note = rtl('🔁 بدأت إعادة ' + arEps(list.length) + ' (وحدة ورا الثانية) ⏳ يتحدّث التقرير لما تخلص. /stop للإيقاف');
-  await sendReport(rep, rep.text + '\n' + note, rep.entities, null).catch(() => {});
-  console.log('[دفعة] إعادة المتعثرة: ' + list.length + ' حلقة');
-  runRetry(rep, rb, list).catch(() => { if (activeBatch === rb) activeBatch = null; rep.retrying = false; });
+  const key = cq.data.slice(3);
+  if (!batchReportKey.test(key)) return answerCb(cq, 'زر غير صالح');
+  if (activeBatch || batchAdmission) return answerCb(cq, batchBusy);
+  batchAdmission = true;
+  try {
+    const rep = await findReport(key);
+    if (!rep || rep.chat?.id !== cq.message.chat.id) return await answerCb(cq, 'انتهت صلاحية تقرير الدفعة.');
+    if (rep.retrying || !rep.done) return await answerCb(cq, 'انتظر تحديث التقرير.');
+    const list = retryListOf(rep);
+    if (!list.length) return await answerCb(cq, 'ما في حلقات متعثرة.');
+    if (!ctx) await loadCtx();
+    if (!ctx) return await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول');
+    rep.retrying = true;
+    rep.deadline = 0;
+    rep.archived = false;
+    if (!rep.msg && cq.message?.message_id) rep.msg = cq.message;
+    const rb = { chat: rep.chat, head: rep.head, ai: rep.ai, ext: rep.ext, track: rep.track, model: rep.model,
+      rawOverride: rep.rawOverride || (rep.model ? configWithModel(ctx.rawConfig, rep.model) : ''),
+      stopped: false, nextAt: 0, runKey: newBatchKey(), rep,
+      retryIds: list.map(r => rep.eps.indexOf(r)), offset: 0 };
+    const claim = batchPersistence() ? await batchState.claim(snapshot(rb))
+      : await durableBatchLive() ? null : { local: true };
+    if (!claim) { rep.retrying = false; return await answerCb(cq, batchBusy); }
+    ownBatch(rb, claim.owner);
+    trackRep(rep);
+    if (rb.owner) {
+      try { await writeReport(rep); }
+      catch (e) {
+        // A stale report must not replace the current Telegram message or
+        // start a retry after it was refused by the report store.
+        batchWaiting.delete(rep);
+        await releaseBatch(rb, true);
+        throw e;
+      }
+    }
+    await answerCb(cq, 'جاري إعادة التجهيز...').catch(() => {});
+    const note = rtl('🔁 بدأت إعادة ' + arEps(list.length) + ' (وحدة ورا الثانية) ⏳ يتحدّث التقرير لما تخلص. /stop للإيقاف');
+    await sendReport(rep, rep.text + '\n' + note, rep.entities, null).catch(() => {});
+    console.log('[دفعة] إعادة المتعثرة: ' + list.length + ' حلقة');
+    launchRunner(rb);
+  } catch (e) {
+    logErr('تعذر بدء إعادة المتعثرة', e);
+    await answerCb(cq, batchStorageError);
+  } finally { batchAdmission = false; }
 }
 
 async function runBatch(b) {
-  let cur = b.targetId;
-  let left = b.allMode ? b.count - 1 : await leftInSeason(cur);
+  let cur = b.cur || b.targetId;
+  let left = b.left ?? (b.stopped || b.final ? 0 : b.allMode ? b.count - 1 : await leftInSeason(cur));
   let site = b.site;
-  let started = 0;
-  let skipRun = 0;
-  const notes = [];
+  let started = b.started || 0;
+  let skipRun = b.skipRun || 0;
+  const notes = b.notes || [];
+  const checkpoint = async () => {
+    Object.assign(b, { cur, left, site, started, skipRun, notes });
+    await persistBatch(b);
+  };
   const rep = b.rep;
   try {
-    while (started < b.count && !b.stopped) {
+    while (!b.final && !b.lost && started < b.count && !b.stopped) {
       let path = b.firstPath;
-      let fb = '';
-      if (started > 0) {
+      let fb = b.pending?.fb || '';
+      if (started > 0 && !b.pending) {
         const nx = b.remainingIds
           ? await nextInSeries(b.remainingIds, b.count - left - 1, filler?.skipFillerAhead)
           : await nextOf(cur, left);
         if (nx.end) { b.final = '🏁 ' + (b.allMode === 'absolute' ? 'انتهت الحلقات المتاحة للتجهيز ضمن نطاق الدفعة' : nx.end) + ' (جهزت ' + started + ' من ' + b.count + ')'; break; }
         await sleepFor(b, b.nextAt - Date.now());
-        if (b.stopped) break;
+        if (b.stopped || b.lost) break;
         const EXT = b.ext.toUpperCase();
         const epNo = nx.id.split(':').slice(1).join(':');
         let pick = null;
         let listOk = false;
-        for (let a = 0; a <= BATCH_LIST_RETRIES && !b.stopped; a++) {
-          if (a > 0) { await sleepFor(b, BATCH_LIST_RETRY_MS); if (b.stopped) break; }
+        for (let a = 0; a <= BATCH_LIST_RETRIES && !b.stopped && !b.lost; a++) {
+          if (a > 0) { await sleepFor(b, BATCH_LIST_RETRY_MS); if (b.stopped || b.lost) break; }
           const tracks = await fetchTracks('series', nx.id, b.rawOverride, true).catch(() => null);
           if (tracks) listOk = true;
           pick = pickBatchTrack(tracks, b.ext, b.track, b.pin, b.ai);
           if (pick) break;
         }
-        if (b.stopped) break;
+        if (b.stopped || b.lost) break;
         if (nx.fillerIds) {
           for (const id of nx.fillerIds) addRec(rep, { kind: 'skip', why: 'filler', ...parseEpId(id) });
         } else addFillerRecs(rep, cur, nx);
@@ -1723,6 +2126,7 @@ async function runBatch(b) {
           console.log('[دفعة] ' + nx.id + ': تخطيتها (' + why + ')');
           if (!b.remainingIds && skipRun >= BATCH_MAX_SKIPS) { b.final = '⏹ توقفت: تخطيت ' + skipRun + ' حلقات ورا بعض (' + why + ') (جهزت ' + started + ' من ' + b.count + ')'; break; }
           b.nextAt = Date.now() + BATCH_SKIP_GAP_MS;
+          await checkpoint();
           await pushBatch(b);
           continue;
         }
@@ -1745,10 +2149,27 @@ async function runBatch(b) {
           batchNotice(b, ['⏭ تجاوز حلقات الحشو', ...b.head.slice(0, 1), 'تجاوزت ' + skippedText + (nx.skipped > 1 && nx.from && nx.to ? ' (من ' + nx.from + ' إلى ' + (/^\d+$/.test(nx.to) ? +nx.to - 1 : nx.to) + ')' : ''), '➡️ التالية: ' + nxText]);
         }
       }
-      const params = new URL(path, 'http://localhost').searchParams;
-      const rec = addRec(rep, { kind: 'ep', id: cur, storageId: params.get('id') || cur, url: params.get('url'), site, ...parseEpId(cur), track: trackOfPath(path), aiKey: aiJobs.fromPath(path)?.key, path, startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
-      const res = await startPath(path, true);
+      let rec = b.pending && rep.eps[b.pending.index];
+      const interrupted = !!rec;
+      if (rec) {
+        path = pathFor(pathRef(rec.path), b.rawOverride || ctx?.rawConfig);
+      } else {
+        const params = new URL(path, 'http://localhost').searchParams;
+        rec = addRec(rep, { kind: 'ep', id: cur, storageId: params.get('id') || cur, url: params.get('url'), site, ...parseEpId(cur), track: trackOfPath(path), aiKey: aiJobs.fromPath(path)?.key, path, startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
+        if (b.owner) {
+          rec.dispatching = true;
+          b.pending = { index: rep.eps.length - 1, fb };
+        }
+      }
+      await checkpoint();
+      if (b.stopped || b.lost) break;
+      const saved = interrupted && await savedBatchResult(rep, rec);
+      if (b.stopped || b.lost) break;
+      const res = (saved || rec.result?.kind === 'done') ? false : await startPath(path, true, b);
+      if (saved) rec.result = saved;
       rec.res = res;
+      delete rec.dispatching;
+      b.pending = null;
       const info = await epInfo(cur);
       const txt = info.text;
       setAlt(rep, rec, info.altId);
@@ -1757,6 +2178,7 @@ async function runBatch(b) {
         started++;
         b.lines.push('❌ تعذّر بدء ' + txt);
         b.nextAt = Date.now() + BATCH_SKIP_GAP_MS;
+        await checkpoint();
         await pushBatch(b);
         continue;
       }
@@ -1765,27 +2187,46 @@ async function runBatch(b) {
       b.lines.push((res ? '⏳ ' : '✅ جاهزة أصلاً: ') + started + '. ' + txt + fb);
       console.log('[دفعة] ' + started + '/' + b.count + ' ' + cur + (res ? ': بدأ التجهيز' : ': جاهزة أصلاً'));
       b.nextAt = Date.now() + (res ? (b.gapMs || batchGapMs(b.count)) : READY_GAP_MS);
+      await checkpoint();
       if (started >= b.count) break;
       await pushBatch(b);
     }
     if (!b.final && !b.stopped) b.final = '🏁 انتهت الدفعة: جهزت ' + started + ' من ' + b.count;
   } catch (e) {
+    if (b.owner) throw e;
     b.final = '⏹ توقفت بسبب خطأ (جهزت ' + started + ' من ' + b.count + ')';
     console.log('[دفعة] خطأ: ' + (e && e.message));
   }
+  if (b.lost) { batchWaiting.delete(rep); return releaseBatch(b, false); }
+  if (b.stopped && b.pending) {
+    const rec = rep.eps[b.pending.index];
+    if (rec && b.restored && rec.res === undefined) rec.res = true;
+    if (rec && rec.res === undefined) {
+      rep.eps.splice(b.pending.index, 1);
+      rep.byId.delete(rec.id);
+      if (rep.byId.get(rec.storageId) === rec) rep.byId.delete(rec.storageId);
+    }
+  }
   if (b.stopped) b.final = '⏹ تم الإيقاف (جهزت ' + started + ' من ' + b.count + ')، واللي بدأت تكمل بالخلفية.';
   b.nextAt = 0;
-  if (activeBatch === b) activeBatch = null;
+  rep.final = b.final;
+  await checkpoint();
+  if (!b.owner && activeBatch === b) activeBatch = null;
   await pushBatch(b);
   const shown = notes.slice(0, BATCH_NOTES_MAX);
   if (notes.length > shown.length) shown.push('… و' + (notes.length - shown.length) + ' ملاحظات ثانية');
   rep.final = b.final;
-  const endMsg = await batchNotice(b, ['📦 انتهت الدفعة', ...b.head.slice(0, 1), b.final.replace(/^[^ ]+ /, ''), ...(shown.length ? ['', ...shown] : [])]);
-  attachReport(rep, endMsg);
+  const endMsg = rep.msg || await batchNotice(b, ['📦 انتهت الدفعة', ...b.head.slice(0, 1), b.final.replace(/^[^ ]+ /, ''), ...(shown.length ? ['', ...shown] : [])]);
+  if (endMsg?.message_id) {
+    rep.msg = endMsg;
+    await checkpoint();
+  }
+  await attachReport(rep, endMsg);
+  await releaseBatch(b, true);
 }
 
 async function startBatch({ chat, messageId, targetId, title, head, track, count, allMode, remainingIds, model, gapMs }) {
-  if (activeBatch) {
+  if (activeBatch || batchAdmission) {
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
   }
@@ -1812,17 +2253,79 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   }
   const b = { chat, messageId, targetId, title, head, ai: !!track.ai, site: track.site, ext: track.ext, track: track.track, pin, firstPath, count, allMode, remainingIds, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   b.rep = newBatchRep(b);
-  trackRep(b.rep);
-  activeBatch = b;
+  b.runKey = b.rep.key;
+  if (activeBatch || batchAdmission) return batchNotice(b, [batchBusy]);
+  batchAdmission = true;
+  try {
+    if (batchPersistence() && chat) {
+      // Freeze the actual supported default too; don't persist any credentials.
+      const savedModel = settings.get('corrector_model');
+      const cfg = ctx?.rawConfig ? batchConfigOf(ctx.rawConfig) || {} : {};
+      const site = isMistralModel(cfg.model) ? 'mistral' : cfg.model || geminiModelFor();
+      const effectiveModel = b.model || (b.ai
+        ? selectAiModel(true, geminiModelFor(site === 'mistral' ? cfg.translationModel : site), savedModel, cfg.batchCorrectorModel).model
+        : selectCorrectorModel(site, savedModel, cfg.batchCorrectorModel));
+      if (!b.model) {
+        const raw = ctx?.rawConfig && configWithModel(ctx.rawConfig, effectiveModel);
+        if (raw) {
+          b.model = effectiveModel;
+          b.rawOverride = raw;
+          b.firstPath = pathFor(pathRef(b.firstPath), raw);
+        }
+      }
+      b.rep.model = b.model;
+      const claim = await batchState.claim(snapshot(b));
+      if (!claim) return await batchNotice(b, [batchBusy]);
+      ownBatch(b, claim.owner);
+    } else {
+      if (await durableBatchLive()) return await batchNotice(b, [batchBusy]);
+      ownBatch(b);
+    }
+    trackRep(b.rep);
+  } catch (e) {
+    logErr('تعذر بدء الدفعة', e);
+    return await batchNotice(b, [batchStorageError]);
+  } finally { batchAdmission = false; }
   console.log('[دفعة] بدأت: ' + targetId + ' ' + b.ext.toUpperCase() + ' ' + displayTrackNumber(b.ext, b.track, b.ai) + ' × ' + count + ' | فاصل ' + ((gapMs || batchGapMs(count)) / 60000) + ' د' + (model ? ' | موديل ' + model : ''));
-  runBatch(b).catch(() => { if (activeBatch === b) activeBatch = null; batchWaiting.delete(b.rep); });
+  launchRunner(b);
 }
 
 async function stopBatch(chatId) {
-  if (!activeBatch) { await tg('sendMessage', { chat_id: chatId, text: rtl('ما في دفعة شغالة.') }).catch(() => {}); return; }
-  activeBatch.stopped = true;
-  if (activeBatch.timer) clearTimeout(activeBatch.timer);
-  if (activeBatch.wake) activeBatch.wake();
+  let b = activeBatch;
+  if (!b && !batchAdmission) {
+    batchAdmission = true;
+    try {
+      const doc = await batchState.read();
+      if (doc?.state?.batch.chat.id === chatId) {
+        if (new Date(doc.until) > new Date()) {
+          // The old process can still own this run during a rolling deploy.
+          await batchState.requestStop(doc.state.key);
+          await tg('sendMessage', { chat_id: chatId, text: rtl('⏹ جاري إيقاف الدفعة...') });
+          return;
+        }
+        const claim = await batchState.claim(null, doc.state.key);
+        if (claim) {
+          b = restoredRun(claim.state);
+          b.stopped = true;
+          ownBatch(b, claim.owner);
+          trackRep(b.rep);
+          await persistBatch(b);
+          launchRunner(b);
+          await tg('sendMessage', { chat_id: chatId, text: rtl('⏹ جاري إيقاف الدفعة...') }).catch(() => {});
+          return;
+        }
+      }
+    } catch (e) {
+      if (b?.owner) { loseBatch(b, e); await releaseBatch(b, false); }
+      await tg('sendMessage', { chat_id: chatId, text: rtl(batchStorageError) }).catch(() => {});
+      return;
+    } finally { batchAdmission = false; }
+  }
+  if (!b) { await tg('sendMessage', { chat_id: chatId, text: rtl('ما في دفعة شغالة.') }).catch(() => {}); return; }
+  b.stopped = true;
+  wakeBatch(b);
+  try { if (activeBatch === b) await persistBatch(b); }
+  catch (e) { loseBatch(b, e); return; }
   await tg('sendMessage', { chat_id: chatId, text: rtl('⏹ جاري إيقاف الدفعة...') }).catch(() => {});
 }
 
@@ -1935,6 +2438,7 @@ function settingsText() {
   const aiModel = currentCorrectorModel();
   if (settings.get('show_ai_always') && !aiModelSupported(aiModel)) L.push(rtl('⚠️ موديل المصحح غير مدعوم للـAI؛ سيستخدم AI Gemini 3.1 Lite.'));
   L.push(rtl('🤖 عرض AI دائماً (' + SRC_NAME[settings.source('show_ai_always')] + '): ' + onOff(settings.get('show_ai_always'))));
+  L.push(rtl('💾 حفظ الدفعات بعد إعادة التشغيل: ' + onOff(batchPersistence())));
   L.push('');
   L.push(rtl('الترتيب يشمل الحلقات الجديدة فقط، والمثبتة تحتاج /clear.'));
   L.push(rtl('أو اكتب مثلاً: ') + latin('/slots subdl,subsource,wyzie,any'));
@@ -1959,6 +2463,7 @@ function settingsKeyboard() {
   const cp = CORRECTOR_PRESETS.map((m, i) => ({ text: (m.id === cm ? '✅ ' : '') + m.label, callback_data: 'st:cm:' + i }));
   rows.push(cp.slice(0, 2), cp.slice(2));
   rows.push([withStyle(tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a'), 'primary')]);
+  rows.push([tgl('💾 حفظ الدفعات', batchPersistence(), 'b')]);
   return { inline_keyboard: rows };
 }
 
@@ -1997,6 +2502,9 @@ async function onSettingsCallback(cq) {
     r = await settings.set('corrector_model', CORRECTOR_PRESETS[Number(arg)].id);
   } else if (op === 'a') {
     r = await settings.set('show_ai_always', !settings.get('show_ai_always'));
+  } else if (op === 'b') {
+    r = await settings.set('persistent_batches', !batchPersistence());
+    if (batchPersistence()) void recoverBatches();
   } else {
     await answerCb(cq);
     return;
@@ -2035,9 +2543,9 @@ function startSearch(fn) {
 }
 
 const aiActionsInFlight = new Set();
-async function retryAiPath(path) {
+async function retryAiPath(path, batch) {
   if (!aiJobs.fromPath(path)) return { state: 'notfound' };
-  const started = await startPath(path + '&airetry=1', true);
+  const started = await startPath(path + '&airetry=1', true, batch);
   return { state: started === null ? 'failed' : started ? 'started' : 'ready' };
 }
 async function onAiAction(cq) {
@@ -2149,6 +2657,7 @@ async function handleUpdate(u) {
     if (cq && /^nm:/.test(data)) return await onNamesCallback(cq);
     if (cq && /^nf:/.test(data)) return await namesFix.onCallback(cq);
     if (cq && /^rt:/.test(data)) return await onRetryCallback(cq);
+    if (cq && /^bs:/.test(data)) return await onBatchResume(cq);
     if (cq && /^bz:/.test(data)) return await onBatchDownload(cq);
     if (cq && /^bq:/.test(data)) return await onBatchRetryCallback(cq);
     if (cq && /^c[yn]:/.test(data)) return await onClearCallback(cq);
@@ -2260,6 +2769,9 @@ async function loop() {
         const first = await tg('getUpdates', { offset: -1, limit: 1, timeout: 0 }, 10000, false);
         if (Array.isArray(first) && first.length) offset = first[first.length - 1].update_id + 1;
         drained = true;
+        void recoverBatches();
+        batchRecoveryTimer = setInterval(recoverBatches, HEARTBEAT_MS);
+        batchRecoveryTimer.unref?.();
         fails = 0;
         continue;
       }
@@ -2282,17 +2794,17 @@ async function loop() {
   running = false;
 }
 
-function start() {
+function start(settingsReady) {
   if (!ENABLED || running) return;
   running = true;
   stopped = false;
   console.log('[بوت التحكم] تيليغرام يسمع أوامرك ⟵ ابعث /find أو /clear.');
   startDbWatch();
   simkl.start();
-  loop().catch(() => { running = false; });
+  Promise.resolve(settingsReady).catch(() => {}).then(() => stopped ? (running = false) : loop()).catch(() => { running = false; });
 }
 
-function stop() { stopped = true; simkl.stop(); }
+function stop() { stopped = true; clearInterval(batchRecoveryTimer); simkl.stop(); }
 
 search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount, onBestTitle });
 external.init({ tg, answerCb, getMeta, titleOf: (id,type) => notify?.titleOf(id,type), sendDoc: getter.sendDoc, tgDownload: search.tgDownload });
@@ -2302,6 +2814,6 @@ namesFix.init({ tg, withTimeout, logErr, answerCb, editMsg, rtl, latin, getNames
 loadCtx().catch(() => {});
 
 module.exports = {
-  start, stop, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, enabled: ENABLED,
-  _t: { seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive: () => !!activeBatch }
+  start, stop, batchDispatch: batchState.dispatchState, holdBatchEpisode: batchState.holdEpisode, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, enabled: ENABLED,
+  _t: { recoverBatches, seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive: () => !!activeBatch }
 };
