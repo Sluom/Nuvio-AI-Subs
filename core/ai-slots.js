@@ -24,26 +24,47 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
         pool: state.pool, slots: state.slots, rejected: state.rejected, repairs: state.repairs
     });
 
-    async function list(key, candidates, preferred = [], unavailable = new Set()) {
-        const pool = [];
+    function* eligible(candidates, unavailable, rejected) {
         const seen = new Set();
         for (const item of candidates) {
+            if (!item || (rejected && item._bad)) continue;
             let url;
             try { url = new URL(item.url).href; } catch { continue; }
-            if (seen.has(url) || unavailable.has(url)) continue;
+            if (seen.has(url) || unavailable.has(url) || rejected?.has(url)) continue;
             seen.add(url);
-            pool.push({ url, lang: item.lang, _site: item._site, _source: item._source,
-                _osFileId: item._osFileId, _sig: item._sig, name: item.name || item.fileName || item.subtitleFileName || item.title || item.origName });
-            if (pool.length >= maxCandidates + limit) break;
+            yield { item, url };
         }
-        // Explicitly pinned hits may be past the normal backup-pool cap.
-        for (const { item } of preferred) {
-            if (unavailable.has(item.url) || pool.some(s => s.url === item.url)) continue;
-            pool.push({ url: item.url, lang: item.lang, _site: item._site, _source: item._source,
-                _osFileId: item._osFileId, _sig: item._sig, name: item.name });
-            seen.add(item.url);
-        }
+    }
+
+    function availableCount(key, candidates, unavailable = new Set()) {
+        if (!candidates.length) return Promise.resolve(0);
+        return withState(key, state => {
+            let count = 0;
+            for (const _ of eligible(candidates, unavailable, new Set(state.rejected))) count++;
+            return count;
+        });
+    }
+
+    async function list(key, candidates, preferred = [], unavailable = new Set(), { ordered = false } = {}) {
         return withState(key, async state => {
+            // Ordered search and its sufficiency check use the same filter.
+            // Rejected candidates must not consume any part of the pool cap.
+            const rejected = ordered ? new Set(state.rejected) : null;
+            const pool = [];
+            const seen = new Set();
+            for (const { item, url } of eligible(candidates, unavailable, rejected)) {
+                seen.add(url);
+                pool.push({ url, lang: item.lang, _site: item._site, _source: item._source,
+                    _osFileId: item._osFileId, _sig: item._sig, name: item.name || item.fileName || item.subtitleFileName || item.title || item.origName });
+                if (pool.length >= maxCandidates + limit) break;
+            }
+            // Explicitly pinned hits may be past the normal backup-pool cap.
+            for (const { item } of preferred) {
+                if (unavailable.has(item.url) || seen.has(item.url) || rejected?.has(item.url) || (ordered && item._bad)) continue;
+                pool.push({ url: item.url, lang: item.lang, _site: item._site, _source: item._source,
+                    _osFileId: item._osFileId, _sig: item._sig, name: item.name });
+                seen.add(item.url);
+            }
             const before = JSON.stringify([state.pool, state.slots]);
             state.pool = pool;
             const selected = pool.slice(0, limit);
@@ -147,7 +168,7 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
     return null;
   }
 
-  return { list, replace, resolve, describe, findUsablePin };
+  return { list, availableCount, replace, resolve, describe, findUsablePin };
 }
 
 module.exports = { createAiSlots };

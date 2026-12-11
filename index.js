@@ -779,7 +779,7 @@ const LEGACY_AGENT_GAP_MS = 1000;
 const assLegacyFormatRe = /^(ass|ssa)$/i;
 const assLegacyFileRe = /\.(ass|ssa)/i;
 
-async function fetchLegacyData(url) {
+async function fetchLegacyData(url, formats) {
     const combinedData = [];
     for (let i = 0; i < LEGACY_AGENTS.length; i++) {
         if (i > 0) await sleep(LEGACY_AGENT_GAP_MS);
@@ -805,25 +805,26 @@ async function fetchLegacyData(url) {
         const rawName = entry.SubFileName || entry.MovieReleaseName || 'OpenSubtitles Legacy';
         const lower = rawName.toLowerCase();
         const isAss = assLegacyFormatRe.test(format) || assLegacyFileRe.test(lower);
-        if (!isAss) return;
+        if (!formats.has(isAss ? 'ass' : 'srt') || (!isAss && format && format !== 'srt')) return;
         const linkKey = String(entry.IDSubtitleFile || entry.SubDownloadLink);
         if (seenLinks.has(linkKey)) return;
         seenLinks.add(linkKey);
-        results.push(mkOsSub(entry.SubDownloadLink, rawName, true, isHiFlag(entry.SubHearingImpaired), 'os_legacy'));
+        results.push(mkOsSub(entry.SubDownloadLink, rawName, isAss, isHiFlag(entry.SubHearingImpaired), 'os_legacy'));
     });
     return results;
 }
 
-async function fetchLegacyApiEnglish(imdbId, season, episode) {
+async function fetchLegacyApiEnglish(imdbId, season, episode, formats = new Set(['ass'])) {
     if (!imdbId || !imdbId.startsWith('tt')) return [];
     const numericId = imdbId.replace(/^tt/, '').replace(/^0+/, '');
     const hasSE = season != null && episode != null;
     const primaryUrl = hasSE
         ? 'https://rest.opensubtitles.org/search/episode-' + episode + '/imdbid-' + numericId + '/season-' + season + '/sublanguageid-eng'
         : 'https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-eng';
-    let results = await fetchLegacyData(primaryUrl);
-    if (hasSE && results.length === 0) {
-        const fallbackResults = await fetchLegacyData('https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-eng');
+    let results = await fetchLegacyData(primaryUrl, formats);
+    const missing = new Set([...formats].filter(ext => !results.some(r => r.format === ext)));
+    if (hasSE && missing.size) {
+        const fallbackResults = await fetchLegacyData('https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-eng', missing);
         const filteredFallback = fallbackResults.filter(r => matchEpisode(r.fileName, episode));
         results = [...results, ...filteredFallback];
     }
@@ -1159,7 +1160,33 @@ function makeReadyNamer() {
 }
 const assExtRe = /\.(ass|ssa)$/i;
 const SITE_ORDER = ['subdl', 'subsource', 'opensubtitles', 'opensubtitles.org', 'opensubtitles.com', 'wyzie'];
-const isAssSub = s => !!s && (s.format === 'ass' || assLegacyFormatRe.test(s.subFormat || '') || assExtRe.test(String(s.fileName || s.title || s.url || '').split('?')[0]));
+const isAssSub = s => !!s && (
+    [s.format, s.subFormat, s.SubFormat].some(f => assLegacyFormatRe.test(String(f || '').trim())) ||
+    [s.subtitleFileName, s.SubFileName, s.fileName, s.title, s.name, s.url]
+        .some(f => assExtRe.test(String(f || '').split('?')[0]))
+);
+
+function englishAiPools(...providers) {
+    const pools = { srt: [], ass: [] };
+    for (const list of providers) {
+        const group = [];
+        for (const sub of list) {
+            if (!isEng(sub) || sub._bad) continue;
+            const ext = isAssSub(sub) ? 'ass' : 'srt';
+            const declared = String(sub.format || sub.subFormat || sub.SubFormat || '').trim().toLowerCase();
+            if (ext === 'srt' && declared && !['srt', 'subrip'].includes(declared)) continue;
+            let url;
+            try { url = subtitleUrl(sub.url).href; } catch { continue; }
+            group.push({ ...sub, url, ext });
+        }
+        // Keep the clean/SDH order within each provider, not across providers.
+        group.sort((a, b) => Number(isHearingImpairedSub(a)) - Number(isHearingImpairedSub(b)));
+        for (const sub of group) {
+            if (!pools[sub.ext].some(existing => existing.url === sub.url)) pools[sub.ext].push(sub);
+        }
+    }
+    return pools;
+}
 
 function logRequestLine(origId, finalId, finalType, isPrefetch, fromBot) {
     const bg = isPrefetch ? ' (خلفية)' : (fromBot ? ' (بوت - جودة الخلفية)' : '');
@@ -1182,7 +1209,7 @@ function logRequestLine(origId, finalId, finalType, isPrefetch, fromBot) {
     notify.titleOf(finalId, finalType).then(t => console.log(build(t))).catch(() => console.log(build(null)));
 }
 
-function logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs, extFetched }) {
+function logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs }) {
     const ready = {}, corr = {}, foreign = {};
     const add = (stats, site, isAss, n = 1) => {
         const k = getSourceLabel(site);
@@ -1509,50 +1536,44 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const osUrl = 'https://opensubtitles-v3.strem.io/subtitles/' + finalType + '/' + finalTargetId + '.json';
         logRequestLine(targetId, finalTargetId, finalType, isPrefetch, fromBot);
         let foreignLookupFailed = false;
-        const sharedOsPromise = axios.get(osUrl, { timeout: bgQuality ? 6500 : 3800 })
+        const fetchOs = () => axios.get(osUrl, { timeout: bgQuality ? 6500 : 3800 })
             .then(res => (res && res.data && Array.isArray(res.data.subtitles)) ? res.data.subtitles : [])
             .catch(e => {
                 foreignLookupFailed = true;
                 console.log('[Fetch] OpenSubtitles فشل لـ ' + finalTargetId + ': ' + e.message);
                 return [];
             });
-        const [arabicSubs, osSubsList, assResults] = await Promise.all([
-            getArabicSubsForCorrection({
-                imdbId: assImdbId,
-                season: assSeason,
-                episode: assEpisode,
-                type: finalType,
-                subdlKey: addonCfg.subdlKey,
-                subsourceKey: addonCfg.subsourceKey,
-                sharedOsPromise,
-                isPrefetch: bgQuality, preview, priorityPins, noCache: wantsFresh
-            }).catch(err => {
-                console.error('[لوغ الفحص] خطأ أثناء جلب الترجمات العربية:', err.message);
-                return { srt: [], ass: [], correctorSrt: [], partial: true };
-            }),
-            sharedOsPromise,
-            getOpenSubtitlesEnglish({
-                imdbId: assImdbId,
-                season: assSeason,
-                episode: assEpisode,
-                type: finalType,
-                sharedOsPromise
-            }).catch(() => [])
-        ]);
-        if (Array.isArray(osSubsList)) subtitlesData = osSubsList;
-        const extraAssFromOs = subtitlesData.filter(s => {
-            if (!s || !s.url) return false;
-            if (isHeHi(s)) return false;
-            const lang = (s.lang || '').toLowerCase();
-            if (!TARGET_LANGS.some(l => lang.startsWith(l))) return false;
-            const fname = s.subtitleFileName || '';
-            const url = s.url || '';
-            return assExtRe.test(fname) || assExtRe.test(url);
+        const arabicPromise = getArabicSubsForCorrection({
+            imdbId: assImdbId, season: assSeason, episode: assEpisode, type: finalType,
+            subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey,
+            isPrefetch: bgQuality, preview, priorityPins, noCache: wantsFresh
+        }).catch(err => {
+            console.error('[لوغ الفحص] خطأ أثناء جلب الترجمات العربية:', err.message);
+            return { srt: [], ass: [], correctorSrt: [], partial: true };
         });
-        const assOnly = [
-            ...(assResults || []).filter(s => s && (s.format === 'ass' || s.format === 'ssa')),
-            ...extraAssFromOs
-        ];
+        const hasReady = ar => !!(ar.srt?.length || ar.ass?.length || ar.correctorSrt?.length);
+        const fetchEnglish = () => {
+            const safe = run => Promise.resolve().then(run).catch(() => { foreignLookupFailed = true; return []; });
+            return Promise.all([
+                safe(() => getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey })),
+                safe(() => getSubSource({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subsourceKey, language: 'english' })),
+                fetchOs()
+            ]);
+        };
+        // If AI is hidden, start its primary searches together only when the
+        // normal Arabic fallback actually needs them.
+        const noEnglish = [[], [], []];
+        const englishPromise = preview ? noEnglish : aiAlways ? fetchEnglish() :
+            arabicPromise.then(ar => hasReady(ar) ? noEnglish : fetchEnglish());
+        const [arabicSubs, [subdlSubs, subsourceSubs, osSubsList]] =
+            await Promise.all([arabicPromise, englishPromise]);
+        if (Array.isArray(osSubsList)) subtitlesData = osSubsList;
+        const otherOsAss = subtitlesData.filter(s => {
+            if (!s?.url || isEng(s) || isHeHi(s)) return false;
+            const lang = String(s.lang || '').toLowerCase();
+            return TARGET_LANGS.some(l => lang.startsWith(l)) &&
+                (assExtRe.test(s.subtitleFileName || '') || assExtRe.test(s.url || ''));
+        });
         let osClean = [], osHi = [];
         if (subtitlesData.length > 0) {
             const validSubs = subtitlesData.filter(s => {
@@ -1567,7 +1588,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             osClean = srtOnly.filter(s => !isHearingImpairedSub(s)).sort(byEng);
             osHi = srtOnly.filter(s => isHearingImpairedSub(s)).sort(byEng);
         }
-        const hasReadyArabic = (arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0;
+        const hasReadyArabic = hasReady(arabicSubs);
         const priSubs = (hasReadyArabic && !aiAlways) ? [] : await getHebHindiSubs({
             type: finalType, targetId: finalTargetId,
             imdbId: assImdbId, season: assSeason, episode: assEpisode,
@@ -1576,24 +1597,16 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             want: WANTED_TRACKS
         }).catch(() => { foreignLookupFailed = true; return []; });
         const hebrewSubs = priSubs.filter(sub => srcOf(sub) === 'he');
-        let extClean = [], extHi = [], subdlSubs = [], subsourceSubs = [], extFetched = false;
-        const skipForeignExt = hasReadyArabic && !aiAlways;
-        if (!skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS + ALT_MAX_CANDIDATES) {
-            extFetched = true;
-            [subdlSubs, subsourceSubs] = await Promise.all([
-                getSubDL({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey }).catch(() => { foreignLookupFailed = true; return []; }),
-                getSubSource({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subsourceKey, language: 'english' }).catch(() => { foreignLookupFailed = true; return []; })
-            ]);
-            const extSubs = [];
-            for (let i = 0; i < Math.max(subdlSubs.length, subsourceSubs.length); i++) {
-                if (subdlSubs[i]) extSubs.push(subdlSubs[i]);
-                if (subsourceSubs[i]) extSubs.push(subsourceSubs[i]);
-            }
-            extClean = extSubs.filter(s => !s.hearingImpaired).sort(byEng);
-            extHi = extSubs.filter(s => s.hearingImpaired).sort(byEng);
-        }
-        const foreignSubs = [...osClean, ...extClean, ...osHi, ...extHi].filter(s => !isHeHi(s)).sort(byEng);
-        const srtPool = [...hebrewSubs, ...foreignSubs, ...priSubs.filter(sub => srcOf(sub) === 'hi')];
+        const osEnglish = subtitlesData.filter(isEng).map(sub => sub._source || sub._site ? sub : {
+            ...sub, _source: isAssSub(sub) ? 'opensubtitles' : aiSourceSite(sub) || 'opensubtitles'
+        });
+        const english = englishAiPools(subdlSubs, subsourceSubs, osEnglish);
+        // Non-English candidates retain their old relative order/admission.
+        const otherSubdl = hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS + ALT_MAX_CANDIDATES
+            ? subdlSubs.filter(s => !isEng(s)) : [];
+        const otherSrt = [...osClean, ...otherSubdl.filter(s => !s.hearingImpaired), ...osHi,
+            ...otherSubdl.filter(s => s.hearingImpaired)].filter(s => !isEng(s) && !isHeHi(s));
+        const hindiSubs = priSubs.filter(sub => srcOf(sub) === 'hi');
         const transSubs = [];
         const streamRawSrt = configParam ? '/' + configParam + '/stream-raw.srt' : '/stream-raw.srt';
         const streamRawAss = configParam ? '/' + configParam + '/stream-raw.ass' : '/stream-raw.ass';
@@ -1691,7 +1704,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }
         const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
         const managedPins = aiAlways && !preview ? aiPins.firstSlots(await aiPins.forSeries(finalTargetId)) : [];
-        const pools = { ass: assOnly, srt: srtPool };
+        const pools = { ass: [...english.ass, ...otherOsAss], srt: [...hebrewSubs, ...english.srt, ...otherSrt, ...hindiSubs] };
         const unavailable = { ass: new Set(), srt: new Set() };
         const makeChecks = (ext, deadline, retry) => ({ unavailable: unavailable[ext], checked: new Map(), deadline, retry });
         async function verifyPins(pins, deadline, candidatePools = pools, retry = false) {
@@ -1710,7 +1723,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const rest = pins.length ? pools[ext].map(aiPinItem).filter(item => !pins.some(pin => aiPins.matches(pin, item))) : [];
                 const { placed } = aiPins.applyPins([...items, ...rest], pins, ext);
                 const tracks = !preview && !hasArabic && pools[ext].length
-                    ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext]) : [];
+                    ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext], { ordered: true }) : [];
                 const urls = new Set(tracks.filter(Boolean).map(item => item.url));
                 const available = placed.filter(p => urls.has(p.item.url));
                 const found = new Set(available.map(p => p.pin));
@@ -1720,6 +1733,28 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             return { selected, missing };
         }
         const verified = await verifyPins(managedPins, Date.now() + ALT_SEARCH_MS);
+        if (!preview && !hasArabic) {
+            const formats = new Set((await Promise.all(['srt', 'ass'].map(async ext => {
+                const inputs = ext === 'srt' ? [...hebrewSubs, ...english.srt] : english.ass;
+                const count = await aiSlots.availableCount(aiSlotKey(finalTargetId, ext, addonCfg), inputs, unavailable[ext]);
+                // An explicitly pinned legacy release still needs its own lookup.
+                const legacyPin = managedPins.some(pin => pin.kind === ext && pin.site === 'os_legacy' &&
+                    !verified.some(item => item.ext === ext && aiPins.matches(pin, item)));
+                return count < WANTED_TRACKS || legacyPin ? ext : null;
+            }))).filter(Boolean));
+            if (formats.size) {
+                const rows = await fetchLegacyApiEnglish(assImdbId, assSeason, assEpisode, formats).catch(() => {
+                    foreignLookupFailed = true;
+                    return [];
+                });
+                const legacy = englishAiPools(rows);
+                pools.srt.splice(hebrewSubs.length + english.srt.length, 0, ...legacy.srt);
+                pools.ass.splice(english.ass.length, 0, ...legacy.ass);
+                const legacyPins = managedPins.filter(pin => legacy[pin.kind].some(item => aiPins.matches(pin, aiPinItem(item))) &&
+                    !verified.some(item => item.ext === pin.kind && aiPins.matches(pin, item)));
+                if (legacyPins.length) verified.push(...await verifyPins(legacyPins, Date.now() + ALT_SEARCH_MS, legacy));
+            }
+        }
         let { selected, missing: aiMissing } = await selectAiTracks(verified);
         function appendRecovered(items) {
             for (const item of items) {
@@ -1744,7 +1779,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (lang === 'heb' || lang === 'hin') requests.push(getHebHindiPinSources(opts, site, lang, readOs));
                     else if (site === 'subdl') requests.push(getSubDL({ ...id, apiKey: addonCfg.subdlKey }));
                     else if (site === 'subsource') requests.push(getSubSource({ ...id, apiKey: addonCfg.subsourceKey, language: 'english' }));
-                    else if (/^(?:os|opensubtitles)/.test(site)) requests.push(readOs(),
+                    else if (site === 'os_legacy') {
+                        const formats = new Set(wanted.filter(p => p.site === site && p.lang === lang).map(p => p.kind));
+                        requests.push(fetchLegacyApiEnglish(id.imdbId, id.season, id.episode, formats));
+                    } else if (/^(?:os|opensubtitles)/.test(site)) requests.push(readOs(),
                         getOpenSubtitlesEnglish({ ...id, sharedOsPromise: readOs() }));
                 }
                 const result = await raceMs(Promise.allSettled(requests), ms);
@@ -1805,7 +1843,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 });
             }
         }
-        logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, assOnly, subdlSubs, subsourceSubs, extFetched });
+        logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi,
+            assOnly: pools.ass.filter(s => !['subdl', 'subsource'].includes(aiSourceSite(s))), subdlSubs, subsourceSubs });
         const liveOpen = !isPrefetch && !fromBot;
         const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
         const savesList = canReuseList && !pinGap && !(foreignLookupFailed && !hasArabic) && !aiMissing.length && (!aiAlways || transSubs.some(s => /^nuvio-ai-/.test(s.id)));
