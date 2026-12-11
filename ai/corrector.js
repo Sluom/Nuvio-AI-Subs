@@ -10,10 +10,10 @@ const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-suppo
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
 const {
-  collapseQuoteRuns, finishWholeDialogue, straightVisibleQuotes, restoreBarePrefixSpacing, fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
-  TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, joinSplitPrefixes, wrapMaddaNames, collectNameCandidatesT,
+  fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
+  TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, keepSplitPerson,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity,
   bookKey
 } = require('./name-book');
 
@@ -464,17 +464,17 @@ function prepareForModel(rawText) {
 // ASS line/space controls and tatweel do not count as dialogue.
 const hasCorrectionContent = text => /[\p{L}\p{N}]/u.test(text.replace(/\\[Nnh]|ـ/g, ''));
 const prepareCorrectionContext = lines => lines.map(prepareForModel).filter(hasCorrectionContent);
-const QUOTE_CH = /"/g;
+const QUOTE_CH = /["“”]/g;
 const quoteWords = s => (s.replace(QUOTE_CH, '').match(/[\p{L}\p{N}]+/gu) || []).length;
 function quoteHint(rawText) {
-  const t = String(rawText == null ? '' : rawText).replace(TAG_RE, '').replace(/[“”„«»]/g, '"');
+  const t = String(rawText == null ? '' : rawText).replace(/\{[^}]*\}|<[^>]*>/g, '');
   const lines = t.split(LINE_SPLIT).map(l => l.trim()).filter(Boolean);
   if (!lines.length) return null;
   if (lines.some(l => /^[-–—]/.test(l) || /[-–—]$/.test(l))) {
     const per = lines.map(l => {
       const s = l.replace(/^[-–—]\s*/, '');
-      const st = /^"/.test(s);
-      const en = /"[.…!؟?،,؛\s]*$/.test(s);
+      const st = /^["“”]/.test(s);
+      const en = /["“”][.…!؟?،,؛\s]*$/.test(s);
       const n = (s.match(QUOTE_CH) || []).length;
       if (st && en) return n === 2 && quoteWords(s) > 2 ? 'whole' : null;
       if (st) return n === 1 ? 'open' : null;
@@ -483,12 +483,12 @@ function quoteHint(rawText) {
     });
     return per.some(Boolean) ? per : null;
   }
-  const total = (t.match(/"/g) || []).length;
+  const total = (t.match(/["“”]/g) || []).length;
   if (!total) return null;
   let edge = 0, startFirst = false, endLast = false;
   lines.forEach((l, i) => {
-    const st = /^"/.test(l);
-    const en = /"[.…!؟?،,؛\s]*$/.test(l);
+    const st = /^["“”]/.test(l);
+    const en = /["“”][.…!؟?،,؛\s]*$/.test(l);
     const onlyQuote = l.replace(/[.…!؟?،,؛\s]/g, '').length === 1;
     if (st) { edge++; if (i === 0) startFirst = true; }
     if (en && !(st && onlyQuote)) { edge++; if (i === lines.length - 1) endLast = true; }
@@ -750,7 +750,7 @@ Rules:
 2. Keep every \\N line break exactly where it is. NEVER merge lines, split lines or add lines.
 3. Keep every dash "-" exactly at the start of its line. Never add a dash to a line that has none.
 4. Sentence marks: end each sentence with . or ! or ؟ as the meaning requires, and use ، and ؛ where natural. Keep every existing "..." exactly where it is. Use the read-only context to see whether a sentence continues in the next entry or continues from the previous one: do NOT end an entry with a full stop if its sentence continues in the next entry. Any line that already ends with "؟", "!" or ":" keeps it EXACTLY; never remove it, never change it, never add another mark after it.
-5. PERSON NAMES (names of people or characters): wrap only the bare name in quotation marks ONLY, like "سالي". For an already eligible person name with a confirmed attached prefix (و أ ب ل ك ف وب ول وك فب فل فك), keep the prefix OUTSIDE the quotes, with no space and no tatweel: وسالي becomes و"سالي", لسالي becomes ل"سالي". Use أ only when it is clearly the original question prefix; if unsure whether a letter belongs to the full name, do not split it. NEVER use parentheses () for people.
+5. PERSON NAMES (names of people or characters, even when a prefix such as ل ب و ك ف is attached to the word): wrap the whole name in quotation marks ONLY, like "سالي". NEVER use parentheses () for people.
 6. ENTITIES & PLACES (companies, brands, cities, countries, institutions, organizations, dishes): wrap them in parentheses ONLY, like (لندن) or (أبل). NEVER use quotation marks "" for them. If you are not sure that a word is a name, leave it with no mark.
 7. "q" tells you how the original entry was quoted. "whole" = the whole entry is ONE quotation: put one opening quotation mark right before the first word of the first line and one closing quotation mark right after the last word of the last line, and add NO other quotation marks inside this entry. "open" = the quotation continues in the next entry: put only one opening quotation mark right before the first word, and no other quotation marks. "close" = the quotation began in an earlier entry: put only one closing quotation mark right after the last word, and no other quotation marks. An entry without "q" is not quoted as a whole.If "q" is an array, it has one value per line, in order: apply each value to its own line only; null means that line is not quoted.
 8. NEVER output square brackets [ ].
@@ -1197,7 +1197,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     if (!needsCorrection(c.text)) { results[i] = c.text; return; }
     if (cache.has(i)) {
-      const saved = collapseQuoteRuns(cache.get(i));
+      const saved = cache.get(i);
       results[i] = typeof saved === 'string' && saved.includes('\n') && saved.includes('(') ? repairParens(saved) : saved;
       fromCache++;
       return;
@@ -1454,7 +1454,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     const blocked = new Set((Array.isArray(pins?.blocked) ? pins.blocked : []).map(bookKey));
     let tflags = null;
-    const prefixStats = { split: 0 };
     if (TRANSLATOR_MODE) {
       cues.forEach((c, i) => { if (eligible[i]) finalTexts[i] = splitGluedPrefixes(c.text, finalTexts[i]); });
       tflags = cues.map((c, i) => (eligible[i] ? translatorFlags(c.text, finalTexts[i]) : null));
@@ -1479,7 +1478,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
       book = applyPins(book, pins);
-      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags, prefixStats);
+      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags);
     } else {
       if (!namesLoadedFromCache && book) {
         try {
@@ -1496,17 +1495,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       outTexts = applyNameBook(propagateNames(finalTexts, eligible, kinds, book), eligible, book);
     }
     
-    outTexts = outTexts.map((t, i) => (eligible[i] ? joinSplitPrefixes(cues[i].text, keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t, prefixStats), book), book, prefixStats, kinds) : t));
-    outTexts = outTexts.map((t, i) => eligible[i] ? keepSplitPerson(cues[i].text, t, book, blocked) : t);
-    if (prefixStats.split) console.log(`\u200F[الأسماء ✂] ضبطت تنصيص السوابق في ${prefixStats.split} موضع`);
+    outTexts = outTexts.map((t, i) => (eligible[i] ? keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t), book) : t));
 
-    outTexts = outTexts.map((t, i) => {
-      if (localCues.has(i) || DRAWING_RE.test(cues[i].text)) return t;
-      const joined = needsCorrection(cues[i].text) ? restoreBarePrefixSpacing(cues[i].text, t) : t;
-      const dialogue = !eligible[i] && quoteHint(cues[i].text) === 'whole'
-        ? finishWholeDialogue(cues[i].text, joined, book) : joined;
-      return straightVisibleQuotes(dialogue);
-    });
     const changed = [];
     outTexts.forEach((t, i) => {
       if (!localCues.has(i) && namesComplete && cache.has(i) && t !== cache.get(i)) {
@@ -1517,8 +1507,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     if (changed.length) saveTrackMap('line', lineCacheKey, changed);
     outTexts = outTexts.map((t, i) => {
       if (localCues.has(i)) return results[i];
-      const filtered = applyNameExclusions(cues[i].text, t, blocked);
-      return eligible[i] && filtered !== t ? restoreBarePrefixSpacing(cues[i].text, filtered) : filtered;
+      return applyNameExclusions(cues[i].text, t, blocked);
     });
     if (Array.isArray(pins?.r) && pins.r.length) outTexts = outTexts.map((t, i) => (eligible[i] ? applyReplaceRules(t, pins.r) : t));
     
@@ -1543,7 +1532,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       all: missing === toDo.length && fromCache === 0
     };
   }
-  outTexts = outTexts.map((t, i) => localCues.has(i) || DRAWING_RE.test(cues[i].text) ? t : straightVisibleQuotes(t));
   return { texts: outTexts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels: [...attemptedModels] };
 }
 
