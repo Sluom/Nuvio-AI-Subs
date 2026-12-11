@@ -4,7 +4,7 @@ const { scheduleTranslation } = require('./translation-scheduler');
 const { runNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-guard-progress');
 const { validateArabicTranslation } = require('./translation-quality');
-const { keyOf: aiTrackKey } = require('../core/ai-jobs');
+const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/ai-jobs');
 const axios = require('axios');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
@@ -45,6 +45,8 @@ const GEMINI_CLIENT_HEADER = 'stremio-submaker/1.4.94';
 const MAX_AI_RESPONSE_BYTES = 20 * 1024 * 1024;
 const MAX_MISSING_RETRIES = 3;
 const MAX_RETRY_PASSES = 4;
+// Temporary: rejected cues include full subtitle dialogue in server logs.
+const AI_LOG_REJECTED_LINES = true;
 const AI_NAME_GUARD_ENABLED = true;
 const AI_NAME_GUARD_BATCH_SIZE = 80;
 const AI_NAME_GUARD_CONCURRENCY = 4;
@@ -357,7 +359,7 @@ function parseRobustJsonArray(raw, expectedLength) {
   }
   return null;
 }
-function parseIdTranslations(raw, stringsOnly = false) {
+function parseIdTranslations(raw, stringsOnly = false, rawTexts = null) {
   if (!raw) return null;
   let clean = String(raw).trim();
   if (clean.startsWith('```json')) clean = clean.substring(7);
@@ -376,7 +378,10 @@ function parseIdTranslations(raw, stringsOnly = false) {
         if (o && typeof o === 'object' && o.id !== undefined && (!stringsOnly || typeof o.text === 'string')) {
           const id = Number(o.id);
           const t = fix(o.text);
-          if (Number.isInteger(id) && t) map.set(id, t);
+          if (Number.isInteger(id) && t) {
+            map.set(id, t);
+            rawTexts?.set(id, o.text);
+          }
         }
       }
     }
@@ -385,10 +390,14 @@ function parseIdTranslations(raw, stringsOnly = false) {
   const re = /\{\s*"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
   let m;
   while ((m = re.exec(clean)) !== null) {
-    let t;
-    try { t = JSON.parse('"' + m[2] + '"'); } catch (e) { t = m[2]; }
-    t = fix(t);
-    if (t) map.set(Number(m[1]), t);
+    let original;
+    try { original = JSON.parse('"' + m[2] + '"'); } catch (e) { original = m[2]; }
+    const t = fix(original);
+    if (t) {
+      const id = Number(m[1]);
+      map.set(id, t);
+      rawTexts?.set(id, original);
+    }
   }
   return map.size ? map : null;
 }
@@ -563,7 +572,8 @@ ${JSON.stringify(items)}`;
       });
       const parts = r.data?.candidates?.[0]?.content?.parts || [];
       const responseText = parts.map(p => p?.text || '').join('');
-      const map = parseIdTranslations(responseText, true);
+      const rawTexts = AI_LOG_REJECTED_LINES && hooks.onLanguageReject ? new Map() : null;
+      const map = parseIdTranslations(responseText, true, rawTexts);
       if (map) {
         const allowedIds = new Set(items.map(i => i.id));
         let extraIds = 0;
@@ -574,7 +584,7 @@ ${JSON.stringify(items)}`;
           return { status: 'bad_ids', map: new Map() };
         }
         if (items.length >= 80) console.log(`[Success] chunk ${items.length} via ...${cleanKey.slice(-4)} (${map.size} رجعت)`);
-        return { status: 'ok', map };
+        return { status: 'ok', map, ...(rawTexts ? { rawTexts } : {}) };
       }
       hooks.onFailure?.();
       return { status: 'bad_format', map: new Map() };
@@ -603,13 +613,13 @@ ${JSON.stringify(items)}`;
   }
   return { status: 'api_exhausted', map: new Map() };
 }
-function acceptedTranslations(map, pending, hooks) {
+function acceptedTranslations({ map, rawTexts }, pending, hooks, model) {
   const delta = new Map();
   const wanted = new Map(pending.map(it => [it.id, it.text]));
   for (const [id, text] of map) {
     if (!wanted.has(id)) continue;
     const reason = validateArabicTranslation(hooks.originalForId?.(id) ?? wanted.get(id), text);
-    if (reason) hooks.onLanguageReject?.(id, reason);
+    if (reason) hooks.onLanguageReject?.(id, reason, rawTexts?.get(id) ?? text, model);
     else delta.set(id, text);
   }
   return delta;
@@ -637,9 +647,9 @@ async function translateItemsWithRecovery(items, keysArray, modelName, castPromp
     }
     if (result.status === 'ok') {
       let rejected = false;
-      const delta = acceptedTranslations(result.map, pending, {
-        ...hooks, onLanguageReject: (id, reason) => { rejected = true; hooks.onLanguageReject?.(id, reason); }
-      });
+      const delta = acceptedTranslations(result, pending, {
+        ...hooks, onLanguageReject: (...args) => { rejected = true; hooks.onLanguageReject?.(...args); }
+      }, modelName);
       if (rejected && !delta.size) hooks.onFailure?.();
       for (const [id, text] of delta) done.set(id, text);
       hooks.onProgress?.(delta);
@@ -957,6 +967,23 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const results = new Array(cues.length).fill(null);
   const originals = cues.map(c => c.text);
   const toDo = [], removed = new Set(), invalidCached = new Set(), freshIds = new Set(), languageRejected = new Set();
+  const rejected = (id, reason, translated, model) => {
+    languageRejected.add(id);
+    if (!AI_LOG_REJECTED_LINES) return;
+    const cue = cues[id];
+    const { targetId = null, format = null, trackNum = null, sourceTexts } = guardOptions?.diagnostic || {};
+    const episodeInfo = epInfoOf(targetId);
+    console.log('[AI rejected line] ' + JSON.stringify({
+      targetId,
+      season: String(targetId || '').startsWith('kitsu:') ? null : episodeInfo?.season ?? null,
+      episode: episodeInfo?.episode ?? null,
+      format, track: displayTrackNumber(format, trackNum, true), trackInternal: trackNum,
+      line: id + 1, cueId: id,
+      start: cue?.srtTiming?.[0] ?? cue?.start, end: cue?.srtTiming?.[1] ?? cue?.end,
+      original: sourceTexts?.[id] ?? originals[id], translated, reason,
+      model: normalizeGeminiModelId(model || 'gemini-3.1-flash-lite')
+    }));
+  };
   const translatable = cues.map(c => needsTranslation(c.text, anyScript));
   const state = AI_NAME_GUARD_ENABLED && guardOptions ? await openGuardProgress(db, guardOptions.key || cacheKey, sourceFingerprint(cues)) : null;
   let fromCache = 0;
@@ -1023,10 +1050,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   // External-library translation opts into any-script mode and keeps its existing scheduler.
   const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
+  const validator = { originalForId: id => originals[id], onLanguageReject: rejected };
   if (scheduled) {
-    const validator = {
-      originalForId: id => originals[id], onLanguageReject: id => languageRejected.add(id)
-    };
     const withTracking = hooks => ({ ...hooks, ...validator, onAttempt: name => attemptedModels.add(name) });
     await scheduleTranslation(toDo, keysArray, primary, {
       deadKeys, keyCooldowns, acquireKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
@@ -1040,7 +1065,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         translateItemsWithRecovery(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks)),
       request: async (batch, model, ctx, hooks) => {
         const reply = await translateChunkStrict(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks));
-        if (reply.status === 'ok') reply.map = acceptedTranslations(reply.map, batch, validator);
+        if (reply.status === 'ok') reply.map = acceptedTranslations(reply, batch, validator, model);
         return reply;
       }
     });
@@ -1052,8 +1077,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       const tasks = chunks.map(chunk => async () => {
         const ctx = buildChunkContext(cues, chunk);
         const recover = (items, model, hooks) => translateItemsWithRecovery(items, keysArray, model, enhancedCastPrompt, ctx, srcLang,
-          { ...hooks, onAttempt: name => attemptedModels.add(name), originalForId: id => originals[id],
-            onLanguageReject: id => languageRejected.add(id) });
+          { ...hooks, ...validator, onAttempt: name => attemptedModels.add(name) });
         const map = hedge ? await raceTranslation(chunk, active, recover,
           (primary, backup) => console.log(`[AI hedge] ${primary} -> ${backup} | ${chunk.length} lines`))
           : await recover(chunk, active, {});
@@ -1247,7 +1271,8 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
   }
-  let cues = extractCuesUniversal(originalText);
+  let cues = extractCuesUniversal(originalText, AI_LOG_REJECTED_LINES);
+  const sourceTexts = AI_LOG_REJECTED_LINES && extraKeys.srcLang === 'he' ? cues.map(c => c.text) : null;
   if (extraKeys.srcLang === 'he') cues = fixVisualOrderCues(cues);
   if (!hasSubtitleText(cues)) {
     console.log('[Nuvio] فشل استخراج الأسطر من الملف الأصلي.');
@@ -1256,7 +1281,8 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   console.log(`[Nuvio] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
     cast, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
-    notifyCtx: targetId ? { label: 'SRT', trackNum: extraKeys.trackNum, targetId } : null
+    notifyCtx: targetId ? { label: 'SRT', trackNum: extraKeys.trackNum, targetId } : null,
+    diagnostic: { targetId, format: 'SRT', trackNum: extraKeys.trackNum, sourceTexts }
   });
   let srtOutput = '';
   let counter = 1;
@@ -1289,7 +1315,8 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   }
   const parsed = parseAssKeepingStructure(originalText);
   const isRealAss = parsed.cues.length > 0;
-  let cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
+  let cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText, AI_LOG_REJECTED_LINES);
+  const sourceTexts = AI_LOG_REJECTED_LINES && extraKeys.srcLang === 'he' ? cues.map(c => c.text) : null;
   if (extraKeys.srcLang === 'he') cues = fixVisualOrderCues(cues);
   if (!hasSubtitleText(cues)) {
     console.log('[Nuvio] فشل استخراج الأسطر من الملف الأصلي (ASS).');
@@ -1298,7 +1325,8 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
     cast, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
-    notifyCtx: targetId ? { label: 'ASS', trackNum: extraKeys.trackNum, targetId } : null
+    notifyCtx: targetId ? { label: 'ASS', trackNum: extraKeys.trackNum, targetId } : null,
+    diagnostic: { targetId, format: 'ASS', trackNum: extraKeys.trackNum, sourceTexts }
   });
   if (isRealAss) {
     const texts = cues.map((c, i) => {
