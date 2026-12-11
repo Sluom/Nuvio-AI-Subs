@@ -1217,7 +1217,7 @@ function settingsKeyboard() {
   rows.push([{ text: '↩️ ترتيب SRT الافتراضي', style: trackStyle('srt'), callback_data: 'st:rd' }]);
   rows.push(srtSlots.map((n, i) => ({ text: 'SRT ' + (i + 1) + ': ' + slotLabel(n), style: trackStyle('srt'), callback_data: 'st:r:' + i })));
   const mp = MODEL_PRESETS.map((m, i) => ({ text: (m.id === model ? '✅ ' : '') + m.label, callback_data: 'st:m:' + i }));
-  rows.push([{ text: '🔍 موديل البحث', callback_data: 'st:mh' }]);
+  rows.push([{ text: 'موديل البحث 🔍', callback_data: 'st:mh' }]);
   rows.push(mp.slice(0, 2), mp.slice(2));
   rows.push([{ text: '🧠 موديل المصحح الأساسي', callback_data: 'st:cmh' }]);
   const cm = currentCorrectorModel();

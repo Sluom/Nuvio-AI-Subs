@@ -242,7 +242,7 @@ test('Telegram settings put resets above the correct slots and give search model
   assert.ok(rows.slice(0,2).flat().every(b=>b.style==='danger'));
   assert.ok(rows.slice(2,4).flat().every(b=>b.style==='success'));
   assert.equal(rows[10][0].style,'primary');
-  assert.deepEqual(rows[4],[{text:'🔍 موديل البحث',callback_data:'st:mh'}]);
+  assert.deepEqual(rows[4],[{text:'موديل البحث 🔍',callback_data:'st:mh'}]);
   assert.equal(rows[5][0].text,'✅ 3.5 lite');
   const clear = t.mock.method(settings,'clear',async () => ({ok:true,saved:true}));
   const events = f.telegram.length;
