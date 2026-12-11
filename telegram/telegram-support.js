@@ -212,7 +212,7 @@ function initBestQuality() {
 'use strict';
 
 const { markedSpans, ignored } = require('../sources/mark-profile');
-const { acceptsNamePrefix } = require('../ai/name-book');
+const { acceptsNamePrefix } = require('../ai/name-guard-policy');
 const { detectSdhInLines, isHearingImpairedMeta } = require('../sources/araFetch');
 
 const WEIGHTS = Object.freeze({

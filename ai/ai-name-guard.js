@@ -1,6 +1,6 @@
 'use strict';
 
-const { nameGuardForms, nameMarkSpans, nameGuardAmbiguousContext } = require('./name-book');
+const { nameGuardForms, nameMarkSpans, nameGuardAmbiguousContext } = require('./name-guard-policy');
 const TAGS = /\{[^{}\r\n]*\}|<[^<>\r\n]*>/gu;
 const MASK = /\{[^{}\r\n]*\}|<[^<>\r\n]*>|\[[^\]\r\n]*\]/gu;
 const BREAK = /\r?\n|\\[Nn]/g;
