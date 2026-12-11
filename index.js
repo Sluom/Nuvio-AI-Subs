@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText, dropLineCaches } } = require('./ai/ai');
-const { resetGuardProgress } = require('./ai/ai-guard-progress');
+const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
@@ -19,15 +19,15 @@ const {
 const db = require('./core/core').database;
 const srcpins = require('./core/core').sourcePins;
 const aiPins = require('./core/core').aiSourcePins;
-const aiJobs = require('./core/ai-jobs');
-const { AI_MODELS, selectAiModel, bothModelsFailed } = require('./ai/translation-race');
+const aiJobs = require('./core/core-support').aiJobs;
+const { AI_MODELS, selectAiModel, bothModelsFailed } = require('./ai/translation-engine').race;
 const aiGate = aiJobs.createJobGate();
-const araClear = require('./core/ara-clear');
+const araClear = require('./core/core-support').araClear;
 const aiLive = new Map();
 const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
 const tgbot = require('./telegram/tgbot');
-const { getEpisodeRating, warm: warmEpisodeRating } = require('./meta/episodeRating');
+const { getEpisodeRating, warm: warmEpisodeRating } = require('./meta/metadata').episodeRating;
 const { resolveCeeId } = require('./meta/metadata').ceeMap;
 
 function urlKey(u) {
@@ -197,7 +197,7 @@ function aiSlotKey(id, ext, config) {
     return 'ai-slots:' + id + ':' + ext + ':' + hash;
 }
 
-const aiSlots = require('./core/ai-slots').createAiSlots({
+const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
     async validate(item, { subsourceKey, targetId, label, fresh }) {
         const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh);
@@ -366,7 +366,7 @@ function findUsableAiPin(pin, pool, id, config, checks) {
         pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
         { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
 }
-const retryAiPin = require('./core/ai-pin-retry').createPinRetry({
+const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
     waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
 });
 function aiTrackMeta(item) {

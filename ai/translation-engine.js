@@ -1,10 +1,10 @@
 'use strict';
 
 // translation-scheduler.js
-function initScheduler(module, require) {
+function initScheduler() {
 'use strict';
 
-const { alternate, raceTranslation } = require('./translation-race');
+const { alternate, raceTranslation } = module.exports.race;
 
 const CHUNK = 120;
 const MAX_WORKERS = 16;
@@ -226,11 +226,11 @@ async function scheduleTranslation(items, keys, model, deps) {
   }
 }
 
-module.exports = { scheduleTranslation };
+return { scheduleTranslation };
 }
 
 // translation-quality.js
-function initQuality(module, require) {
+function initQuality() {
 'use strict';
 
 // Inspect only: callers retain the original subtitle byte-for-byte on success.
@@ -372,11 +372,11 @@ function validateArabicTranslation(original, candidate) {
   return null;
 }
 
-module.exports = { validateArabicTranslation };
+return { validateArabicTranslation };
 }
 
 // translation-race.js
-function initRace(module, require) {
+function initRace() {
 'use strict';
 
 const AI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
@@ -440,7 +440,12 @@ async function raceTranslation(items, primary, recover, onHedge = () => {}, onAc
 
 const bothModelsFailed = (result, attempted) =>
   !!result && !result.failed && result.missing > 0 && AI_MODELS.every(model => attempted.has(model));
-module.exports = { AI_MODELS, supported, bothModelsFailed, selectAiModel, alternate, raceTranslation };
+return { AI_MODELS, supported, bothModelsFailed, selectAiModel, alternate, raceTranslation };
 }
 
-module.exports = { initScheduler, initQuality, initRace };
+let quality, race, scheduler;
+module.exports = {
+  get quality() { return quality ??= initQuality(); },
+  get race() { return race ??= initRace(); },
+  get scheduler() { return scheduler ??= initScheduler(); }
+};

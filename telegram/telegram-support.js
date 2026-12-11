@@ -1,7 +1,7 @@
 'use strict';
 
 // batch-state.js
-function initBatchState(module, require) {
+function initBatchState() {
 'use strict';
 
 const { randomUUID, createHash } = require('node:crypto');
@@ -204,11 +204,11 @@ function snapshot(b) {
   };
 }
 
-module.exports = { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, LEASE_MS, HEARTBEAT_MS };
+return { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, LEASE_MS, HEARTBEAT_MS };
 }
 
 // best-quality.js
-function initBestQuality(module, require) {
+function initBestQuality() {
 'use strict';
 
 const { markedSpans, ignored } = require('../sources/mark-profile');
@@ -396,11 +396,11 @@ function commonBasis(rows) {
   }
   return { keys, nameKeys };
 }
-module.exports = { WEIGHTS, NAME_WEIGHTS, grade, verifyNames, sdhPenalty, commonBasis, valid, round };
+return { WEIGHTS, NAME_WEIGHTS, grade, verifyNames, sdhPenalty, commonBasis, valid, round };
 }
 
 // video-names.js
-function initVideoNames(module, require) {
+function initVideoNames() {
 'use strict';
 
 const digits = '0123456789٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹';
@@ -452,7 +452,7 @@ function packNames(text, wanted) {
   return names;
 }
 
-module.exports = { parseVideoName, packNames, videoStemOf };
+return { parseVideoName, packNames, videoStemOf };
 }
 
 function createBatchController({
@@ -1733,4 +1733,10 @@ return {
 };
 }
 
-module.exports = { initBatchState, initBestQuality, initVideoNames, createBatchController };
+let batchState, bestQuality, videoNames;
+module.exports = {
+  get batchState() { return batchState ??= initBatchState(); },
+  get bestQuality() { return bestQuality ??= initBestQuality(); },
+  get videoNames() { return videoNames ??= initVideoNames(); },
+  createBatchController
+};

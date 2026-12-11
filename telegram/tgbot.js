@@ -2,14 +2,14 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const db = require('../core/core').database;
-const { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, HEARTBEAT_MS } = require('./batch-state');
+const { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, HEARTBEAT_MS } = require('./telegram-support').batchState;
 const srcpins = require('../core/core').sourcePins;
-const aiJobs = require('../core/ai-jobs');
+const aiJobs = require('../core/core-support').aiJobs;
 const { displayTrackNumber } = aiJobs;
 const menuTrackNumber = t => t.ai && t.ext === 'ass'
   ? displayTrackNumber(t.ext, t.track, true) : t.displayNumber || t.track;
 const aiPins = require('../core/core').aiSourcePins;
-const { supported: aiModelSupported, selectAiModel } = require('../ai/translation-race');
+const { supported: aiModelSupported, selectAiModel } = require('../ai/translation-engine').race;
 let aiClear = async () => ({ failed: 1 });
 const registerAiClear = fn => { aiClear = fn; };
 let lastAi = null;
@@ -137,7 +137,7 @@ const editMsg = (msg, text, markup, entities) => (msg && msg.chat && msg.message
 const LABELS = ['ARA-SRT', 'ARA-ASS'];
 const MAX_TRACK = 4;
 const LINE_VERSION = 'ARB2';
-const { validId: validAraId } = require('../core/ara-clear');
+const { validId: validAraId } = require('../core/core-support').araClear;
 const STEP_TIMEOUT_MS = 8000;
 
 const memDrops = [];

@@ -6,7 +6,7 @@ describe('episode-rating.test.js', () => {
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { getEpisodeRating, warm, _test } = require('../../meta/episodeRating');
+const { getEpisodeRating, warm, _test } = require('../metadata').episodeRating;
 
 const ep = (season, episode, score, airDate, votes) => ({ season, episode, score, airDate: airDate || null, votes: votes || null });
 const day = s => _test.airDay(s);

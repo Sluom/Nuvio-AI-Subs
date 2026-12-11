@@ -8,9 +8,9 @@ describe('telegram-batch-state.test.js', () => {
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { database: db, settings } = require('../../core/core');
-const { createBatchState, pathRef, pathFor, LEASE_MS } = require('../../telegram/batch-state');
+const { createBatchState, pathRef, pathFor, LEASE_MS } = require('../telegram-support').batchState;
 const axios = require('axios');
-const aiJobs = require('../../core/ai-jobs');
+const aiJobs = require('../../core/core-support').aiJobs;
 
 const chat = { id: 12345 }, C = String(chat.id);
 const RAW = JSON.stringify({ model: 'gemini-3.1-flash-lite', keys: ['fixture-secret-key'] });

@@ -183,7 +183,7 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
 });
 
 test('priority AI retry uses ARA wait policy even when the ordinary budget has run out', async () => {
-  const { createPinRetry } = require('../../core/ai-pin-retry');
+  const { createPinRetry } = require('../../core/core-support').aiPinRetry;
   const waits = [];
   const find = createPinRetry({ waits:[10000,20000], cooldown:1800000, budget:60000,
     now: () => 65000, sleep: async ms => waits.push(ms) });

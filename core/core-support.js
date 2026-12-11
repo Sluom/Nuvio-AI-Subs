@@ -1,7 +1,7 @@
 'use strict';
 
 // ai-slots.js
-function initAiSlots(module, require) {
+function initAiSlots() {
 // Keep backup sources with the same episode, format and provider configuration.
 function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, raceMs }) {
     const cache = new Map();
@@ -175,11 +175,11 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
   return { list, availableCount, replace, resolve, describe, findUsablePin };
 }
 
-module.exports = { createAiSlots };
+return { createAiSlots };
 }
 
 // ara-clear.js
-function initAraClear(module, require) {
+function initAraClear() {
 'use strict';
 
 const { randomUUID } = require('node:crypto');
@@ -280,11 +280,11 @@ async function clear(ids, { rev, tag, jobsInMemory, dropMemory, normalizeUrl }) 
   }
 }
 
-module.exports = { clear, blocked, begin, end, version: id => epochs.get(id) || 0, validId, matchJob, lineTarget, mapKeys };
+return { clear, blocked, begin, end, version: id => epochs.get(id) || 0, validId, matchJob, lineTarget, mapKeys };
 }
 
 // ai-jobs.js
-function initAiJobs(module, require) {
+function initAiJobs() {
 'use strict';
 const crypto = require('node:crypto');
 const kinds = { srt: 'SRT', ass: 'ASS' };
@@ -378,11 +378,11 @@ function createJobGate() {
   }
   return { begin, alias, end, clear, blocked, active, version: () => revision };
 }
-module.exports = { labelOf, numberOf, displayTrackNumber, validId, keyOf, fromPath, digest, releaseName, chooseTrack, discover, createJobGate };
+return { labelOf, numberOf, displayTrackNumber, validId, keyOf, fromPath, digest, releaseName, chooseTrack, discover, createJobGate };
 }
 
 // ai-pin-retry.js
-function initAiPinRetry(module, require) {
+function initAiPinRetry() {
 'use strict';
 
 function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
@@ -420,7 +420,13 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
   };
 }
 
-module.exports = { createPinRetry };
+return { createPinRetry };
 }
 
-module.exports = { initAiSlots, initAraClear, initAiJobs, initAiPinRetry };
+let aiJobs, aiPinRetry, aiSlots, araClear;
+module.exports = {
+  get aiJobs() { return aiJobs ??= initAiJobs(); },
+  get aiPinRetry() { return aiPinRetry ??= initAiPinRetry(); },
+  get aiSlots() { return aiSlots ??= initAiSlots(); },
+  get araClear() { return araClear ??= initAraClear(); }
+};

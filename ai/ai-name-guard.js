@@ -621,7 +621,7 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
 module.exports={runNameGuard};
 
 // ai-guard-progress.js
-function initGuardProgress(module, require) {
+function initGuardProgress() {
 'use strict';
 const { createHash } = require('node:crypto');
 const NS = 'ai-guard';
@@ -689,7 +689,11 @@ async function resetGuardProgress(db, key) {
   console.log('[AI Name Guard] rebuild marker kept in memory; durable save unavailable');
 }
 
-module.exports = { openGuardProgress, resetGuardProgress, sourceFingerprint };
+return { openGuardProgress, resetGuardProgress, sourceFingerprint };
 }
 
-Object.defineProperty(module.exports, 'initGuardProgress', { value: initGuardProgress });
+let progress;
+Object.defineProperty(module.exports, 'progress', {
+  enumerable: true,
+  get: () => progress ??= initGuardProgress()
+});

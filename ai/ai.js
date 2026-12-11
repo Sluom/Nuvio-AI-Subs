@@ -1,10 +1,10 @@
 'use strict';
-const { alternate: alternateAiModel, raceTranslation } = require('./translation-race');
-const { scheduleTranslation } = require('./translation-scheduler');
+const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
+const { scheduleTranslation } = require('./translation-engine').scheduler;
 const { runNameGuard } = require('./ai-name-guard');
-const { openGuardProgress, sourceFingerprint } = require('./ai-guard-progress');
-const { validateArabicTranslation } = require('./translation-quality');
-const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/ai-jobs');
+const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
+const { validateArabicTranslation } = require('./translation-engine').quality;
+const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/core-support').aiJobs;
 const axios = require('axios');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');

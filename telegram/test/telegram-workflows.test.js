@@ -9,9 +9,9 @@ const assert = require('node:assert/strict');
 const axios = require('axios');
 const db = require('../../core/core').database;
 const { settings, sourcePins, aiSourcePins } = require('../../core/core');
-const { AI_MODELS, selectAiModel, raceTranslation } = require('../../ai/translation-race');
-const jobs = require('../../core/ai-jobs');
-const { createPinRetry } = require('../../core/ai-pin-retry');
+const { AI_MODELS, selectAiModel, raceTranslation } = require('../../ai/translation-engine').race;
+const jobs = require('../../core/core-support').aiJobs;
+const { createPinRetry } = require('../../core/core-support').aiPinRetry;
 const [A, B] = AI_MODELS;
 const id = 'tt9009001:2:4';
 const source = 'https://dl.subdl.com/subtitle/fixture.zip';
@@ -319,7 +319,7 @@ test('the subtitle route stores actual AI tracks, reuses the list, and leaves na
 });
 
 test('both-model alert requires real attempts and unresolved rows, not downloads or success', () => {
-  const failed = require('../../ai/translation-race').bothModelsFailed;
+  const failed = require('../../ai/translation-engine').race.bothModelsFailed;
   assert.equal(failed({ missing:2 },new Set([A,B])),true);
   assert.equal(failed({ missing:2 },new Set([A])),false);
   assert.equal(failed({ missing:0 },new Set([A,B])),false);
@@ -516,7 +516,7 @@ test('AI remains partial if both real handler models stay unable to complete the
   await pending;
   assert.equal(result.missing,1);
   assert.ok(calls.every(c=>c[1].length===1 && c[1][0]===1));
-  assert.equal(require('../../ai/translation-race').bothModelsFailed(result,new Set(result.attemptedModels)),true);
+  assert.equal(require('../../ai/translation-engine').race.bothModelsFailed(result,new Set(result.attemptedModels)),true);
   assert.match(result.texts[0],/محفوظ/);
 });
 
@@ -557,7 +557,7 @@ test('AI batch plans dispatch exactly 4, 6, 8 and 10 ready results using shared 
 });
 
 test('an explicit AI pin can take the first slot beyond the capped pool without changing ordinary ranking', async () => {
-  const { createAiSlots } = require('../../core/ai-slots');
+  const { createAiSlots } = require('../../core/core-support').aiSlots;
   const saved=new Map();
   const slots = createAiSlots({
     db:{loadList:async k=>saved.get(k),saveList:async (k,_hash,_id,v)=>{saved.set(k,structuredClone(v));return true;}},
@@ -1205,7 +1205,7 @@ describe('video-names.test.js', () => {
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseVideoName, packNames } = require('../../telegram/video-names');
+const { parseVideoName, packNames } = require('../telegram-support').videoNames;
 
 const wanted = [1,2,10].map(episode => ({season:1,episode}));
 test('templates preserve title, separators, padding, digit script and release suffix', () => {

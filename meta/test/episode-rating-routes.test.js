@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const axios = require('axios');
 const express = require('express');
 const { externalTracks, database, prefetch } = require('../../core/core');
-const { _test } = require('../../meta/episodeRating');
+const { _test } = require('../metadata').episodeRating;
 const { shared } = require('../../ai/ai');
 
 test('the rating badge is added only to the live playback copy of ASS and SRT tracks', async t => {

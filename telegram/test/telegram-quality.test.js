@@ -6,7 +6,7 @@ describe('best-quality.test.js', () => {
 'use strict';
 const test = require('node:test'),
   assert = require('node:assert/strict');
-const { grade, verifyNames, sdhPenalty, commonBasis } = require('../../telegram/best-quality');
+const { grade, verifyNames, sdhPenalty, commonBasis } = require('../telegram-support').bestQuality;
 const { markProfile } = require('../../sources/mark-profile');
 const { scenes, bestProfile, bestSignature, episodeWinner, deepEpisodes, episodeCatalog, parseJudgement } =
   require('../../telegram/tgsearch').bestEvidence;

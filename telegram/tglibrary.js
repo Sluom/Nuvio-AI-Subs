@@ -1,6 +1,6 @@
 'use strict';
-const aiJobs = require('../core/ai-jobs');
-const { parseVideoName, packNames, videoStemOf } = require('./video-names');
+const aiJobs = require('../core/core-support').aiJobs;
+const { parseVideoName, packNames, videoStemOf } = require('./telegram-support').videoNames;
 const { trackStyle } = require('./tgnotify');
 const { fixStoredAssPunctuation } = require('../ai/corrector');
 

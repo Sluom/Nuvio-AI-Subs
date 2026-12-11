@@ -69,7 +69,7 @@ describe('ai-slots.test.js', () => {
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createAiSlots } = require('../../core/ai-slots');
+const { createAiSlots } = require('../core-support').aiSlots;
 
 function fixture() {
   const docs = new Map();

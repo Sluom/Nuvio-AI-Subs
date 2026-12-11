@@ -1,5 +1,5 @@
 'use strict';
-const { displayTrackNumber } = require('../core/ai-jobs');
+const { displayTrackNumber } = require('../core/core-support').aiJobs;
 
 const btnStyle = (() => {
   let on = true;
@@ -397,7 +397,7 @@ const notify = (() => {
     return st;
   }
 
-  const aiActionId = (d, kind) => require('../core/ai-jobs').digest(d.key, d.track, kind, d.pinToken || '');
+  const aiActionId = (d, kind) => require('../core/core-support').aiJobs.digest(d.key, d.track, kind, d.pinToken || '');
   const aiMissingSeen = new Map();
   async function aiMissingPin({ id, pin }) {
     if (!ENABLED) return;

@@ -6,7 +6,7 @@ const {
   extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
 } = require('./ai').shared;
 const db = require('../core/core').database;
-const { validId: validAraId, mapKeys: araMapKeys } = require('../core/ara-clear');
+const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-support').araClear;
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
 const {

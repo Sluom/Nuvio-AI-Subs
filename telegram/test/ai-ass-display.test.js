@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const axios = require('axios');
-const { displayTrackNumber, fromPath } = require('../../core/ai-jobs');
+const { displayTrackNumber, fromPath } = require('../../core/core-support').aiJobs;
 const { database: db, settings, aiSourcePins, prefetch } = require('../../core/core');
 
 const episode = 'tt9201901:1:1';

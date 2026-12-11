@@ -8,8 +8,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const axios = require('axios');
 const db = require('../../core/core').database;
-const {keyOf} = require('../../core/ai-jobs');
-const [A,B] = require('../../ai/translation-race').AI_MODELS;
+const {keyOf} = require('../../core/core-support').aiJobs;
+const [A,B] = require('../translation-engine').race.AI_MODELS;
 const wrap = x => ({data:{candidates:[{content:{parts:[{text:typeof x==='string'?x:JSON.stringify(x)}]}}]}});
 const srt = lines => lines.map((text,i)=>`${i+1}\n00:00:01,000 --> 00:00:02,000\n${text}\n\n`).join('');
 const ass = lines => '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n' +
@@ -21,7 +21,7 @@ const getCues = payload => {
   return {translation:JSON.parse(prompt.split('Content to translate:\n').at(-1)),prompt};
 };
 function restart(){
-  for (const mod of ['../../ai/ai','../../ai/ai-guard-progress']) delete require.cache[require.resolve(mod)];
+  for (const mod of ['../../ai/ai','../../ai/ai-name-guard']) delete require.cache[require.resolve(mod)];
   return require('../../ai/ai');
 }
 function store(t,initial=[]){
@@ -184,7 +184,7 @@ test('a failed smart verification is fail-open, then skipped on zero-work resume
   assert.equal(mem.docs.get('ai-guard:'+keyOf('srt',id,url,'he')).rows[0].status,'smart-failed');
   assert.equal((await get(true)).content,first.content);
   assert.deepEqual(requests,[A,B]);
-  await require('../../ai/ai-guard-progress').resetGuardProgress(db,keyOf('srt',id,url,'he'));
+  await require('../ai-name-guard').progress.resetGuardProgress(db,keyOf('srt',id,url,'he'));
   const rebuilt=await get();
   assert.equal(rebuilt.content,first.content);
   assert.deepEqual(requests,[A,B,A,B]);
@@ -193,7 +193,7 @@ test('a failed smart verification is fail-open, then skipped on zero-work resume
 
 test('guard state rejects stale cue fingerprints and is isolated by format and source key',async t=>{
   store(t);
-  const {openGuardProgress,sourceFingerprint}=require('../../ai/ai-guard-progress');
+  const {openGuardProgress,sourceFingerprint}=require('../ai-name-guard').progress;
   const key=keyOf('ass','tt9781008', 'https://dl.subdl.com/a.ass','he');
   const f=sourceFingerprint([{start:'1',end:'2',text:'Daniel left.'}]);
   const state=await openGuardProgress(db,key,f);
@@ -265,7 +265,7 @@ test('deliberate AI clear resets only that AI guard scope and preserves raw line
   const key=keyOf('srt',id,'https://dl.subdl.com/stability-clear.srt','he');
   const other=keyOf('ass',id,'https://dl.subdl.com/stability-clear.srt','he');
   const savedAra='ARA-SRT_'+id+'_track1';
-  const {openGuardProgress}=require('../../ai/ai-guard-progress');
+  const {openGuardProgress}=require('../ai-name-guard').progress;
   await (await openGuardProgress(db,key,'a')).checkpoint([[0,'رأيت (ناسا).']],['رأيت ناسا.']);
   await (await openGuardProgress(db,other,'b')).checkpoint([[0,'رأيت (ناسا).']],['رأيت ناسا.']);
   mem.docs.set('job:'+key,{content:'AI SRT'});
@@ -278,7 +278,7 @@ test('deliberate AI clear resets only that AI guard scope and preserves raw line
   const app=require('../../index');
   assert.deepEqual(await app._aiTest.clearAiJobs([id],key),{deleted:1,failed:0});
   restart();
-  const readAfterRestart=require('../../ai/ai-guard-progress').openGuardProgress;
+  const readAfterRestart=require('../ai-name-guard').progress.openGuardProgress;
   assert.equal((await readAfterRestart(db,key,'a')).rebuild,true);
   assert.equal((await readAfterRestart(db,other,'b')).restore(0,'رأيت ناسا.'),'رأيت (ناسا).');
   assert.equal(mem.docs.get('job:'+savedAra).content,'ARA SRT');
@@ -451,7 +451,7 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const axios=require('axios');
 const { runNameGuard }=require('../../ai/ai-name-guard');
-const [A,B]=require('../../ai/translation-race').AI_MODELS;
+const [A,B]=require('../translation-engine').race.AI_MODELS;
 const db=require('../../core/core').database;
 const ok=rows=>({status:'ok',text:JSON.stringify(rows)});
 const data=rows=>({data:{candidates:[{content:{parts:[{text:JSON.stringify(rows)}]}}]}});
@@ -613,7 +613,7 @@ test('completed SRT and ASS from the actual stream routes bypass the guard',asyn
   t.mock.method(express.application,'listen',()=>({}));
   const url='https://dl.subdl.com/test-legacy-cache-ng.srt';
   const id='tt9827114:1:3';
-  const jobs=require('../../core/ai-jobs');
+  const jobs=require('../../core/core-support').aiJobs;
   const savedSrt='1\n00:00:01,000 --> 00:00:02,000\nرأيت دانيال.\n\n';
   const savedAss='[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,رأيت دانيال.\n';
   const map=new Map([[jobs.keyOf('srt',id,url,''),savedSrt],[jobs.keyOf('ass',id,url,''),savedAss]]);
@@ -687,7 +687,7 @@ describe('ai-name-guard-review.test.js', () => {
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {runNameGuard}=require('../../ai/ai-name-guard');
-const [primary,backup]=require('../../ai/translation-race').AI_MODELS;
+const [primary,backup]=require('../translation-engine').race.AI_MODELS;
 const run=(scenes,opts={})=>runNameGuard({cues:scenes.map(([text])=>({text})),
   texts:scenes.map(([,ar])=>ar),eligible:scenes.map(()=>true),primary,backup,log:()=>{},...opts});
 const rows=prompt=>JSON.parse(prompt.split('\nCUES:\n').at(-1));
@@ -862,7 +862,7 @@ describe('ai-language-quality.test.js', () => {
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { validateArabicTranslation: valid } = require('../../ai/translation-quality');
+const { validateArabicTranslation: valid } = require('../translation-engine').quality;
 
 test('rejects copied English and wholly untranslated foreign dialogue, independently per cue', () => {
   const inputs = ['This is not possible.', 'THE SHIP IS LOST', 'Do you hear me?', 'Come with me.'];
@@ -1317,7 +1317,7 @@ const Module = require('node:module');
 const axios = require('axios');
 const db = require('../../core/core').database;
 const api = require('../../ai/ai');
-const [A, B] = require('../../ai/translation-race').AI_MODELS;
+const [A, B] = require('../translation-engine').race.AI_MODELS;
 const targetId = 'tt0773262:2:3';
 const prefix = '[AI rejected line] ';
 const accepted = 'علينا الذهاب الآن.';

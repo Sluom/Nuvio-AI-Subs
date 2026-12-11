@@ -1064,7 +1064,7 @@ async function onActor(chatId, argRaw) {
   }
 }
 
-const quality = require('./best-quality');
+const quality = require('./telegram-support').bestQuality;
 const { markProfile } = require('../sources/mark-profile');
 const BEST_DURATION_MS = 175000;
 const BEST_LANGUAGE_CODES = {

@@ -190,7 +190,7 @@ const database = (() => {
     try {
       const out = [];
       for (let i = 0; i < ids.length; i += 100) {
-        const group = ids.slice(i, i + 100).filter(id => require('./ai-jobs').validId(id));
+        const group = ids.slice(i, i + 100).filter(id => require('./core-support').aiJobs.validId(id));
         const slots = group.map(id => new RegExp('^ai-slots:' + id + ':(?:srt|ass):[0-9a-f]{24}$'));
         const result = await d.collection(LISTS_COLL).find({
           $or: [{ ep: { $in: [...group, ...slots] } }, { fin: { $in: group } }]
@@ -667,7 +667,7 @@ const externalTracks = (() => {
 
 const createSourcePins = (engine = 'ara') => {
   const keyOf = imdb => engine === 'ai' ? 'ai:' + imdb : imdb;
-  const { releaseName } = require('./ai-jobs');
+  const { releaseName } = require('./core-support').aiJobs;
   const crypto = require('crypto');
   const db = database;
 
@@ -1321,7 +1321,7 @@ const prefetch = (() => {
           let matched = chosen?.s;
 
           if (!matched && !label.startsWith('ARA-') && settings.get('show_ai_always')) {
-              const closest = require('./ai-jobs').chooseTrack(candidates, Number(trackNum), c => c.s.sourcePinned === true);
+              const closest = require('./core-support').aiJobs.chooseTrack(candidates, Number(trackNum), c => c.s.sourcePinned === true);
               matched = closest?.s;
           }
           if (!matched && label.startsWith('ARA-')) {

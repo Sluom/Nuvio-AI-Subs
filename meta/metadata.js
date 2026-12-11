@@ -840,13 +840,13 @@ if (require.main === module) {
 }
 
 // episodeRating.js
-function initEpisodeRating(module, require) {
+function initEpisodeRating() {
 'use strict';
 // Episode ratings the way Nuvio gets them: a SeriesGraph-style service keyed by the TMDB show id,
 // GET {base}/shows/{tmdbId}/season-ratings, aligned to the addon's own episode list by air date
 // when the two numbering schemes differ (port of Nuvio's alignEpisodeRatings).
 const axios = require('axios');
-const { tmdb } = require('./metadata');
+const { tmdb } = module.exports;
 
 const TARGET = /^(tt\d{5,12}):(\d{1,3}):(\d{1,4})$/;
 const DAY_MS = 86400000;
@@ -1093,11 +1093,15 @@ async function getEpisodeRating(target, tmdbKey, diagnostic) {
     return { score: hit.score, votes: hit.votes };
 }
 
-module.exports = {
+return {
     getEpisodeRating, warm,
     _test: { align, parseSeasons, airDay, normalizeBase, layoutOf, fromAbsolute, deps, TARGET, base: BASE, setWait(ms) { waitMs = ms; },
         reset() { shows.clear(); failures = 0; breakerUntil = 0; waitMs = 2800; } }
 };
 }
 
-Object.defineProperty(module.exports, 'initEpisodeRating', { value: initEpisodeRating });
+let episodeRating;
+Object.defineProperty(module.exports, 'episodeRating', {
+  enumerable: true,
+  get: () => episodeRating ??= initEpisodeRating()
+});

@@ -71,8 +71,8 @@ const { database: db, prefetch } = require('../../core/core');
 Module._load = load;
 const bot = require('../../telegram/tgbot');
 const notify = require('../../telegram/tgnotify').notify;
-const core = require('../../core/ara-clear');
-const { keyOf } = require('../../core/ai-jobs');
+const core = require('../../core/core-support').araClear;
+const { keyOf } = require('../../core/core-support').aiJobs;
 
 const url = filename => 'https://dl.subdl.com/' + filename + '.srt';
 const output = text => ({ data:{ candidates:[{ content:{ parts:[{ text:JSON.stringify(text) }] } }] } });
