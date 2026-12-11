@@ -13,7 +13,7 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes,
   bookKey
 } = require('./name-book');
 
@@ -1496,6 +1496,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     
     outTexts = outTexts.map((t, i) => (eligible[i] ? keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t), book) : t));
+    outTexts = outTexts.map((t, i) => eligible[i] ? isolateNamePrefixes(cues[i].text, t, book, blocked) : t);
 
     const changed = [];
     outTexts.forEach((t, i) => {

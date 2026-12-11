@@ -1211,7 +1211,95 @@ function applyReplaceRules(text, rules) {
   return out;
 }
 
+// Format only proven person-name prefixes; do not change dictionary recognition.
+function isolateNamePrefixes(original, corrected, book, blocked = new Set()) {
+  if (!book?.map || !corrected || !original) return corrected;
+  const prefixes = ['وب', 'ول', 'وك', 'فب', 'فل', 'فك', 'و', 'ب', 'ل', 'ك', 'ف', 'س', 'ت', 'ن', 'ي', 'أ', 'إ', 'ا'];
+  const ordinary = new Set(['و', 'ب', 'ل', 'ك', 'ف', 'وب', 'ول', 'وك', 'فب', 'فل', 'فك']);
+  const wholeProtected = w => DENY_COMBINED.has(bookKey(w)) || NO_BARE.has(bookKey(w)) ||
+    FUNC_RAW.has(rawNorm(w)) || /^(?:باري|الآن|والآن|فالآن)$/u.test(rawNorm(w));
+  const scan = text => {
+    const p = nameMarkSpans(String(text).replace(/\\[Nn]/g, '\n'));
+    let pos = 0;
+    const letters = [];
+    for (const w of p.words) {
+      w.lo = pos;
+      for (let i = w.start; i < w.end; i++) {
+        if (DIACRITIC_CHAR.test(p.visible[i])) continue;
+        letters.push(i); pos++;
+      }
+      w.hi = pos;
+    }
+    const key = p.words.map(w => w.key).join('');
+    return { ...p, letters, key };
+  };
+  // Source offsets are not edited. Corrector passes LF-normalized drafts.
+  if (/\\[Nn]/.test(corrected)) return corrected;
+  const src = scan(original), dst = scan(corrected);
+  // Leave possible nested whole-dialogue cues to the separate voice-over task.
+  if (/^\s*["“”„«»]/u.test(src.visible) && /["“”„«»][.!؟?،؛…\s]*$/u.test(src.visible) &&
+      ((src.visible.match(/["“”„«»]/gu)||[]).length>2 || /[()]/.test(src.visible))) return corrected;
+  if (src.key !== dst.key || src.key.length !== src.letters.length || dst.key.length !== dst.letters.length) return corrected;
+  const explicit = (p, i, j) => p.pairs.some(q => q.first === i && q.last === j);
+  const edits = [];
+  for (let i = 0; i < src.words.length; i++) {
+    const first = src.words[i];
+    const raw = rawNorm(first.raw);
+    if (TANWEEN_OR_END_SHADDA_YA.test(first.raw)) continue;
+    let chosen = null;
+    for (let j = Math.min(i + 2, src.words.length - 1); j >= i && !chosen; j--) {
+      const end = src.words[j];
+      if (src.words.slice(i + 1, j + 1).some((w, k) => !/^[ \t]+$/.test(src.visible.slice(src.words[i+k].end, w.start)) && !(k === 0 && /^["“”«»(]$/.test(src.visible.slice(first.end,w.start))))) continue;
+      const tail = src.words.slice(i+1,j+1).map(w => w.raw);
+      const phrase = [first.raw,...tail].join(' ');
+      // Whole-name evidence wins over any inferred prefix, even for ambiguous entries.
+      if (book.map.has(bookKey(phrase)) || wholeProtected(first.raw)) continue;
+      for (const pre of prefixes) {
+        const separated = raw === pre && j > i && /^["“”«»(]$/.test(src.visible.slice(first.end,src.words[i+1].start));
+        if (!separated && (!raw.startsWith(pre) || raw.length <= pre.length)) continue;
+        const base = separated ? tail.join(' ') : [raw.slice(pre.length), ...tail].join(' ');
+        const key = bookKey(base), e = book.map.get(key);
+        if (e?.kind !== 'person' || blocked.has(key) || blocked.has(bookKey(phrase))) continue;
+        const authored = separated ? explicit(src,i+1,j) : explicit(src,i,j);
+        const ambiguous = e.ambig || NO_BARE.has(key);
+        if ((!ordinary.has(pre) || ambiguous || rawNorm(base).replace(/\s/g,'').length < 3) && !authored) continue;
+        if (!separated && pre.length > 1 && (book.map.has(bookKey([raw.slice(1),...tail].join(' '))) || wholeProtected(raw.slice(1)))) continue;
+        const lo=first.lo, mid=lo+pre.length, hi=end.hi;
+        const ws=dst.words.filter(w=>w.lo<hi && w.hi>lo);
+        if (!ws.length || ws[0].lo!==lo || ws.at(-1).hi!==hi) continue;
+        const di=dst.words.indexOf(ws[0]), dj=dst.words.indexOf(ws.at(-1));
+        const pairs=dst.pairs.filter(q=>q.first<=dj && q.last>=di);
+        if (pairs.some(q=>q.first<di || q.last>dj || q.left==='(' && !authored)) continue;
+        // Do not mark a formerly bare word unless the old engine or the translator already identified it.
+        if (!authored && !pairs.length) continue;
+        if (pairs.length>1 && !pairs.every(q => {
+          const a=dst.words[q.first], b=dst.words[q.last];
+          return (a.lo===lo && b.hi===mid) || (a.lo===mid && b.hi===hi);
+        })) continue;
+        const left=dst.letters[lo], split=dst.letters[mid], right=ws.at(-1).end;
+        if (left==null || split==null || split>=right) continue;
+        const start=Math.min(dst.offsets[left],...pairs.map(q=>q.open));
+        const stop=Math.max(dst.offsets[right-1]+1,...pairs.map(q=>q.close+1));
+        const chunk=corrected.slice(start,stop);
+        if (/[<>{}\[\]\r\n]/.test(chunk)) continue;
+        const prefix=corrected.slice(dst.offsets[left],dst.offsets[split]).replace(/["“”«»()\sـ]/g,'');
+        const stem=corrected.slice(dst.offsets[split],dst.offsets[right-1]+1).replace(/["“”«»()]/g,'');
+        if (rawNorm(prefix)!==pre || !INNER_OK.test(stem) || bookKey(stem)!==key) continue;
+        // Do not consume punctuation inside a name or move surrounding punctuation.
+        if (!/^[\u0621-\u065F\u0670-\u06D3 \t"“”«»()]+$/u.test(chunk)) continue;
+        const shape=prefix + (/^[وأإا]$/.test(pre)?'':'ـ');
+        chosen={start,stop,value:shape+'"'+stem+'"',last:j};
+        break;
+      }
+    }
+    if (chosen) { edits.push(chosen); i=chosen.last; }
+  }
+  for (const e of edits.reverse()) corrected=corrected.slice(0,e.start)+e.value+corrected.slice(e.stop);
+  return corrected;
+}
+
 module.exports = {
+  isolateNamePrefixes,
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,
