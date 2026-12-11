@@ -10,6 +10,7 @@ const MARK_RE = /[\uE002\uE003]/g;
 const TAG_RE = /\{[^}]*\}|<[^>]*>/g;
 const PH_RE = /\uE000(\d+)\uE001/g;
 const TRANSLATOR_MODE = true;
+const MAX_NAME_WORDS = 6;
 const SLICE_SMALL = 100;
 const SLICE_BIG = 300;
 const SMALL_MAX_LINES = 600;
@@ -28,11 +29,52 @@ const bookKey = s => String(s)
   .replace(/\s+/g, ' ').trim();
 const rawNorm = s => String(s).replace(DIAC, '');
 const TANWEEN_OR_END_SHADDA_YA = /[\u064B-\u064D]|[\u064A\u0649]\u0651$/;
+const TANWEEN_IN_SPAN = /["(][^"()\n]*[\u064B-\u064D\u0651][^"()\n]*[")]/u;
 const NOT_NAME_RE = /"([\u0621-\u065F\u0670-\u06D3]+)"|\(([\u0621-\u065F\u0670-\u06D3]+)\)/g;
-function stripNotNames(text) {
+function stripNotNames(text, source = null, onlyBareDiacritics = false) {
+  if (!/["(]/.test(text)) return text;
+  let sourceMarked, words;
+  const isBareHere = (word, at, requireLexicalEvidence = false) => {
+    if (source == null) return false;
+    // Use the same visible spans as the exclusions, not a word-level vote from another occurrence.
+    sourceMarked ??= /[()"“”„«»<{]/u.test(source) ? nameMarkSpans(source) : {
+      visible: source, pairs: [],
+      words: [...source.matchAll(TOKEN_RE)].map(m => ({raw:m[0], start:m.index, end:m.index + m[0].length}))
+    };
+    words ??= [...text.matchAll(TOKEN_RE)];
+    if (words.length !== sourceMarked.words.length) return false;
+    const index = words.findIndex(m => m.index === at + 1);
+    if (index < 0) return false;
+    const src = sourceMarked.words[index];
+    if ((src.key ?? bookKey(src.raw)) !== bookKey(word)) return false;
+    // A glyph immediately adjacent to the source token is not proof of a bare
+    // occurrence, even when the larger quotation has ambiguous nesting.
+    if (/[()"“”„«»]/u.test((sourceMarked.visible[src.start - 1] || '') + (sourceMarked.visible[src.end] || '')) ||
+        sourceMarked.pairs.some(p => p.first <= index && p.last >= index)) return false;
+    if (!requireLexicalEvidence) return true;
+    // Do not demote a confirmed whole name just because its spelling starts
+    // like a prefix. Require a literal word mention or a clear interrogative
+    // boundary in the source, so the same proof survives a cache replay.
+    const prev = sourceMarked.words[index - 1], next = sourceMarked.words[index + 1];
+    if (prev && (prev.key ?? bookKey(prev.raw)) === 'لفظ' && /^[ \t]+$/.test(sourceMarked.visible.slice(prev.end, src.start))) return true;
+    return index === 0 && rawNorm(src.raw).startsWith('أ') && next && HARD.has(nameKey(next.raw)) &&
+      /^[ \t]+$/.test(sourceMarked.visible.slice(src.end, next.start)) && /[؟?]\s*$/.test(sourceMarked.visible);
+  };
   return text.replace(NOT_NAME_RE, (all, q, p, off, str) => {
     const w = q != null ? q : p;
+    if (onlyBareDiacritics) return TANWEEN_OR_END_SHADDA_YA.test(w) && isBareHere(w, off) ? w : all;
     if (TANWEEN_OR_END_SHADDA_YA.test(w)) return w;
+    if (source != null) {
+      const k = bookKey(w), raw = rawNorm(w);
+      // Leave the historical standalone madda rule alone. It handles its own
+      // source-marked repetitions below.
+      if (!raw.includes('آ') || maddaSplit(raw) < 0) {
+        const direct = NO_BARE.has(k);
+        const prefixed = !direct && !DENY_COMBINED.has(k) &&
+          NAME_PREFIXES.some(pre => raw.startsWith(pre) && NO_BARE.has(bookKey(raw.slice(pre.length))));
+        if ((direct || prefixed) && isBareHere(w, off, prefixed)) return w;
+      }
+    }
     if ((rawNorm(w) === 'أليس' || rawNorm(w) === 'اليس') && /^[ \t]+كذلك/.test(str.slice(off + all.length))) return w;
     return all;
   });
@@ -133,7 +175,7 @@ Return ONLY a JSON object: {"persons": [...], "entities": [...], "ambiguous": [.
 - "ambiguous": the subset of the two lists above whose spelling is ALSO an ordinary Arabic word (e.g. نور، أمل، سعيد، جميل، ورد), so a program must not wrap every occurrence blindly.
 Rules:
 1. Write each name EXACTLY as spelled in the lines, without attached prefixes (و ف ب ل ك). Do not translate, do not correct spelling.
-2. A full name of 2-3 words is ONE entry. If the first name also appears alone somewhere, list it as its own entry too.
+2. A full name of 2-6 words is ONE entry. If the first name also appears alone somewhere, list it as its own entry too.
 3. Do NOT include: God (الله), titles alone, adjectives, nationalities, common nouns, sound cues, religious terms.
 4. Include a name even if it appears only once.
 5. No explanations.
@@ -315,7 +357,7 @@ async function buildNameBook(lines, keysArray, modelName, deps, hints = [], conc
       if (typeof w !== 'string' || !AR_ONLY.test(w)) continue;
       const k = bookKey(w);
       const words = k.split(' ');
-      if (words.length > 3 || k.replace(/ /g, '').length < 3 || NEVER.has(k) || VOC.has(words[0])) continue;
+      if (words.length > MAX_NAME_WORDS || k.replace(/ /g, '').length < 3 || NEVER.has(k) || VOC.has(words[0])) continue;
       let o = votes.get(k); if (!o) votes.set(k, o = { p: 0, e: 0, a: 0, n: 0 });
       o[field]++;
       if (seen && !seen.has(k)) { seen.add(k); o.n++; }
@@ -406,6 +448,24 @@ function splits(k) {
 }
 function makeBook(map) {
   let strong = new Set();
+  let size = -1, limit = 3;
+  const longStarts = new Set();
+  function wordLimit() {
+    // Keep the historical search window for books without long names.
+    if (size !== map.size) {
+      size = map.size;
+      limit = 3;
+      longStarts.clear();
+      for (const key of map.keys()) {
+        if (!/^(?:\S+ ){3}/.test(key)) continue;
+        const words = key.split(' ');
+        if (words.length > MAX_NAME_WORDS) continue;
+        limit = Math.max(limit, words.length);
+        longStarts.add(words[0]);
+      }
+    }
+    return limit;
+  }
   function lookupKeys(keys, marked) {
     const rest = keys.slice(1);
     for (const sp of splits(keys[0])) {
@@ -433,22 +493,33 @@ function makeBook(map) {
     const inRange = (rs, p) => rs.some(([a, b]) => p >= a && p < b);
     const toks = [...s.matchAll(TOKEN_RE)].map(m => ({ t: m[0], a: m.index, b: m.index + m[0].length, k: bookKey(m[0]) }));
     const out = [];
+    const max = wordLimit();
     for (let i = 0; i < toks.length;) {
       let hit = null;
       if (!inRange(prot, toks[i].a)) {
-        for (let n = Math.min(3, toks.length - i); n >= 1 && !hit; n--) {
-          let ok = true, crossesLine = false;
+        const key = toks[i].k;
+        const long = max > 3 && (longStarts.has(key) ||
+          (PRE_OK.test(key[0]) && (longStarts.has(key.slice(1)) || longStarts.has(key.slice(2)) ||
+            (key[1] === 'ل' && longStarts.has('ا' + key.slice(1))) ||
+            (key[2] === 'ل' && longStarts.has('ا' + key.slice(2))))));
+        for (let n = Math.min(long ? max : 3, toks.length - i); n >= 1 && !hit; n--) {
+          let ok = true, crossesLine = false, nonBreaking = false;
           for (let j = i + 1; j < i + n; j++) {
             const gap = s.slice(toks[j - 1].b, toks[j].a);
             if (LINE_GAP.test(gap.replace(PH_RE, ''))) crossesLine = true;
-            else if (!GAP_OK.test(gap)) { ok = false; break; }
+            else if (!GAP_OK.test(gap)) {
+              if (/^[ \t\u00a0]+$/.test(gap)) nonBreaking = true;
+              else { ok = false; break; }
+            }
             if (inRange(prot, toks[j].a)) { ok = false; break; }
           }
           if (!ok) continue;
           if (n === 1 && FUNC_RAW.has(rawNorm(toks[i].t))) continue;
           const marked = inRange(unw, toks[i].a);
-          const r = lookupKeys(toks.slice(i, i + n).map(x => x.k), marked);
-          if (!r || (crossesLine && !(r.e.pinned && r.e.kind === 'entity'))) continue;
+          const keys = toks.slice(i, i + n).map(x => x.k);
+          const exact = nonBreaking ? keys.join(' ') : null;
+          const r = nonBreaking ? (map.has(exact) ? { key: exact, e: map.get(exact) } : null) : lookupKeys(keys, marked);
+          if (!r || (crossesLine && !(n <= 3 && r.e.pinned && r.e.kind === 'entity'))) continue;
           const prev = toks[i - 1];
           const next = toks[i + n];
           const prevAdj = !!prev && GAP_OK.test(s.slice(prev.b, toks[i].a));
@@ -484,9 +555,16 @@ function makeBook(map) {
       const tm = raw.match(/^(.*?)\s*([!؟?.…،,؛]+)$/);
       const inner = tm ? tm[1] : raw;
       const tail = tm ? tm[2] : '';
-      if (!inner.trim() || !INNER_OK.test(inner)) return all;
+      const nonBreaking = inner.includes('\u00a0');
+      if (!inner.trim() || !INNER_OK.test(nonBreaking ? inner.replaceAll('\u00a0', ' ') : inner) ||
+          (nonBreaking && !map.has(bookKey(inner)))) return all;
       const toks = [...inner.matchAll(TOKEN_RE)].map(m => ({ k: bookKey(m[0]), a: m.index + 1 }));
-      if (!toks.length || toks.length > 3) return all;
+      if (!toks.length || toks.length > wordLimit()) return all;
+      if (toks.length > 3) {
+        // A longer marked span needs an exact name, not a collection of short hits.
+        const whole = map.get(toks.map(t => t.k).join(' '));
+        if (!whole || (q != null && whole.kind === 'entity')) return all;
+      }
       const probe = '\uE002' + inner + '\uE003';
       const matches = findMatches(probe);
       if (!matches.length) return all;
@@ -516,7 +594,7 @@ function makeBook(map) {
     }
     return m.marked;
   };
-  function apply(text, fl = null, allowUnwrap = true) {
+  function apply(text, fl = null, allowUnwrap = true, original = text, blocked) {
     const { s, tags } = prepare(String(text));
     const runs = TRANSLATOR_MODE && fl ? [...s.matchAll(TOKEN_RE)].map(r => [r.index, r.index + r[0].length]) : null;
     const idxAt = pos => (runs ? runs.findIndex(r => pos >= r[0] && pos < r[1]) : -1);
@@ -527,7 +605,8 @@ function makeBook(map) {
       pos = m.b;
     }
     out += s.slice(pos);
-    return stripNotNames(out.replace(MARK_RE, '')).replace(PH_RE, (_, i) => tags[+i]);
+    const corrected = stripNotNames(out.replace(MARK_RE, ''), fl && allowUnwrap ? original : null).replace(PH_RE, (_, i) => tags[+i]);
+    return markSplitNames(original, text, corrected, map, blocked, wordLimit(), longStarts);
   }
   function prime(texts, eligible) {
     const c = new Map();
@@ -546,11 +625,11 @@ function makeBook(map) {
   }
   const lookup = phrase => {
     const toks = String(phrase).match(TOKEN_RE);
-    if (!toks || toks.length > 3) return null;
+    if (!toks || toks.length > wordLimit()) return null;
     const r = lookupKeys(toks.map(bookKey), true);
     return r && r.e;
   };
-  return { map, lookup, apply, prime, size: map.size, complete: true, get strong() { return strong; } };
+  return { map, lookup, apply, prime, wordLimit, size: map.size, complete: true, get strong() { return strong; } };
 }
 function describeBook(book) {
   try {
@@ -563,11 +642,19 @@ function describeBook(book) {
     return `\u200F[قاموس الأسماء 📝] ${list.length}: ${list.join('، ')} | ★=غامض (يتنصص فقط لو علّمه المترجم) (م)=مكان/جهة (ذ)=من ذاكرة المسلسل`;
   } catch (e) { return ''; }
 }
-function applyNameBook(texts, eligible, book, flagsArr = null) {
-  if (!book || !book.size) return texts;
+function applyNameBook(texts, eligible, book, flagsArr = null, cues = null, blocked) {
+  if (!book) return texts;
+  if (!book.size) {
+    if (book.complete !== false || !cues) return texts;
+    return texts.map((t, i) => {
+      if (!eligible[i] || !flagsArr?.[i] || !TANWEEN_IN_SPAN.test(t)) return t;
+      const { masked, tags } = maskTags(t);
+      return unmaskTags(stripNotNames(masked, cues[i].text, true), tags);
+    });
+  }
   if (!TRANSLATOR_MODE) book.prime(texts, eligible);
   const allowUnwrap = book.complete !== false;
-  return texts.map((t, i) => (eligible[i] ? book.apply(t, flagsArr ? flagsArr[i] : null, allowUnwrap) : t));
+  return texts.map((t, i) => (eligible[i] ? book.apply(t, flagsArr ? flagsArr[i] : null, allowUnwrap, cues?.[i]?.text ?? t, blocked) : t));
 }
 // Work in the visible text, but apply edits at the original positions so ASS and HTML tags survive.
 function nameMarkSpans(text) {
@@ -601,6 +688,88 @@ function nameMarkSpans(text) {
     else if (ch === ')' && parens.length) pair(parens.pop(), i, '(', ')');
   }
   return { visible, words, pairs, offsets };
+}
+
+// Only exact, dictionary-confirmed compounds may cross a line. Leave the
+// historical per-line matcher, prefix inference and translator flags alone.
+function markSplitNames(original, draft, corrected, map, blocked, limit = MAX_NAME_WORDS, longStarts) {
+  const lineBreak = /\r?\n|\\[Nn]/;
+  const sourceSplit = lineBreak.test(String(original));
+  if (!map.size || !lineBreak.test(corrected) || (limit <= 3 && !sourceSplit)) return corrected;
+  const bidi = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+  const scanMarks = text => nameMarkSpans(String(text).replace(bidi, '\u200f'));
+  const clean = s => s.replace(bidi, '');
+  const source = scanMarks(original);
+  if (!sourceSplit && longStarts && !source.words.some(w => longStarts.has(w.key))) return corrected;
+  const out = scanMarks(corrected);
+  const visible = clean(source.visible);
+  // Do not infer or change whole-quote/dash dialogue handling, including Telegram.
+  if (/^\s*["“”„«»]|["“”„«»][.!؟?،,؛…\s]*$|(?:^|\n|\\[Nn])[ \t]*[-–—]/u.test(visible)) return corrected;
+  const input = draft === original ? source : scanMarks(draft);
+  const sameWords = scan => scan.words.length === source.words.length &&
+    scan.words.every((w, i) => w.key === source.words[i].key);
+  if (!sameWords(out) || !sameWords(input)) return corrected;
+
+  function span(scan, first, last, requireBreak) {
+    const a = scan.words[first].start, b = scan.words[last].end;
+    const inside = scan.visible.slice(a, b);
+    if ((requireBreak && !lineBreak.test(inside)) || /[\p{L}\p{N}]/u.test(scan.visible[a - 1] || '') ||
+        /[\p{L}\p{N}]/u.test(scan.visible[b] || '')) return null;
+    const pairs = scan.pairs.filter(p => p.first <= last && p.last >= first)
+      .sort((x, y) => x.first - y.first);
+    if (pairs.some((p, i) => p.first < first || p.last > last || (i && pairs[i - 1].last >= p.first))) return null;
+    const endpoints = new Set(pairs.flatMap(p => [p.open, p.close]));
+    const exact = pairs.find(p => p.first === first && p.last === last);
+    // Reject unsupported punctuation, unpaired marks, different speakers and blank lines.
+    for (let j = first; j < last; j++) {
+      const from = scan.words[j].end, to = scan.words[j + 1].start;
+      const gap = clean(scan.visible.slice(from, to).split('')
+        .filter((_, k) => !endpoints.has(scan.offsets[from + k])).join(''));
+      if (!/^[ \t]+$|^[ \t]*(?:\r?\n|\\[Nn])[ \t]*$/.test(gap)) return null;
+    }
+    const left = scan.visible.slice(0, a), right = scan.visible.slice(b);
+    if (left.lastIndexOf('[') > left.lastIndexOf(']') ||
+        /^[ \t]*\]/.test(right) ||
+        (/[("“”„«»]$/.test(left) && !endpoints.has(scan.offsets[a - 1])) ||
+        (/^[)"“”„«»]/.test(right) && !endpoints.has(scan.offsets[b]))) return null;
+    return { pairs, exact, open: scan.offsets[a], close: scan.offsets[b - 1] + 1 };
+  }
+
+  const edits = [];
+  for (let first = 0; first < out.words.length; first++) {
+    const max = !longStarts || longStarts.has(source.words[first].key) ? limit : 3;
+    for (let last = Math.min(first + max - 1, out.words.length - 1); last > first; last--) {
+      const words = source.words.slice(first, last + 1);
+      const key = words.map(w => w.key).join(' ');
+      const entry = map.get(key);
+      if (!entry || blocked?.has(key) || !['person', 'entity'].includes(entry.kind)) continue;
+      // Long names may also be split by the existing line wrapper after correction.
+      const short = last - first < 3;
+      const authored = span(source, first, last, short);
+      const proposed = span(input, first, last, short);
+      const result = span(out, first, last, true);
+      if (!authored || !proposed || !result) continue;
+      if ((entry.ambig || NO_BARE.has(key) || (!entry.pinned && words.some(w => NO_BARE.has(w.key)))) &&
+          !authored.exact) continue;
+      // City/entity quote conversion is not part of this change.
+      if (entry.kind === 'entity' && [authored, proposed, result].some(s => s.pairs.some(p => p.left !== '('))) continue;
+      const [open, close] = entry.kind === 'person' ? '""' : '()';
+      if (result.exact) {
+        const p = result.exact;
+        if (p.left !== open) edits.push([p.open, 1, open]);
+        if (p.right !== close) edits.push([p.close, 1, close]);
+      } else {
+        for (const p of result.pairs) edits.push([p.open, 1, ''], [p.close, 1, '']);
+        edits.push([result.open, 0, open], [result.close, 0, close]);
+      }
+      first = last;
+      break;
+    }
+  }
+  for (const [at, length, value] of edits.sort((a, b) => b[0] - a[0] || b[1] - a[1])) {
+    corrected = corrected.slice(0, at) + value + corrected.slice(at + length);
+  }
+  return corrected;
 }
 
 function keepSplitEntity(original, corrected, book) {
@@ -652,7 +821,7 @@ function applyNameExclusions(original, corrected, blocked) {
     const variants = splits(first.key).map(s => s.base);
     let tail = '';
     let end = -1;
-    for (let j = i; j < out.words.length && j < i + 3; j++) {
+    for (let j = i; j < out.words.length && j < i + MAX_NAME_WORDS; j++) {
       if (j > i) {
         const gap = out.visible.slice(out.words[j - 1].end, out.words[j].start).replace(/\\[Nn]/g, ' ');
         if (!/^[\s"“”„«»()\u200e\u200f]+$/u.test(gap)) break;
@@ -719,7 +888,7 @@ function applyPins(book, pins) {
     for (const w of list) {
       if (typeof w !== 'string') continue;
       const k = bookKey(w);
-      if (!k || k.split(' ').length > 3) continue;
+      if (!k || k.split(' ').length > MAX_NAME_WORDS) continue;
       book.map.set(k, { kind, ambig: false, pinned: true });
       if (!k.includes(' ')) {
         if (k.startsWith('ال')) { if (k.length - 2 >= 3) variants.push([k.slice(2), kind]); }
@@ -807,6 +976,65 @@ function fixMarks(text, q = null) {
   }
   return unmaskTags(lines.map(tidyParens).map(l => l.replace(/([")])[ \t]+([.…!؟?،؛:,])/g, '$1$2')).join('\n'), tags);
 }
+// The caller already identified a whole voice-over with the historical hint.
+function restoreWholeVoice(original, text, book = null, speakerLine = false) {
+  const body = s => (speakerLine ? s.replace(DASH_LEAD, '') : s).trim();
+  const plain = s => s.replace(TAG_RE, '').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+  const paired = s => /^"[^"“”„«»]*"[.…!؟?،,؛]*$/s.test(body(s));
+  const srcText = plain(original), outText = plain(text);
+  if (!paired(srcText) || !/(?:[.!؟?…]"|"[.!؟?…])$/.test(body(srcText))) return text;
+  if (speakerLine && (!/^-\s/.test(srcText) || !/^-\s/.test(outText))) return text;
+  const hasEnvelope = paired(outText);
+  if (hasEnvelope && !/[()]/.test(srcText + outText)) return text;
+  const source = nameMarkSpans(original);
+  // The existing hint also covers some long quoted titles; don't rewrite those.
+  if (book?.map?.has(bookKey(body(srcText).replace(/[".!؟?…،,؛]/g, '')))) return text;
+  const aligned = out => out.words.length === source.words.length &&
+    out.words.every((w, i) => w.key === source.words[i].key);
+  let out = nameMarkSpans(text);
+  if (!aligned(out)) return text;
+  if (!hasEnvelope) {
+    // Old cached cues skipped fixMarks. Restore only their established envelope;
+    // don't run the general cue normalizer or change the cached words/spacing.
+    if (/[“”„«»]/u.test(outText)) return text;
+    const restored = fixMarks(text, speakerLine ? ['whole'] : 'whole');
+    if (!paired(plain(restored)) || restored.replace(/"/g, '') !== text.replace(/"/g, '')) return text;
+    text = restored;
+    out = nameMarkSpans(text);
+  }
+  if (!/[()]/.test(source.visible) && !/[()]/.test(out.visible)) return text;
+  // Leave bracketed descriptions and nested/malformed parentheses to their existing policy.
+  if (/[\[\]]/.test(source.visible + out.visible)) return text;
+  function internal(scan) {
+    const pairs = scan.pairs.filter(p => p.left === '(').sort((a, b) => a.first - b.first);
+    if ((scan.visible.match(/[()]/g) || []).length !== 2 * pairs.length ||
+        pairs.some((p, i) => i && pairs[i - 1].last >= p.first)) return null;
+    return pairs;
+  }
+  const authored = internal(source), corrected = internal(out);
+  if (!authored || !corrected) return text;
+  const overlaps = (a, b) => a.first <= b.last && b.first <= a.last;
+  const plainName = (scan, p) => {
+    const a = p.open == null ? scan.words[p.first].start : scan.offsets.indexOf(p.open) + 1;
+    const b = p.close == null ? scan.words[p.last].end : scan.offsets.indexOf(p.close);
+    return b > a && /^[\p{Script=Arabic}\p{M}\s\u200e\u200f]+$/u.test(scan.visible.slice(a, b).replace(/\\[Nn]/g, ' '));
+  };
+  const edits = [];
+  for (const p of authored) {
+    if (corrected.some(q => overlaps(p, q)) || !plainName(source, p) || !plainName(out, { first:p.first, last:p.last })) continue;
+    const a = out.offsets[out.words[p.first].start], b = out.offsets[out.words[p.last].end - 1];
+    edits.push([a, 0, '('], [b + 1, 0, ')']);
+  }
+  for (const p of corrected) {
+    if (authored.some(q => overlaps(p, q)) || !plainName(out, p)) continue;
+    const key = out.words.slice(p.first, p.last + 1).map(w => w.key).join(' ');
+    if (!book?.map?.has(key)) continue; // Not every parenthetical phrase is an invented name mark.
+    edits.push([p.open, 1, ''], [p.close, 1, '']);
+  }
+  for (const [at, len, value] of edits.sort((a, b) => b[0] - a[0])) text = text.slice(0, at) + value + text.slice(at + len);
+  return text;
+}
+
 const AR_TOKEN = /"([^"\n]*)"|\(([^()\n]*(?:\n(?![ \t]*[-–—])[^()\n]*)*)\)|([\u0621-\u065F\u0670-\u06D3]+)/g;
 const ONE_WORD = /^[\u0621-\u065F\u0670-\u06D3]+$/;
 const nameKey = w => String(w).replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا');
@@ -880,23 +1108,28 @@ function propagateNames(texts, eligible, kinds = new Map(), book = null) {
 }
 const ARW = '[\\u0621-\\u065F\\u0670-\\u06D3]+';
 const ARW_G = new RegExp(ARW, 'g');
-const ARP = ARW + '(?: ' + ARW + '){0,2}';
+const arabicPhrase = max => ARW + '(?: ' + ARW + '){0,' + (max - 1) + '}';
 const QCH = '["\\u201C\\u201D\\u00AB\\u00BB]';
-const T_SPAN = new RegExp('(?<![\\p{L}\\p{N}])' + QCH + '(' + ARP + ')[.,\\u060C\\u061B\\u2026!\\u061F?:]{0,3}' + QCH + '(?![\\p{L}\\p{N}])|\\((' + ARP + ')\\)|\\)(' + ARP + ')\\(', 'gu');
-function scanTranslator(text) {
+const translatorSpan = ARP => new RegExp('(?<![\\p{L}\\p{N}])' + QCH + '(' + ARP + ')[.,\\u060C\\u061B\\u2026!\\u061F?:]{0,3}' + QCH + '(?![\\p{L}\\p{N}])|\\((' + ARP + ')\\)|\\)(' + ARP + ')\\(', 'gu');
+const T_SPAN = translatorSpan(arabicPhrase(3));
+const T_SPAN_LONG = translatorSpan(arabicPhrase(MAX_NAME_WORDS));
+function scanTranslator(text, book) {
   const { masked } = maskTags(text);
   const toks = [...masked.matchAll(ARW_G)].map(m => ({ k: nameKey(m[0]), a: m.index, b: m.index + m[0].length }));
   const flags = new Array(toks.length).fill(0);
-  for (const m of masked.matchAll(T_SPAN)) {
+  const marks = [];
+  const scan = book?.wordLimit?.() > 3 ? T_SPAN_LONG : T_SPAN;
+  for (const m of masked.matchAll(scan)) {
     const a = m.index, b = a + m[0].length;
     const inside = [];
     toks.forEach((t, j) => { if (t.a >= a && t.b <= b) inside.push(j); });
-    if (!inside.length) continue;
+    if (!inside.length || (inside.length > 3 && !book.map.has(inside.map(j => bookKey(masked.slice(toks[j].a, toks[j].b))).join(' ')))) continue;
+    marks.push(m);
     const code = inside.length > 1 ? 3 : (m[1] != null ? 1 : 2);
     inside.forEach(j => { flags[j] = code; });
   }
   const covered = new Set();
-  for (const m of masked.matchAll(T_SPAN)) for (let p = m.index; p < m.index + m[0].length; p++) covered.add(p);
+  for (const m of marks) for (let p = m.index; p < m.index + m[0].length; p++) covered.add(p);
   const stack = [], lone = [];
   for (let p = 0; p < masked.length; p++) {
     if (covered.has(p)) continue;
@@ -914,8 +1147,8 @@ function scanTranslator(text) {
   }
   return { toks, flags };
 }
-function translatorFlags(orig, fin) {
-  const o = scanTranslator(orig);
+function translatorFlags(orig, fin, book) {
+  const o = scanTranslator(orig, book);
   const ft = [...maskTags(fin).masked.matchAll(ARW_G)].map(m => nameKey(m[0]));
   if (o.toks.length === ft.length) return o.flags.map((f, j) => (o.toks[j].k === ft[j] ? f : -1));
   if (o.toks.map(t => t.k).join('') !== ft.join('')) return null;
@@ -977,7 +1210,14 @@ function wrapMaddaNames(orig, out) {
   const om = maskTags(orig).masked;
   const hits = [];
   let pos = 0;
-  [...om.matchAll(ARW_G)].forEach((m, j) => {
+  const originalWords = [...om.matchAll(ARW_G)];
+  const markedAmbiguous = new Set();
+  originalWords.forEach((m, j) => {
+    if (o.flags[j] < 1 || o.flags[j] > 3 || !m[0].includes('\u0622')) return;
+    const n = maddaSplit(m[0]), raw = rawNorm(m[0]).slice(n);
+    if (n >= 0 && ALWAYS_AMBIG.has(bookKey(raw))) markedAmbiguous.add(raw);
+  });
+  originalWords.forEach((m, j) => {
     const start = pos;
     pos += o.toks[j].k.length;
     if (!m[0].includes('\u0622')) return;
@@ -985,6 +1225,7 @@ function wrapMaddaNames(orig, out) {
     const n = maddaSplit(m[0]);
     if (n < 0) return;
     const nameRaw = m[0].replace(/[\u064B-\u065F\u0670\u0640]/g, '').slice(n);
+    if (o.flags[j] === 0 && markedAmbiguous.has(nameRaw)) return;
     hits.push({ ls: start + n, le: start + o.toks[j].k.length, nameRaw });
   });
   if (!hits.length) return out;
@@ -1045,17 +1286,21 @@ function propagateNamesT(texts, eligible, kinds, book, flagsArr) {
       const start = idx;
       idx += (inner.match(ARW_G) || []).length;
       const word = bare || ((q != null && ONE_WORD.test(q)) ? q : (p != null && ONE_WORD.test(p)) ? p : null);
-      if (!word || book.lookup(word)) return all;
+      if (!word) return all;
+      const f = fl ? fl[start] : -1;
+      const entry = book.lookup(word);
+      const wholeKey = entry?.kind === 'person' && (f === 1 || f === 2) ? bookKey(word) : '';
+      const authoredWhole = wholeKey && DENY_COMBINED.has(wholeKey) && !book.map.has(wholeKey);
+      if (entry && !authoredWhole) return all;
       const k = nameKey(word);
       const excl = HARD.has(k);
       const kind = kinds.get(k);
-      const f = fl ? fl[start] : -1;
       const wordLevel = !excl && k.length >= NAME_MIN_LEN && tw.has(k);
       let t2;
       if (wordLevel && kind === 'person') t2 = 'q';
       else if (wordLevel && kind === 'entity') t2 = 'p';
       else if (f === 1) t2 = 'q';
-      else if (f === 2) t2 = (excl || kind === 'person') ? 'q' : 'p';
+      else if (f === 2) t2 = (excl || kind === 'person' || (authoredWhole && kind !== 'entity')) ? 'q' : 'p';
       else if (f === 0 && allowUnwrap) t2 = null;
       else return all;
       return t2 === null ? word : (t2 === 'q' ? '"' + word + '"' : '(' + word + ')');
@@ -1211,15 +1456,19 @@ function applyReplaceRules(text, rules) {
   return out;
 }
 
-// Format only proven person-name prefixes; do not change dictionary recognition.
-function isolateNamePrefixes(original, corrected, book, blocked = new Set()) {
-  if (!book?.map || !corrected || !original) return corrected;
-  const prefixes = ['وب', 'ول', 'وك', 'فب', 'فل', 'فك', 'و', 'ب', 'ل', 'ك', 'ف', 'س', 'ت', 'ن', 'ي', 'أ', 'إ', 'ا'];
-  const ordinary = new Set(['و', 'ب', 'ل', 'ك', 'ف', 'وب', 'ول', 'وك', 'فب', 'فل', 'فك']);
+// Format only proven name prefixes; do not change dictionary recognition.
+const NAME_PREFIXES = ['وب', 'ول', 'وك', 'فب', 'فل', 'فك', 'و', 'ب', 'ل', 'ك', 'ف', 'س', 'ت', 'ن', 'ي', 'أ', 'إ', 'ا'];
+const ORDINARY_NAME_PREFIX = new Set(['و', 'ب', 'ل', 'ك', 'ف', 'وب', 'ول', 'وك', 'فب', 'فل', 'فك']);
+const PREFIX_MARK = /["“”„«»(]/u;
+function isolateNamePrefixes(original, corrected, book, blocked = new Set(), wholeVoice = false) {
+  if (!book?.map?.size || !corrected || !original || (!PREFIX_MARK.test(original) && !PREFIX_MARK.test(corrected))) return corrected;
   const wholeProtected = w => DENY_COMBINED.has(bookKey(w)) || NO_BARE.has(bookKey(w)) ||
     FUNC_RAW.has(rawNorm(w)) || /^(?:باري|الآن|والآن|فالآن)$/u.test(rawNorm(w));
+  const bidi = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+  const visibleText = text => text.replace(bidi, '');
   const scan = text => {
-    const p = nameMarkSpans(String(text).replace(/\\[Nn]/g, '\n'));
+    // Keep view offsets aligned with the actual ASS controls and the original tags.
+    const p = nameMarkSpans(String(text).replace(/\\[Nn]/g, ' \n').replace(bidi, '\u200f'));
     let pos = 0;
     const letters = [];
     for (const w of p.words) {
@@ -1233,42 +1482,62 @@ function isolateNamePrefixes(original, corrected, book, blocked = new Set()) {
     const key = p.words.map(w => w.key).join('');
     return { ...p, letters, key };
   };
-  // Source offsets are not edited. Corrector passes LF-normalized drafts.
-  if (/\\[Nn]/.test(corrected)) return corrected;
   const src = scan(original), dst = scan(corrected);
-  // Leave possible nested whole-dialogue cues to the separate voice-over task.
-  if (/^\s*["“”„«»]/u.test(src.visible) && /["“”„«»][.!؟?،؛…\s]*$/u.test(src.visible) &&
+  const outer = scan => {
+    const v = visibleText(scan.visible).trim();
+    if (!/^"[^"]*"$/s.test(v)) return null;
+    return scan.pairs.find(p => p.left === '"' && p.first === 0 && p.last === scan.words.length - 1);
+  };
+  const sourceOuter = wholeVoice ? outer(src) : null;
+  const destOuter = wholeVoice ? outer(dst) : null;
+  if (wholeVoice && (!sourceOuter || !destOuter)) return corrected;
+  // Do not decide whether an unconfirmed quotation is voice-over.
+  if (!wholeVoice && /^\s*["“”„«»]/u.test(src.visible) && /["“”„«»][.!؟?،؛…\s]*$/u.test(src.visible) &&
       ((src.visible.match(/["“”„«»]/gu)||[]).length>2 || /[()]/.test(src.visible))) return corrected;
   if (src.key !== dst.key || src.key.length !== src.letters.length || dst.key.length !== dst.letters.length) return corrected;
-  const explicit = (p, i, j) => p.pairs.some(q => q.first === i && q.last === j);
+  const explicit = (p, i, j) => p.pairs.find(q => q !== sourceOuter && q.first === i && q.last === j);
+  const gap = (p, a, b) => visibleText(p.visible.slice(a.end, b.start));
+  const isNameGap = g => /^(?:[ \t]+|[ \t]*\r?\n[ \t]*)$/.test(g);
+  const isJoinedMark = g => /^["“”«»(]$/.test(g);
+  const formatPrefix = (prefix, pre) => prefix + (/^[وأإا]$/.test(pre) ? '' : 'ـ');
   const edits = [];
+  const max = book.wordLimit?.() || MAX_NAME_WORDS;
   for (let i = 0; i < src.words.length; i++) {
     const first = src.words[i];
     const raw = rawNorm(first.raw);
     if (TANWEEN_OR_END_SHADDA_YA.test(first.raw)) continue;
     let chosen = null;
-    for (let j = Math.min(i + 2, src.words.length - 1); j >= i && !chosen; j--) {
+    if (!/^[وبلكفستنيأإا]/.test(raw) || wholeProtected(first.raw)) continue;
+    const joined = src.words[i + 1] && isJoinedMark(gap(src, first, src.words[i + 1]));
+    for (let j = Math.min(i + max - (joined ? 0 : 1), src.words.length - 1); j >= i && !chosen; j--) {
       const end = src.words[j];
-      if (src.words.slice(i + 1, j + 1).some((w, k) => !/^[ \t]+$/.test(src.visible.slice(src.words[i+k].end, w.start)) && !(k === 0 && /^["“”«»(]$/.test(src.visible.slice(first.end,w.start))))) continue;
+      if (src.words.slice(i + 1, j + 1).some((w, k) =>
+        !isNameGap(gap(src, src.words[i + k], w)) && !(k === 0 && joined))) continue;
       const tail = src.words.slice(i+1,j+1).map(w => w.raw);
       const phrase = [first.raw,...tail].join(' ');
       // Whole-name evidence wins over any inferred prefix, even for ambiguous entries.
-      if (book.map.has(bookKey(phrase)) || wholeProtected(first.raw)) continue;
-      for (const pre of prefixes) {
-        const separated = raw === pre && j > i && /^["“”«»(]$/.test(src.visible.slice(first.end,src.words[i+1].start));
-        if (!separated && (!raw.startsWith(pre) || raw.length <= pre.length)) continue;
+      if (book.map.has(bookKey(phrase))) {
+        if (j - i >= 3) break;
+        continue;
+      }
+      for (const pre of NAME_PREFIXES) {
+        const separated = raw === pre && j > i && joined;
+        if (j - i + 1 - Number(separated) > max || (!separated && (!raw.startsWith(pre) || raw.length <= pre.length))) continue;
         const base = separated ? tail.join(' ') : [raw.slice(pre.length), ...tail].join(' ');
         const key = bookKey(base), e = book.map.get(key);
-        if (e?.kind !== 'person' || blocked.has(key) || blocked.has(bookKey(phrase))) continue;
+        if (!e || !['person', 'entity'].includes(e.kind) || blocked.has(key) || blocked.has(bookKey(phrase))) continue;
         const authored = separated ? explicit(src,i+1,j) : explicit(src,i,j);
+        if (wholeVoice && authored?.left !== '(') continue;
+        // Leave historically normalized typographic entity quotes to the glyph policy.
+        if (e.kind === 'entity' && authored && !['(', '"'].includes(authored.left)) continue;
         const ambiguous = e.ambig || NO_BARE.has(key);
-        if ((!ordinary.has(pre) || ambiguous || rawNorm(base).replace(/\s/g,'').length < 3) && !authored) continue;
+        if ((!ORDINARY_NAME_PREFIX.has(pre) || ambiguous || rawNorm(base).replace(/\s/g,'').length < 3) && !authored) continue;
         if (!separated && pre.length > 1 && (book.map.has(bookKey([raw.slice(1),...tail].join(' '))) || wholeProtected(raw.slice(1)))) continue;
         const lo=first.lo, mid=lo+pre.length, hi=end.hi;
         const ws=dst.words.filter(w=>w.lo<hi && w.hi>lo);
         if (!ws.length || ws[0].lo!==lo || ws.at(-1).hi!==hi) continue;
         const di=dst.words.indexOf(ws[0]), dj=dst.words.indexOf(ws.at(-1));
-        const pairs=dst.pairs.filter(q=>q.first<=dj && q.last>=di);
+        const pairs=dst.pairs.filter(q=>q !== destOuter && q.first<=dj && q.last>=di);
         if (pairs.some(q=>q.first<di || q.last>dj || q.left==='(' && !authored)) continue;
         // Do not mark a formerly bare word unless the old engine or the translator already identified it.
         if (!authored && !pairs.length) continue;
@@ -1281,25 +1550,70 @@ function isolateNamePrefixes(original, corrected, book, blocked = new Set()) {
         const start=Math.min(dst.offsets[left],...pairs.map(q=>q.open));
         const stop=Math.max(dst.offsets[right-1]+1,...pairs.map(q=>q.close+1));
         const chunk=corrected.slice(start,stop);
-        if (/[<>{}\[\]\r\n]/.test(chunk)) continue;
+        const special = wholeVoice || e.kind === 'entity' || /[<>{}\r\n\\]/.test(chunk) ||
+          visibleText(chunk) !== chunk || j - i >= 3;
+        if (/[\[\]]/.test(chunk)) continue;
+        if (special) {
+          const covering = pairs.find(p => p.last === dj && (p.first === di || dst.words[p.first].lo === mid));
+          if ((pairs.length && !covering) || (wholeVoice && covering?.left !== '(')) continue;
+          const retained = covering && dst.words[covering.first].lo === mid;
+          const viewStop = right;
+          const marks = new Set(pairs.flatMap(p => [p.open, p.close]));
+          const read = (a, b) => dst.visible.slice(a, b).split('')
+            .filter((_, k) => !marks.has(dst.offsets[a + k])).join('');
+          const head = visibleText(read(left, split));
+          const stem = visibleText(read(split, viewStop)).replace(/\r?\n/g, ' ');
+          if (!/^[\u0621-\u065F\u0670-\u06D3 \t]+$/.test(head) ||
+              rawNorm(head).replace(/[ \t]/g, '') !== pre ||
+              !/^[\u0621-\u065F\u0670-\u06D3 \t]+$/.test(stem) || bookKey(stem) !== key) continue;
+          // Only expected delimiters and one confirmed line boundary may touch a name.
+          if (dst.visible.lastIndexOf('[', left) > dst.visible.lastIndexOf(']', left) ||
+              src.visible.lastIndexOf('[', first.start) > src.visible.lastIndexOf(']', first.start)) continue;
+          const open = wholeVoice || e.kind === 'entity' ? (covering || authored)?.left : '"';
+          const close = wholeVoice || e.kind === 'entity' ? (covering || authored)?.right : '"';
+          if (!open || !close) continue;
+          const lastLetter = dst.letters[mid - 1];
+          let headEnd = lastLetter + 1;
+          while (headEnd < split && DIACRITIC_CHAR.test(dst.visible[headEnd])) headEnd++;
+          if (dst.offsets[headEnd - 1] - dst.offsets[left] + 1 !== headEnd - left) continue;
+          const actions = [];
+          for (const p of pairs) {
+            actions.push([p.open, 1, retained && p === covering ? open : '']);
+            actions.push([p.close, 1, p === covering ? close : '']);
+          }
+          if (!retained) actions.push([dst.offsets[split], 0, open]);
+          if (!covering) actions.push([dst.offsets[right - 1] + 1, 0, close]);
+          // Keep HTML/ASS tags and bidi controls at their original offsets.
+          for (let k = left; k < split; k++) {
+            if (/[ \tـ]/.test(dst.visible[k])) actions.push([dst.offsets[k], 1, '']);
+          }
+          if (!/^[وأإا]$/.test(pre)) actions.push([dst.offsets[headEnd - 1] + 1, 0, 'ـ']);
+          chosen = { actions, last: j };
+          break;
+        }
         const prefix=corrected.slice(dst.offsets[left],dst.offsets[split]).replace(/["“”«»()\sـ]/g,'');
         const stem=corrected.slice(dst.offsets[split],dst.offsets[right-1]+1).replace(/["“”«»()]/g,'');
         if (rawNorm(prefix)!==pre || !INNER_OK.test(stem) || bookKey(stem)!==key) continue;
         // Do not consume punctuation inside a name or move surrounding punctuation.
         if (!/^[\u0621-\u065F\u0670-\u06D3 \t"“”«»()]+$/u.test(chunk)) continue;
-        const shape=prefix + (/^[وأإا]$/.test(pre)?'':'ـ');
+        const shape=formatPrefix(prefix, pre);
         chosen={start,stop,value:shape+'"'+stem+'"',last:j};
         break;
       }
     }
-    if (chosen) { edits.push(chosen); i=chosen.last; }
+    if (chosen) {
+      edits.push(...(chosen.actions || [[chosen.start, chosen.stop - chosen.start, chosen.value]]));
+      i = chosen.last;
+    }
   }
-  for (const e of edits.reverse()) corrected=corrected.slice(0,e.start)+e.value+corrected.slice(e.stop);
+  for (const [at, count, value] of edits.sort((a, b) => b[0] - a[0] || b[1] - a[1])) {
+    corrected = corrected.slice(0, at) + value + corrected.slice(at + count);
+  }
   return corrected;
 }
 
 module.exports = {
-  isolateNamePrefixes,
+  isolateNamePrefixes, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,

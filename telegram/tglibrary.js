@@ -839,7 +839,7 @@ const external = (() => {
   const lib = require('../core/core').externalTracks;
   const db = require('../core/core').database;
   const iconv = require('iconv-lite');
-  const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames } = require('../ai/name-book');
+  const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames, markSplitNames, restoreWholeVoice } = require('../ai/name-book');
   const corrector = require('../ai/corrector');
   const { shared } = require('../ai/ai');
   const settings = require('../core/core').settings;
@@ -862,7 +862,7 @@ const external = (() => {
     const timed = lines.some(l => timing.test(l.trim()));
     const ext = ass ? (/^\[V4 Styles\]/im.test(text) ? 'ssa' : 'ass') : vtt ? 'vtt' : timed ? 'srt' : 'txt';
     if (ext === 'txt' && !/\.txt$/i.test(filename)) throw new Error('تعذر تمييز صيغة الترجمة. للنص بدون توقيت ارفق ملف TXT');
-    const cues = [], slots = [];
+    const cues = [], slots = [], events = [];
     let count = 0, section = '', binding = null;
     function line(i, start, end, prefix = '') {
       const parts = lines[i].slice(prefix.length).split(/(\{[^}\n]*\}|<[^>\n]+>|\\[Nnh])/g);
@@ -873,6 +873,7 @@ const external = (() => {
         cues.push({ text: part, start, end });
       });
       slots.push(slot);
+      return parts.length > 1;
     }
     for (let i=0; i<lines.length; i++) {
       const l = lines[i];
@@ -886,7 +887,11 @@ const external = (() => {
         let pos = 0;
         for (let n=1;n<fields.length;n++) { pos = l.indexOf(',',pos)+1; if (!pos) throw new Error('سطر ASS غير مكتمل'); }
         count++;
-        if (!/\{[^}]*\\p[1-9]/.test(l.slice(pos))) line(i,l.split(',')[fields.indexOf('start')],l.split(',')[fields.indexOf('end')],l.slice(0,pos));
+        if (!/\{[^}]*\\p[1-9]/.test(l.slice(pos))) {
+          if (line(i,l.split(',')[fields.indexOf('start')],l.split(',')[fields.indexOf('end')],l.slice(0,pos))) {
+            events.push({ first:i, last:i, pos, split: /\\[Nn]/.test(l.slice(pos)) });
+          }
+        }
       } else if (ext === 'txt') {
         if (l.trim()) { count++; line(i,'',''); }
       } else if (vtt && /^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(l)) {
@@ -894,7 +899,12 @@ const external = (() => {
       } else if (timing.test(l.trim())) {
         count++;
         const [start,end] = l.trim().split(/\s*-->\s*/);
-        while (i+1 < lines.length && lines[i+1].trim()) line(++i,start,end.split(/\s/)[0]);
+        const first = i + 1;
+        let fragmented = false;
+        while (i+1 < lines.length && lines[i+1].trim()) {
+          if (line(++i,start,end.split(/\s/)[0])) fragmented = true;
+        }
+        if (ext === 'srt' && (first < i || fragmented)) events.push({ first, last:i, pos:0, split:first < i });
       }
     }
     if (!count || !cues.length) throw new Error('ما لقيت حوار قابل للقراءة في الملف');
@@ -902,7 +912,7 @@ const external = (() => {
     const letters = sample.match(/\p{L}/gu)?.length || 1;
     const ratio = (sample.match(/\p{Script=Arabic}/gu)?.length || 0)/letters;
     return { text, ext, count, cues, language: ratio > .75 && !/[پچژگ]/.test(sample) ? 'ara' : ratio < .1 ? 'foreign' : 'unknown',
-      render(texts) {
+      render(texts, markEvent) {
         if (texts.length !== cues.length) throw new Error('عدد المقاطع الناتجة غير مطابق');
         const output = [...lines];
         for (const { i, prefix, parts, indexes } of slots) {
@@ -912,6 +922,16 @@ const external = (() => {
             next[j] = parts[j].match(/^\s*/)[0] + texts[k].trim().replace(/[\r\n]+/g,' ') + parts[j].match(/\s*$/)[0];
           }
           output[i] = prefix + next.join('');
+        }
+        if (markEvent) for (const { first, last, pos, split } of events) {
+          const original = lines.slice(first, last + 1).join('\n').slice(pos);
+          const corrected = output.slice(first, last + 1).join('\n').slice(pos);
+          const marked = markEvent(original, corrected, split);
+          if (marked !== corrected) {
+            const replacements = marked.split('\n');
+            replacements[0] = lines[first].slice(0, pos) + replacements[0];
+            output.splice(first, last - first + 1, ...replacements);
+          }
         }
         const result = output.join('\n');
         if (Buffer.byteLength(result) > LIMIT * 2) throw new Error('التراك الناتج تجاوز حجم التخزين');
@@ -938,7 +958,15 @@ const external = (() => {
       applyPins(book, pins);
       if (!book.map.size && !cfg.keys?.length && !pins?.blocked?.length) throw new Error('أضف مفتاح Gemini لاستخراج الأسماء أو ثبّت أسماء العمل بأمر /names');
       const blocked = new Set((pins?.blocked || []).map(bookKey));
-      return parsed.render(cues.map(c => applyNameExclusions(c.text, book.apply(c.text), blocked)));
+      return parsed.render(cues.map(c => applyNameExclusions(c.text, book.apply(c.text), blocked)),
+        (original, corrected, split) => {
+          // A tag can hide the whole-cue voice envelope from the fragment's name pass.
+          if (original !== corrected && original.includes('"') && /[<{]/.test(original) &&
+              corrector.quoteHint(original) === 'whole' &&
+              restoreWholeVoice(original, corrected, book) === original &&
+              (!blocked.size || applyNameExclusions(original, original, blocked) === original)) return original;
+          return split ? markSplitNames(original, original, corrected, book.map, blocked, book.wordLimit()) : corrected;
+        });
     }
     const keys = cfg.keys || [];
     const cache = (target || 'external') + '|external-' + signature;
@@ -1239,7 +1267,7 @@ const external = (() => {
 const names = (() => {
   const crypto = require('crypto');
   const db = require('../core/core').database;
-  const { applyPins, applyNameExclusions, bookKey, applyReplaceRules } = require('../ai/name-book');
+  const { applyPins, applyNameExclusions, bookKey, applyReplaceRules, MAX_NAME_WORDS } = require('../ai/name-book');
 
   let H = null;
   const init = h => { H = h; };
@@ -1254,7 +1282,7 @@ const names = (() => {
   const MAX_RULES = 100;
   const KITSU_MAX_EPISODES = 1000;
 
-  const AR_NAME = /^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,2}$/;
+  const AR_NAME = new RegExp('^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,' + (MAX_NAME_WORDS - 1) + '}$');
   const AR_PHRASE = /^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,5}$/;
   const TOKEN_RE = /[ء-ٰٟ-ۓ]+/g;
   const MARK_CHARS = /["“”„«»()]/;
@@ -1299,7 +1327,7 @@ const names = (() => {
   }
 
   const W = '[\\u0621-\\u064A\\u0671-\\u06D3]+';
-  const WORD = '(' + W + '(?:\\s+' + W + '){0,2}?)';
+  const WORD = '(' + W + '(?:\\s+' + W + '){0,' + (MAX_NAME_WORDS - 1) + '}?)';
   const PHRASE = '(' + W + '(?:\\s+' + W + '){0,4}?)';
   const VERB = '(?:شيل|امسح|احذف|[اأإ]زل|[اأإ]لغ[يى]?)';
   const MARK = '(?:ال)?(?:تنصيص|تقويس|اقتباس|[اأإ]قواس)(?:\\s+و\\s*(?:ال)?(?:تنصيص|[اأإ]قواس))?';
@@ -1343,7 +1371,7 @@ const names = (() => {
     '{"op":"place","word":"X"} = الكلمة بأقواس كمكان أو منظمة (مثل: خلي X بين أقواس، امسح التنصيص من X وضع أقواس مكانها).',
     '{"op":"auto","word":"X"} = رجّع الكلمة للتعامل التلقائي.',
     '{"op":"replace","word":"X","to":"Y"} = بدّل الكلمة أو العبارة X بـ Y.',
-    'القواعد: الكلمات عربية فقط وتُنقل كما كتبها المستخدم بدون تغيير وبدون كلمة "كلمة" أو "اسم" أو علامات. الاسم أو الكلمة في الأوامر الأربعة الأولى حتى 3 كلمات، وفي التبديل حتى 6.',
+    'القواعد: الكلمات عربية فقط وتُنقل كما كتبها المستخدم بدون تغيير وبدون كلمة "كلمة" أو "اسم" أو علامات. الاسم أو الكلمة في الأوامر الأربعة الأولى حتى 6 كلمات، وفي التبديل حتى 6.',
     'إذا فيها عدة أوامر أخرجها كلها بالترتيب. إذا الجملة ليست أمراً من هذه الأوامر أخرج [].',
     'أخرج مصفوفة JSON فقط.'
   ].join('\n');

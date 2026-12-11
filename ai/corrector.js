@@ -13,7 +13,7 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreWholeVoice,
   bookKey
 } = require('./name-book');
 
@@ -544,8 +544,16 @@ function fixLineParens(line) {
   }
   for (const p of strays.slice().reverse()) {
     const end = wordEndAfter(out, p);
-    if (end > p + 1) out = out.slice(0, end) + ')' + out.slice(end);
-    else out = out.slice(0, p) + out.slice(p + 1);
+    if (end > p + 1) {
+      // In "(name( word", keep the existing word separator outside the
+      // second pair; tidyParens trims it if it stays just inside the opener.
+      const gap = opens === 2 && closes === 0 && strays.length === 2 && p === strays[1] &&
+        /^[\p{Script=Arabic}\p{M}]+$/u.test(out.slice(strays[0] + 1, p))
+        ? /^[ \t]+(?=\p{Script=Arabic})/u.exec(out.slice(p + 1)) : null;
+      if (gap) {
+        out = out.slice(0, p) + gap[0] + '(' + out.slice(p + 1 + gap[0].length, end) + ')' + out.slice(end);
+      } else out = out.slice(0, end) + ')' + out.slice(end);
+    } else out = out.slice(0, p) + out.slice(p + 1);
   }
   info = parenInfo(out);
   for (const p of info.strayClose.slice().reverse()) {
@@ -1405,7 +1413,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     results[i] ?? (needsCorrection(c.text) ? cleanCorrectorOutput(c.text) : c.text)
   );
   
-  const eligible = cues.map((c, i) => !localCues.has(i) && needsCorrection(c.text) && !quoteHint(c.text));
+  const nameHints = cues.map((c, i) => !localCues.has(i) && needsCorrection(c.text) ? quoteHint(c.text) : false);
+  const eligible = nameHints.map(h => h === null);
   let outTexts = finalTexts;
   
   let namesComplete = true;
@@ -1456,7 +1465,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     let tflags = null;
     if (TRANSLATOR_MODE) {
       cues.forEach((c, i) => { if (eligible[i]) finalTexts[i] = splitGluedPrefixes(c.text, finalTexts[i]); });
-      tflags = cues.map((c, i) => (eligible[i] ? translatorFlags(c.text, finalTexts[i]) : null));
+      tflags = cues.map((c, i) => (eligible[i] ? translatorFlags(c.text, finalTexts[i], book) : null));
       if (book) {
         try {
           let classificationComplete = true;
@@ -1478,7 +1487,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
       book = applyPins(book, pins);
-      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags);
+      outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags, cues, blocked);
     } else {
       if (!namesLoadedFromCache && book) {
         try {
@@ -1496,7 +1505,29 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
     
     outTexts = outTexts.map((t, i) => (eligible[i] ? keepSplitEntity(cues[i].text, wrapMaddaNames(cues[i].text, t), book) : t));
-    outTexts = outTexts.map((t, i) => eligible[i] ? isolateNamePrefixes(cues[i].text, t, book, blocked) : t);
+    outTexts = outTexts.map((t, i) => {
+      const hint = nameHints[i], original = cues[i].text;
+      if (hint === 'whole') return restoreWholeVoice(original, t, book);
+      if (!Array.isArray(hint) || !hint.includes('whole') || hint.some(h => h && h !== 'whole')) return t;
+      const sourceLines = original.split(LINE_SPLIT), lines = t.split('\n');
+      if (sourceLines.length !== hint.length || lines.length !== hint.length ||
+          !sourceLines.every(s => /^-\s/.test(s)) || !lines.every(s => /^-\s/.test(s))) return t;
+      const words = s => (s.replace(TAG_RE, '').match(/[\p{L}\p{M}\p{N}]+/gu) || [])
+        .map(bookKey).join('\u0000');
+      return lines.map((line, n) => {
+        if (hint[n] === 'whole') return restoreWholeVoice(sourceLines[n], line, book, true);
+        if (words(sourceLines[n]) !== words(line)) return line;
+        // The dash and existing hint establish separate speakers; keep the ordinary
+        // line on the same historical name path without requesting a second classification.
+        const source = sourceLines[n], prepared = splitGluedPrefixes(source, line);
+        const flags = [translatorFlags(source, prepared, book)];
+        const marked = propagateNamesT([prepared], [true], kinds, book, flags);
+        const [named] = applyNameBook(marked, [true], book, flags, [{ text: source }], blocked);
+        return isolateNamePrefixes(source, wrapMaddaNames(source, named), book, blocked);
+      }).join('\n');
+    });
+    outTexts = outTexts.map((t, i) => eligible[i] || nameHints[i] === 'whole'
+      ? isolateNamePrefixes(cues[i].text, t, book, blocked, nameHints[i] === 'whole') : t);
 
     const changed = [];
     outTexts.forEach((t, i) => {
@@ -1785,6 +1816,7 @@ module.exports = {
   flipEllipsisText,
   isVisualOrderFile,
   correctAllCues,
+  quoteHint,
   correctorRoundPlan,
   isMistralModel,
   geminiModelFor,

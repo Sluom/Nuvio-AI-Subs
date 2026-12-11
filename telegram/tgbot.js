@@ -37,7 +37,7 @@ const pinner = require('./tgnotify').pins;
 const { btnStyle, withStyle, trackStyle } = require('./tgnotify');
 const namesFix = require('./tglibrary').names;
 const { finds, latinDigits, clamp, maskKey, onFindCallback, onSmartCallback, IMAGE_MIMES, onImage, serpKeyCmd, onSerpKeyCmd, actorCmd, onActor, parseFind, parseEpisode, onFind, isPlainSearchText, parseQuery, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems } = search;
-const { seriesInfoFromTarget, bookKey } = require('../ai/name-book');
+const { seriesInfoFromTarget, bookKey, MAX_NAME_WORDS } = require('../ai/name-book');
 
 const TG_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TG_CHAT = String(process.env.TELEGRAM_CHAT_ID || '').trim();
@@ -866,7 +866,7 @@ async function onGoCallback(cq) {
 }
 
 const PENDING_TTL_MS = 10 * 60 * 1000;
-const NAMES_AR_RE = /^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,2}$/;
+const NAMES_AR_RE = new RegExp('^[ء-ٰٟ-ۓ]+(?: [ء-ٰٟ-ۓ]+){0,' + (MAX_NAME_WORDS - 1) + '}$');
 const NAMES_MAX_PINS = 300;
 const NAMES_AUTO_SHOW = 15;
 const NAMES_SERIES_PREFIX = 'ARB2_snames_';
@@ -996,7 +996,7 @@ async function namesAsk(cq, mode) {
     d: '🗑 اكتب الكلمة اللي تريدها بدون تنصيص أو أقواس، حتى لو مو موجودة بالقائمة.',
     a: '↩ اكتب الكلمة حتى تلغي تثبيتها أو منعها وترجع للتعامل التلقائي.'
   }[mode];
-  await editMsg(cq.message, [rtl(what), rtl('(ممكن أكثر من واحد، كل اسم بسطر)'), rtl('عربي فقط، لحد 3 كلمات للاسم الواحد.')].join('\n'), { inline_keyboard: [[{ text: 'إلغاء', callback_data: 'nm:n' }]] });
+  await editMsg(cq.message, [rtl(what), rtl('(ممكن أكثر من واحد، كل اسم بسطر)'), rtl('عربي فقط، لحد 6 كلمات للاسم الواحد.')].join('\n'), { inline_keyboard: [[{ text: 'إلغاء', callback_data: 'nm:n' }]] });
 }
 
 async function onNamesCallback(cq) {
@@ -1068,7 +1068,7 @@ async function onNamesText(chatId, text) {
   } else if (!bad.length) {
     head.push(rtl('هذي الكلمات على الإعداد المطلوب أصلاً.'));
   }
-  if (bad.length) head.push(rtl('تجاهلت (عربي فقط، لحد 3 كلمات): ' + namesPreview(bad)));
+  if (bad.length) head.push(rtl('تجاهلت (عربي فقط، لحد 6 كلمات): ' + namesPreview(bad)));
   pendingNames = null;
   await sendNamesView(chatId, pn.sid, head);
   return true;
