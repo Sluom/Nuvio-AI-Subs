@@ -730,16 +730,104 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
+// Only known diagnostic phrases can reach the log. Error pages can reflect
+// request credentials, signed URLs, IP addresses, or challenge state.
+const SUBDL_403_PHRASES = /\b(?:error\s+(?:1006|1007|1008|1009|1010|1012|1015|1020)|you (?:are|have been) (?:temporarily )?(?:blocked|rate limited)|your ip(?: address)? (?:is|has been) blocked|ip (?:address )?(?:blocked|banned|not allowed)|access (?:denied|forbidden)|request (?:blocked|denied|rejected)|too many requests|(?:download |request )?rate limit(?: exceeded| reached|ed)?|(?:download )?quota (?:exceeded|reached)|(?:download |signed )?(?:link|url|token|signature) (?:expired|is invalid|is missing)|(?:invalid|expired|missing) (?:download )?(?:link|token|signature)|missing (?:referrer|referer)|invalid (?:referrer|referer)|hotlink(?:ing)? (?:denied|protection|not allowed)|(?:region|country) (?:blocked|restricted|not allowed)|just a moment|attention required|enable javascript and cookies|checking your browser|security (?:check|challenge)|cloudflare|subdl|forbidden|unauthorized)\b|تم رفض الوصول|طلبات كثيرة جدًا/gi;
+
+function subdl403Log(response, ua) {
+  const headers=response.headers;
+  const header=name=>{
+    const value=headers?.get?.(name) ?? headers?.[name];
+    return typeof value==='string' || typeof value==='number' ? String(value).trim() : '';
+  };
+  const safeHeaders={};
+  const keep=(name,pattern)=>{
+    const value=header(name);
+    if (value) safeHeaders[name]=value.length<=100 && pattern.test(value) ? value : '[withheld]';
+  };
+  keep('server', /^(?:cloudflare(?:-nginx)?|nginx|openresty|Apache|SubDL|envoy|AmazonS3)$/i);
+  keep('cf-ray', /^[0-9a-f]{16}(?:-[A-Z]{3})?$/i);
+  keep('cf-mitigated', /^challenge$/i);
+  keep('cf-cache-status', /^(?:HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|UPDATING|REVALIDATED|NONE)$/i);
+  keep('cf-error-code', /^10(?:0[6-9]|1[025]|20)$/);
+  keep('retry-after', /^(?:\d{1,10}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)$/);
+  keep('ratelimit', /^(?:limit|remaining|reset|r|t)=\d{1,10}(?:\s*[,;]\s*(?:limit|remaining|reset|r|t)=\d{1,10})*$/i);
+  for (const prefix of ['ratelimit-', 'x-ratelimit-', 'x-rate-limit-']) {
+    for (const part of ['limit', 'remaining', 'reset']) keep(prefix+part, /^\d{1,12}$/);
+  }
+  const phrases=text=>[...new Set((text.match(SUBDL_403_PHRASES) || []).map(s=>s.toLowerCase()))];
+  for (const key of ['x-block-reason', 'x-denied-reason', 'x-error-code']) {
+    const value=header(key);
+    if (value) safeHeaders[key]=phrases(value.slice(0,256)).join('; ').slice(0,160) || '[withheld]';
+  }
+
+  const type=header('content-type');
+  const bodyType=type.match(/^(?:text\/(?:html|plain|xml)|application\/(?:json|problem\+json|xml))(?:[;\s]|$)/i)?.[0].replace(/[;\s]+$/,'').toLowerCase() ?? null;
+  const encoding=header('content-encoding').toLowerCase() || 'identity';
+  const decoders={gzip:zlib.gunzipSync,'x-gzip':zlib.gunzipSync,deflate:zlib.inflateSync,br:zlib.brotliDecompressSync};
+  const decode=Object.hasOwn(decoders,encoding) ? decoders[encoding] : null;
+  const bytes=typeof response.data==='string' ? Buffer.from(response.data) :
+    Buffer.isBuffer(response.data) ? response.data :
+    ArrayBuffer.isView(response.data) || response.data instanceof ArrayBuffer ? Buffer.from(
+      response.data.buffer ?? response.data,response.data.byteOffset,response.data.byteLength) : null;
+  const scanLimit=64*1024;
+  let bodyState='empty', raw='';
+  if (bytes?.length) {
+    if (encoding!=='identity' && !decode) bodyState='unsupported-encoding';
+    else if (decode && bytes.length>scanLimit) bodyState='compressed-body-too-large';
+    else try {
+      const buffer=decode ? decode(bytes,{maxOutputLength:128*1024}) : bytes;
+      const declared=type.match(/\bcharset\s*=\s*["']?([\w-]+)/i)?.[1].toLowerCase();
+      const charset=buffer[0]===0xff && buffer[1]===0xfe ? 'utf-16le' :
+        buffer[0]===0xfe && buffer[1]===0xff ? 'utf-16be' :
+        /^(?:utf-16(?:le|be)|windows-125[26]|iso-8859-1)$/.test(declared) ? declared : 'utf-8';
+      raw=iconv.decode(buffer.subarray(0,scanLimit),charset);
+      bodyState=buffer.length>scanLimit ? 'scan-truncated' : 'scanned';
+    } catch (e) {
+      bodyState=e?.code==='ERR_BUFFER_TOO_LARGE' ? 'decoded-body-too-large' : 'decode-failed';
+    }
+  } else if (response.data != null && !bytes) bodyState='unsupported-body';
+  const visible=raw.replace(/<!--[^]*?(?:-->|$)|<(script|style)\b[^>]*>[^]*?(?:<\/\1\s*>|$)/gi,' ')
+    .replace(/<[^<>]{0,512}>|&(?:nbsp|#160|#32);/gi,' ').replace(/\s+/g,' ');
+  const matches=phrases(visible), bodyExcerpt=matches.slice(0,12).join('; ').slice(0,480);
+  const edge=/^cloudflare(?:-nginx)?$/i.test(safeHeaders.server) ||
+    /^[0-9a-f]{16}(?:-[A-Z]{3})?$/i.test(safeHeaders['cf-ray']);
+  const cfCode=/^10(?:0[6-9]|1[025]|20)$/.test(safeHeaders['cf-error-code']) ? safeHeaders['cf-error-code'] :
+    (edge || matches.includes('cloudflare')) ? matches.find(s=>s.startsWith('error '))?.slice(6) : null;
+  const challenge=/^challenge$/i.test(safeHeaders['cf-mitigated']) ||
+    ((edge || matches.includes('cloudflare')) && /\/cdn-cgi\/challenge-platform\//i.test(raw));
+  const source=challenge || cfCode ? 'cloudflare-indicated' :
+    (/^subdl$/i.test(safeHeaders.server) || matches.includes('subdl')) ? 'subdl-indicated' :
+    edge ? 'cloudflare-proxy-only' : 'undetermined';
+  const reason=cfCode ? 'Cloudflare error '+cfCode : challenge ? 'Cloudflare challenge' :
+    ['x-block-reason','x-denied-reason','x-error-code'].map(k=>safeHeaders[k]).find(s=>s && s!=='[withheld]') ||
+    matches.find(s=>!['cloudflare','subdl','forbidden','access denied','unauthorized'].includes(s)) ||
+    matches.find(s=>['forbidden','access denied','unauthorized'].includes(s)) || null;
+  console.log('[SubDL 403] '+JSON.stringify({
+    host:'dl.subdl.com',userAgent:ua===BROWSER_UA || ua==='Mozilla/5.0' ? ua : 'other',
+    source,reason,headers:safeHeaders,bodyType,bodyEncoding:encoding==='identity'||decode ? encoding : 'other',
+    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt
+  }));
+}
+
 async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
   let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
-    const response = await axios.get(url.href, {
-      headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
-      proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
-      httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
-      validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
-    });
+    let response;
+    try {
+      response = await axios.get(url.href, {
+        headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
+        proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
+        httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
+        validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
+      });
+    } catch (error) {
+      if (url.hostname==='dl.subdl.com' && error?.response?.status===403) {
+        try { subdl403Log(error.response,requestHeaders['User-Agent']); } catch { /* diagnostics must never change retries */ }
+      }
+      throw error;
+    }
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
