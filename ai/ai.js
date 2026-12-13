@@ -734,6 +734,75 @@ const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSub
 // request credentials, signed URLs, IP addresses, or challenge state.
 const SUBDL_403_PHRASES = /\b(?:error\s+(?:1006|1007|1008|1009|1010|1012|1015|1020)|you (?:are|have been) (?:temporarily )?(?:blocked|rate limited)|your ip(?: address)? (?:is|has been) blocked|ip (?:address )?(?:blocked|banned|not allowed)|access (?:denied|forbidden)|request (?:blocked|denied|rejected)|too many requests|(?:download |request )?rate limit(?: exceeded| reached|ed)?|(?:download )?quota (?:exceeded|reached)|(?:download |signed )?(?:link|url|token|signature) (?:expired|is invalid|is missing)|(?:invalid|expired|missing) (?:download )?(?:link|token|signature)|missing (?:referrer|referer)|invalid (?:referrer|referer)|hotlink(?:ing)? (?:denied|protection|not allowed)|(?:region|country) (?:blocked|restricted|not allowed)|just a moment|attention required|enable javascript and cookies|checking your browser|security (?:check|challenge)|cloudflare|subdl|forbidden|unauthorized)\b|تم رفض الوصول|طلبات كثيرة جدًا/gi;
 
+// Keep the names of diagnostic fields, never arbitrary keys or values. The
+// server can reflect request data even in a field called "message".
+const SUBDL_JSON_TEXT = /^(?:error(?:code|name|category|message|description|reason|detail|type)?|message|reason|detail|details|description|title|code|status(?:code|text)?|type|category|retryafter|retryable|cloudflareerror|success|ok)$/;
+const SUBDL_JSON_NESTED = /^(?:data|response|result|payload|body|problem|errors|meta)$/;
+const SUBDL_JSON_CODE = /^(?:[1-5]\d{2}|1\d{3})$/;
+
+function subdlSafeDiagnosticText(value, field) {
+  if (value.length > 384) return '[withheld]';
+  const text=value.normalize('NFKC')
+    .replace(/(?:[a-z][a-z\d+.-]*:\/\/|www\.|\/\/)[^\s"'<>]+/gi,'[redacted]')
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[redacted]')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[redacted]')
+    .replace(/(?:[\da-f]{0,4}:){2,}[\da-f:.]*(?:%[\w.-]+)?/gi,'[redacted]');
+  if (/^\s*(?:basic|digest)\s+/i.test(text) || /[\p{Cf}\p{Cc}<>{}\\%/@=&+]/u.test(text.replace(/[\t\r\n]/g,'')) ||
+      /(?:\d{1,3}\.){1,3}\d{1,3}|\b0[xX][\da-f]+\b|(?:::|\b[\da-f]{1,4}:[\da-f:]{1,})/i.test(text) ||
+      /\b(?:https?|www|authorization|auth(?:entication)?[ _-]*key|cookies?|credentials?|api[ _-]*keys?|access[ _-]*keys?|session(?:[ _-]*(?:id|key))?|[a-z]*tokens?|passwords?|passphrases?|secrets?|bearer|signed[ _-]*(?:links?|urls?)|signatures?|e[ _-]*mail|user[ _-]*(?:name|id)|private[ _-]*keys?)\b|(?:كلمة المرور|رمز الدخول|مفتاح الوصول)/i.test(text) ||
+      /\d{5,}|[\p{L}\p{N}_-]{28,}|(?![0-9])\p{Nd}/u.test(text)) return '[withheld]';
+  const clean=text.trim().replace(/\s+/g,' ');
+  if (!clean || clean==='[redacted]') return clean;
+  if (SUBDL_JSON_CODE.test(clean) && /code|status|error/.test(field)) return clean;
+  // Isolated strings may be credentials rather than natural language. Keep
+  // conventional diagnostic enums, not arbitrary identifiers.
+  if (!/\s/.test(clean) &&
+      !/^(?:error|forbidden|unauthorized|denied|blocked|failed|failure|invalid|expired|origin|cloudflare|worker|dns|tls|ssl|config|legal|rewrite|snippet|unsupported|false|true)$/i.test(clean) &&
+      !/^(?:[a-z]{2,12}[_-]){0,2}(?:access|denied|blocked|limit(?:ed)?|forbidden|invalid|timeout|restricted|disabled|failed|error|rejected|unavailable|expired)(?:[_-](?:denied|blocked|limit(?:ed)?|exceeded|disabled|error|timeout|failed|invalid|required|restricted))?$/i.test(clean)) return '[withheld]';
+  if (clean.split(/[\s,;()[\]{}'":!?]+/).some(word=>
+    /[a-z]\d|\d[a-z]/i.test(word) || /^[a-z\d]{13,}$/i.test(word) && /[A-Z].*[A-Z]/.test(word) ||
+    /[._-]{1,}/.test(word) && /\d/.test(word))) return '[withheld]';
+  return clean.length>220 ? clean.slice(0,219)+'…' : clean;
+}
+
+function subdlDiagnosticJson(raw, bodyState) {
+  if (bodyState!=='scanned') return {bodyJsonState:bodyState};
+  let parsed;
+  try { parsed=JSON.parse(raw); } catch { return {bodyJsonState:'invalid-json'}; }
+  let nodes=36, chars=1400;
+  const show=(value, field, depth)=>{
+    if (nodes--<=0 || depth>4) return '[truncated]';
+    if (value===null || typeof value==='boolean') return value;
+    if (typeof value==='number') {
+      return Number.isInteger(value) && (SUBDL_JSON_CODE.test(String(value)) && /code|status|error/.test(field) ||
+        field==='retryafter' && value>=0 && value<=86400) ? value : '[withheld]';
+    }
+    if (typeof value==='string') {
+      if (!SUBDL_JSON_TEXT.test(field)) return '[withheld]';
+      const safe=subdlSafeDiagnosticText(value,field);
+      chars-=safe.length;
+      return chars>=0 ? safe : '[truncated]';
+    }
+    if (Array.isArray(value)) {
+      const items=value.slice(0,4).map(item=>show(item,field==='errors'?'error':field,depth+1));
+      if (value.length>4) items.push('[truncated]');
+      return items;
+    }
+    const fields=Object.create(null);
+    let hidden=0, shown=0;
+    for (const key of Object.keys(value)) {
+      const name=key.length<=36 ? key.toLowerCase().replace(/[ _-]/g,'') : '';
+      if (!(SUBDL_JSON_TEXT.test(name) || SUBDL_JSON_NESTED.test(name))) { hidden++; continue; }
+      if (nodes<=0 || shown>=12) { fields._truncated=true; break; }
+      shown++;
+      fields[key]=show(value[key],name,depth+1);
+    }
+    if (hidden) fields._otherFields=hidden;
+    return fields;
+  };
+  return {bodyJsonState:'parsed',bodyJson:show(parsed,'message',0)};
+}
+
 function subdl403Log(response, ua) {
   const headers=response.headers;
   const header=name=>{
@@ -749,6 +818,8 @@ function subdl403Log(response, ua) {
   keep('cf-ray', /^[0-9a-f]{16}(?:-[A-Z]{3})?$/i);
   keep('cf-mitigated', /^challenge$/i);
   keep('cf-cache-status', /^(?:HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|UPDATING|REVALIDATED|NONE)$/i);
+  keep('cf-error-type', /^(?:[1-5]\d{2}|1\d{3}|access_denied|rate_limit|waf|dns|tls|ssl|config|legal|worker|rewrite|snippet|unsupported|challenge|origin|cloudflare)$/i);
+  keep('cf-error-origin', /^(?:cloudflare|origin|edge|upstream|waf|gateway|workers?|dns|ssl|tls|access|cdn|network|ratelimit|rate[_-]limit|challenge|security|firewall|ruleset|proxy|cache)$/i);
   keep('cf-error-code', /^10(?:0[6-9]|1[025]|20)$/);
   keep('retry-after', /^(?:\d{1,10}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)$/);
   keep('ratelimit', /^(?:limit|remaining|reset|r|t)=\d{1,10}(?:\s*[,;]\s*(?:limit|remaining|reset|r|t)=\d{1,10})*$/i);
@@ -806,7 +877,8 @@ function subdl403Log(response, ua) {
   console.log('[SubDL 403] '+JSON.stringify({
     host:'dl.subdl.com',userAgent:ua===BROWSER_UA || ua==='Mozilla/5.0' ? ua : 'other',
     source,reason,headers:safeHeaders,bodyType,bodyEncoding:encoding==='identity'||decode ? encoding : 'other',
-    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt
+    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt,
+    ...(/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type) ? subdlDiagnosticJson(raw,bodyState) : {})
   }));
 }
 
