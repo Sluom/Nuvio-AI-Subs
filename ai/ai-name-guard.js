@@ -124,6 +124,27 @@ function echoes(source, form) {
   return options.some(a=>close(a,arabic)||close(a.replace(/(.)\1+/g,'$1'),arabic.replace(/(.)\1+/g,'$1')));
 }
 
+function memoizeEchoes() {
+  const cache = new Map();
+  const limit = 8192;
+  let size = 0;
+  return (source, form) => {
+    // Keep the exact source: case and Hebrew pointing can change a match.
+    // Only the Arabic key is read by echoes; no contextual evidence is cached.
+    let byArabicKey = cache.get(source);
+    const cached = byArabicKey?.get(form.key);
+    if (cached !== undefined) return cached;
+    const match = echoes(source, form);
+    // Stop adding pairs at the cap; later misses still use the same matcher.
+    if (size < limit) {
+      if (!byArabicKey) cache.set(source, byArabicKey = new Map());
+      byArabicKey.set(form.key, match);
+      size++;
+    }
+    return match;
+  };
+}
+
 const HEB_PREFIX = {ו:'و',ב:'ب',כ:'ك',ל:'ل',מ:'',ש:'',ה:''};
 function foreignForms(text, cast) {
   const key=srcKey(text);
@@ -145,10 +166,10 @@ function foreignForms(text, cast) {
   }
   return forms;
 }
-function matchedSource(src,form,span) {
+function matchedSource(src,form,span,echo) {
   const pref=span.text.slice(0,form.offset).replace(/[\p{M}ـ]/gu,'');
   const full=src.forms[0];
-  const matches=src.forms.filter(f=>echoes(f.text,form) && (form.interrogative || !f.prefix || !pref ||
+  const matches=src.forms.filter(f=>echo(f.text,form) && (form.interrogative || !f.prefix || !pref ||
     [...f.prefix].map(c=>HEB_PREFIX[c]).join('')===pref));
   if (!matches.length) return null;
   if (matches.includes(full) && full.meta) return full;
@@ -305,10 +326,10 @@ function prepare(cues, texts, eligible, cast, stats, removedIds, untranslatedIds
     return {id,text,source,ar,src:sourceInfo(source,sourceCast),local:[],unresolved:false};
   });
 }
-function useForm(span, src, kind, requestedBase, fullNames, confirmed = null) {
+function useForm(span, src, kind, requestedBase, fullNames, confirmed, echo) {
   const base = requestedBase || null;
   const exact = span.forms[0];
-  const withProof=f=>({ ...f, proof:matchedSource(src,f,span) });
+  const withProof=f=>({ ...f, proof:matchedSource(src,f,span,echo) });
   if (exact && exact.offset === 0 && (fullNames.has(exact.key) || (src.meta && src.forms[0].meta && src.hebrew))) {
     const form=withProof(exact);
     if (fullNames.has(exact.key) || form.proof===src.forms[0]) {
@@ -356,17 +377,17 @@ function apply(text, matches) {
   return out;
 }
 
-function buildLocal(rows) {
+function buildLocal(rows,echo) {
   const facts = new Map(), byArabic = new Map(), kinds = new Map(), fullNames = new Set();
   for (const row of rows) if (row) {
     for (const span of row.ar.spans) if (span.mark) {
       for (const src of row.src) {
         if (src.excluded || (!src.meta && !src.latinCase && !src.distinctive && !src.person && !src.entity && !src.hebrew)) continue;
-        const f = useForm(span,src,null,null,fullNames,byArabic);
+        const f = useForm(span,src,null,null,fullNames,byArabic,echo);
         if (!f || !permission(f,src,span.mark,row,span) ||
             ((src.meta && f.proof.meta) && span.mark!=='person') || ((src.entity || f.entity) && span.mark!=='entity')) continue;
         if (src.hebrew && !src.person && !src.entity && !f.proof.meta &&
-            (arSkeleton(f.key).length<3 || row.src.some(other=>!overlaps(src,other) && matchedSource(other,f,span)))) continue;
+            (arSkeleton(f.key).length<3 || row.src.some(other=>!overlaps(src,other) && matchedSource(other,f,span,echo)))) continue;
         const key = f.proof.key+'\0'+f.key;
         if (!facts.has(key)) facts.set(key, new Set());
         facts.get(key).add(span.mark);
@@ -384,7 +405,7 @@ function buildLocal(rows) {
       if (independent) strongSources.set(src.start, [{start:src.start,end:src.end}, ...(strongSources.get(src.start)||[])]);
       for (const span of row.ar.spans) {
         if (span.blocked && !span.mark) continue;
-        const form = useForm(span,src,null,null,fullNames,byArabic);
+        const form = useForm(span,src,null,null,fullNames,byArabic,echo);
         if (!form) continue;
         const exact=facts.get(form.proof.key+'\0'+form.key);
         const f=exact || (src.hebrew && arSkeleton(form.key).length>=3 ? byArabic.get(form.key) : null);
@@ -425,7 +446,7 @@ function buildLocal(rows) {
     row.missing = [...strongSources.values()].filter(group=> ![...mapped].some(s=>group.some(g=>overlaps(g,s)))).length;
     const covered = src => [...mapped].some(s => s.start <= src.start && s.end >= src.end);
     const possible = row.src.filter(s => !s.excluded && (s.meta || s.allCaps || s.distinctive || !s.sourceHasCase ||
-      (s.latinCase && (!s.initial || row.ar.spans.some(p=>p.forms.some(f=>matchedSource(s,f,p)))))));
+      (s.latinCase && (!s.initial || row.ar.spans.some(p=>p.forms.some(f=>matchedSource(s,f,p,echo)))))));
     const spare = row.ar.spans.some(s => !s.blocked && !row.local.some(x=>overlaps(x,s)));
     row.unresolved = spare && (possible.some(s => !covered(s)) || (!possible.length && row.src.some(s => !s.excluded && !s.sourceHasCase)));
   }
@@ -455,7 +476,7 @@ function exactSpan(text, a, b, expected) {
   return Number.isInteger(a) && Number.isInteger(b) && a>=0 && b>a && b<=text.length &&
     typeof expected === 'string' && text.slice(a,b) === expected;
 }
-function readSmart(raw, batch, fullNames, byArabic, facts) {
+function readSmart(raw, batch, fullNames, byArabic, facts, echo) {
   let items;
   try { items=JSON.parse(raw); } catch { return null; }
   if (!Array.isArray(items) || items.length>batch.length) return null;
@@ -480,14 +501,14 @@ function readSmart(raw, batch, fullNames, byArabic, facts) {
       if (span.blocked || row.local.some(x=>overlaps(x,span))) { skipped++; continue; }
       if (hit.base && !lenientKey(hit.text).endsWith(hit.base)) return null;
       const key=hit.base ? nameGuardForms(hit.base)[0]?.key : null;
-      const form=useForm(span,src,hit.kind,key,fullNames,byArabic);
+      const form=useForm(span,src,hit.kind,key,fullNames,byArabic,echo);
       // For scripts without a deterministic match, a model-supplied reading
       // must independently match the existing Arabic spelling. A bare claim
       // that a different Arabic word represents the source name is not enough.
       const reading=typeof hit.reading==='string' && hit.reading.length<=120 ? hit.reading : '';
       const otherScript=!src.sourceHasCase && !/\p{Script=Hebrew}|\p{Script=Devanagari}/u.test(src.text);
       const grounded=form && (form.proof ||
-        (otherScript && reading && echoes(reading,form) &&
+        (otherScript && reading && echo(reading,form) &&
           (hit.kind==='person' || form.entity || src.entity)));
       const prior=form?.proof && facts.get(form.proof.key+'\0'+form.key);
       if (!grounded || (prior && (prior.size!==1 || !prior.has(hit.kind))) || (hit.base && span.text.slice(form.offset).replace(TAGS,'').replace(BREAK,' ')!==hit.base) ||
@@ -504,7 +525,7 @@ function readSmart(raw, batch, fullNames, byArabic, facts) {
       const src=findSource(x);
       if (!src || absent.has(src.key)) return null;
       absent.add(src.key);
-      if (!src.excluded && !row.ar.spans.some(s=>s.forms.some(f=>matchedSource(src,f,s))) &&
+      if (!src.excluded && !row.ar.spans.some(s=>s.forms.some(f=>matchedSource(src,f,s,echo))) &&
           !row.local.some(s=>overlaps(src,s.src)) && !row.missing) missing++;
     }
   }
@@ -528,7 +549,8 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
   try {
     const rows=prepare(cues,texts,eligible,cast,stats,removedIds,untranslatedIds);
     stats.scanned=rows.filter(Boolean).length;
-    const {facts,kinds,fullNames,byArabic}=buildLocal(rows);
+    const echo=memoizeEchoes();
+    const {facts,kinds,fullNames,byArabic}=buildLocal(rows,echo);
     const addCount=m => { stats[m.kind==='person'?'quotes':'parens']++; };
     for (const row of rows) if (row) {
       if (!targets[row.id]) { stats.referenceOnly++; continue; }
@@ -578,7 +600,7 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
             attempted=true;
             try {
               const reply=await verify({model,deadline,prompt:smartPrompt(batch,cues,cast,facts,targets)});
-              const parsed=reply?.status==='ok' && readSmart(reply.text,batch,fullNames,byArabic,facts);
+              const parsed=reply?.status==='ok' && readSmart(reply.text,batch,fullNames,byArabic,facts,echo);
               if (!parsed) continue;
               for (const {id,match} of parsed.decisions) {
                 if (!decisions.has(id)) decisions.set(id,[]);
