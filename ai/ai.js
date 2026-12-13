@@ -1,7 +1,7 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
-const { runNameGuard } = require('./ai-name-guard');
+const { runNameGuard, prepareNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
 const { validateArabicTranslation } = require('./translation-engine').quality;
 const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/core-support').aiJobs;
@@ -449,17 +449,17 @@ const SAFETY_SETTINGS_OFF = [
   { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' }
 ];
-async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false }) {
+async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false, signal }) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   for (let attempt = 0; attempt < attempts; attempt++) {
     const remaining = deadline - Date.now();
-    if (remaining <= 2000) return { status: 'deadline', text: '' };
+    if (signal?.aborted || remaining <= 2000) return { status: 'deadline', text: '' };
     const abort = quiet && Number.isFinite(remaining) ? new AbortController() : null;
     const timer = abort ? setTimeout(() => abort.abort(), Math.max(0, remaining - 2000)) : null;
     let activeKey;
-    try { activeKey = await acquireKey(keysArray, remaining, abort?.signal); }
+    try { activeKey = await acquireKey(keysArray, remaining, signal && abort ? AbortSignal.any([signal,abort.signal]) : signal ?? abort?.signal); }
     finally { if (timer) clearTimeout(timer); }
-    if (quiet && deadline - Date.now() <= 2000) return { status: 'deadline', text: '' };
+    if (signal?.aborted || (quiet && deadline - Date.now() <= 2000)) return { status: 'deadline', text: '' };
     if (!activeKey) return { status: 'no_keys', text: '' };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
@@ -472,6 +472,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
         timeout: Math.min(timeout, Math.max(deadline - Date.now(), 2000)),
         httpAgent, httpsAgent,
+        ...(signal && {signal}),
         maxContentLength: MAX_AI_RESPONSE_BYTES
       });
       const parts = r.data?.candidates?.[0]?.content?.parts || [];
@@ -482,6 +483,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
         blockReason: r.data?.promptFeedback?.blockReason || ''
       };
     } catch (e) {
+      if (signal?.aborted) return { status: 'deadline', text: '' };
       const status = e.response?.status || 0;
       if (isGeminiAuthFailure(e)) {
         deadKeys.add(activeKey);
@@ -1030,6 +1032,16 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   for (const id of sdhRemovedIds || []) { results[id] = ''; removed.add(id); }
   // Keep SDH out of model context and the guard, but preserve the cue indices.
   for (const id of removed) cues[id].text = '';
+  const formatTranslated = text => {
+    let t = normalizeLineBreakArtifacts(text);
+    if (GENDER_SOURCE_LANGS.has(srcLang)) t = stripBrackets(fixArabicPunctuation(t));
+    return wrapLongSubtitleLine(t);
+  };
+  let preparation=null;
+  if (state && toDo.length) {
+    try { preparation=prepareNameGuard(cues,guardOptions.cast,formatTranslated); }
+    catch { /* optional preparation must not interrupt translation */ }
+  }
   const lineWrites = [];
   const tTrans = Date.now();
   const accept = (map, model) => {
@@ -1045,12 +1057,14 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       lastModel = model;
       if (scheduled || other) console.log(`[AI batch] ${lastModel} | ${fresh.length} lines`);
       lineWrites.push(Promise.resolve().then(() => db.saveMap('line', cacheKey, fresh)).catch(() => false));
+      preparation?.enqueue(fresh);
     }
   };
   const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   // External-library translation opts into any-script mode and keeps its existing scheduler.
   const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
   const validator = { originalForId: id => originals[id], onLanguageReject: rejected };
+  try {
   if (scheduled) {
     const withTracking = hooks => ({ ...hooks, ...validator, onAttempt: name => attemptedModels.add(name) });
     await scheduleTranslation(toDo, keysArray, primary, {
@@ -1109,6 +1123,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       }
     }
   }
+  } finally { preparation?.close(); }
   logGenderDebug({ cues, toDo, results, regIndex });
   const untranslatedIds = new Set(results.flatMap((r,i) => r == null ? [i] : []));
   const missing = untranslatedIds.size;
@@ -1122,9 +1137,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   await Promise.all(lineWrites);
   let texts = cues.map((c, i) => {
     if (removed.has(i)) return '';
-    let t = normalizeLineBreakArtifacts(results[i] ?? c.text);
-    if (GENDER_SOURCE_LANGS.has(srcLang) && results[i] != null && translatable[i]) t = stripBrackets(fixArabicPunctuation(t));
-    return results[i] != null && translatable[i] ? wrapLongSubtitleLine(t) : t;
+    return results[i] != null && translatable[i] ? formatTranslated(results[i]) :
+      normalizeLineBreakArtifacts(results[i] ?? c.text);
   });
   if (state) {
     const primary = normalizeGeminiModelId(modelName);
@@ -1152,14 +1166,14 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         ` | skipped: no pending guard work | total=${cues.length} eligible=${eligibleCount} scanned=0 removed=${removed.size} untranslated=${missing}`));
     if (targetsCount) try {
       ({ texts } = await runNameGuard({
-        cues, texts, cast: guardOptions.cast,
+        cues, texts, cast: guardOptions.cast, preparation,
         eligible, targets, removedIds: removed, untranslatedIds,
         onCheckpoint: entries => state.checkpoint(entries,base),
         primary, backup,
         batchSize: AI_NAME_GUARD_BATCH_SIZE, concurrency: AI_NAME_GUARD_CONCURRENCY,
         maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
-        verify: canVerify ? ({model,deadline,prompt}) => callGeminiText({
-          modelName:model, deadline, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
+        verify: canVerify ? ({model,deadline,signal,prompt}) => callGeminiText({
+          modelName:model, deadline, signal, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
           generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192,
             thinkingConfig:{thinkingLevel:'minimal'}}
         }) : null

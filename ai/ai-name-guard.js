@@ -128,12 +128,13 @@ function memoizeEchoes() {
   const cache = new Map();
   const limit = 8192;
   let size = 0;
-  return (source, form) => {
+  return (source, form, warm = false) => {
     // Keep the exact source: case and Hebrew pointing can change a match.
     // Only the Arabic key is read by echoes; no contextual evidence is cached.
     let byArabicKey = cache.get(source);
     const cached = byArabicKey?.get(form.key);
     if (cached !== undefined) return cached;
+    if (warm && size>=limit) return;
     const match = echoes(source, form);
     // Stop adding pairs at the cap; later misses still use the same matcher.
     if (size < limit) {
@@ -245,6 +246,7 @@ function arabicSpans(raw) {
         !clean(raw.slice(end,r.end-1)).trim() && r.start < start && r.end > end);
       span.blocked = touched.length > 0;
       span.mark = exact?.kind;
+      if (exact && touched.length===1) span.wrapper=exact;
       spans.push(span);
     }
   }
@@ -304,11 +306,69 @@ function quoteProtection(cues, inputs) {
   }
   return new Set([...unsafe,...carried]);
 }
-function prepare(cues, texts, eligible, cast, stats, removedIds, untranslatedIds) {
+const castKeys = cast => new Set(cast.flatMap(x => String(x?.character || x).split(/\s+\/\s+|\s+\|\s+/)).slice(0,90).map(srcKey).filter(Boolean));
+
+function cueEvidence(id, source, text, actor, sourceCast) {
+  if (typeof text!=='string' || !source || markedChannel(source,actor) ||
+      markedChannel(text,actor) || text.length>800 || source.length>800 || !/\p{Script=Arabic}/u.test(clean(text))) return null;
+  const ar=arabicSpans(text);
+  if (ar.unsafe) return null;
+  return {id,text,source,ar,src:sourceInfo(source,sourceCast),local:[],unresolved:false};
+}
+
+function prepareNameGuard(cues, cast = [], formatText) {
+  const sourceCast=castKeys(cast), echo=memoizeEchoes(), prepared=new Map(), pending=new Map();
+  let timer=null, closed=false, overlapMs=0;
+  const drain=()=>{
+    timer=null;
+    const begin=performance.now();
+    for (const [id, raw] of pending) {
+      pending.delete(id);
+      try {
+        const cue=cues[id], text=formatText(raw), source=String(cue?.text || '');
+        const row=cueEvidence(id,source,text,cue?.actor,sourceCast);
+        if (row) {
+          prepared.set(id,row);
+          // Only warm phonetic evidence. Mark/quote protection and name
+          // decisions still use the final cue order and all episode evidence.
+          for (const src of row.src) if (!src.excluded &&
+              (src.meta || src.person || src.entity || src.latinCase || src.distinctive || src.hebrew)) {
+            for (const span of row.ar.spans) if (span.mark || (!span.blocked &&
+                (src.meta || src.person || src.entity))) {
+              // The exact form is always tried by useForm; don't speculate
+              // on prefix branches or compute after the shared cache fills.
+              for (const foreign of src.forms) echo(foreign.text,span.forms[0],true);
+            }
+          }
+        }
+      } catch { /* speculative prep is optional; final analysis can redo it */ }
+      if (performance.now()-begin>=4) break;
+    }
+    overlapMs+=performance.now()-begin;
+    if (pending.size) timer=setImmediate(drain);
+  };
+  return {
+    enqueue(entries) {
+      if (closed) return;
+      for (const [id,text] of entries) pending.set(id,text);
+      if (pending.size && timer===null) timer=setImmediate(drain);
+    },
+    close() {
+      closed=true;
+      if (timer!==null) clearImmediate(timer);
+      timer=null;
+      pending.clear();
+    },
+    get overlapMs() { return Math.round(overlapMs); },
+    prepared, echo, sourceCast
+  };
+}
+
+function prepare(cues, texts, eligible, cast, stats, removedIds, untranslatedIds, preparation) {
   const sourceTexts=cues.map(c=>String(c?.text || ''));
   const sourceQuotes=quoteProtection(cues,sourceTexts);
   const translatedQuotes=quoteProtection(cues,texts.map((t,i)=>removedIds.has(i)||untranslatedIds.has(i)?null:t));
-  const sourceCast = new Set(cast.flatMap(x => String(x?.character || x).split(/\s+\/\s+|\s+\|\s+/)).slice(0,90).map(srcKey).filter(Boolean));
+  const sourceCast = preparation?.sourceCast ?? castKeys(cast);
   return texts.map((text,id) => {
     if (removedIds.has(id)) { stats.removed++; return null; }
     if (untranslatedIds.has(id)) { stats.untranslated++; return null; }
@@ -316,14 +376,11 @@ function prepare(cues, texts, eligible, cast, stats, removedIds, untranslatedIds
     stats.eligible++;
     const source=sourceTexts[id] || '';
     if (sourceQuotes.has(id) || translatedQuotes.has(id)) { stats.quoteSkipped++; return null; }
-    if (typeof text!=='string' || !source || markedChannel(source,cues[id]?.actor) ||
-        markedChannel(text,cues[id]?.actor) || text.length>800 || source.length>800 || !/\p{Script=Arabic}/u.test(clean(text))) {
-      stats.protectedSkipped++;
-      return null;
-    }
-    const ar=arabicSpans(text);
-    if (ar.unsafe) { stats.protectedSkipped++; return null; }
-    return {id,text,source,ar,src:sourceInfo(source,sourceCast),local:[],unresolved:false};
+    const early=preparation?.prepared.get(id);
+    if (early && early.text===text && early.source===source) { stats.prepared++; return early; }
+    const row=cueEvidence(id,source,text,cues[id]?.actor,sourceCast);
+    if (!row) stats.protectedSkipped++;
+    return row;
   });
 }
 function useForm(span, src, kind, requestedBase, fullNames, confirmed, echo) {
@@ -372,12 +429,84 @@ function apply(text, matches) {
   for (const m of matches.slice().sort((a,b) => b.start - a.start)) {
     const pos = m.start + m.form.offset;
     const marks = m.kind === 'person' ? ['"','"'] : ['(',')'];
-    out = out.slice(0,pos) + m.form.glue + marks[0] + out.slice(pos,m.end) + marks[1] + out.slice(m.end);
+    if (m.replace) {
+      const {start,end}=m.replace;
+      out=out.slice(0,start)+marks[0]+out.slice(start+1,end-1)+marks[1]+out.slice(end);
+    } else {
+      out = out.slice(0,pos) + m.form.glue + marks[0] + out.slice(pos,m.end) + marks[1] + out.slice(m.end);
+    }
   }
   return out;
 }
 
+function authorityKind(src,form) {
+  return ((src.entity || form.entity) && (src.latinCase || src.distinctive || src.hebrew))
+    ? 'entity' : ((src.meta && form.proof?.meta) || (src.latinCase && !src.initial && src.person)) ? 'person' : null;
+}
+
+function recordTrust(trusted, id, form, kind) {
+  if (!form.proof) return;
+  let bySource=trusted.get(form.key);
+  if (!bySource) trusted.set(form.key,bySource=new Map());
+  let votes=bySource.get(form.proof.key);
+  if (!votes) bySource.set(form.proof.key,votes=new Map());
+  let ids=votes.get(kind);
+  if (!ids) votes.set(kind,ids=new Set());
+  ids.add(id);
+}
+
+function supplementRow(row, applied, trusted, facts, fullNames, byArabic, echo) {
+  const candidates=[];
+  for (const span of row.ar.spans) {
+    if ((span.blocked && !span.wrapper) || applied.some(m=>overlaps(m,span))) continue;
+    if (!span.forms.some(f=>trusted.has(f.key))) continue;
+    for (const src of row.src) {
+      if (src.excluded || (src.sourceHasCase && !src.latinCase && !src.distinctive && !src.meta) ||
+          applied.some(m=>overlaps(m.src,src))) continue;
+      const form=useForm(span,src,null,null,fullNames,byArabic,echo);
+      if (!form || form.glue) continue;
+      // Don't add a title inside a longer independently identified name.
+      if (!span.wrapper && (row.src.some(other=>other.width>src.width &&
+          (other.meta || other.latinCase) && other.start<=src.start && other.end>=src.end) ||
+          row.ar.spans.some(other=>other.start<=span.start && other.end>=span.end &&
+            (other.start<span.start || other.end>span.end) && fullNames.has(other.forms[0]?.key)))) continue;
+      const votes=trusted.get(form.key)?.get(form.proof.key);
+      if (votes?.size!==1) continue;
+      const [kind,ids]=votes.entries().next().value;
+      const otherRows=ids.size-Number(ids.has(row.id));
+      if (!otherRows || (span.mark===kind) || (!span.mark && kind!=='person') ||
+          !permission(form,src,kind,row,span)) continue;
+      const originalMark=facts.get(form.proof.key+'\0'+form.key);
+      // If raw marks disagree, require more than one independently grounded
+      // occurrence elsewhere in this work, or abstain.
+      const authority=authorityKind(src,form);
+      if ((authority && authority!==kind) ||
+          (originalMark && (originalMark.size>1 || !originalMark.has(kind)) &&
+            otherRows<2)) continue;
+      if (span.wrapper && (form.offset || !/^["“„«(]$/u.test(row.text[span.wrapper.start]) ||
+          !/^["“”»)]$/u.test(row.text[span.wrapper.end-1]) ||
+          applied.some(m=>overlaps(m,span.wrapper)))) continue;
+      if (span.wrapper && span.mark==='person' &&
+          /^\s*(?:[-–—]\s*)?$/u.test(clean(row.text.slice(0,span.wrapper.start))) &&
+          /^[\s.,!?؟،؛…:]*$/u.test(clean(row.text.slice(span.wrapper.end)))) continue;
+      candidates.push({...span,kind,form,src,replace:span.wrapper});
+    }
+  }
+  const usable=[];
+  for (const m of candidates) {
+    // Reject competing boundaries, spelling and kind; do not count duplicate
+    // representations of the same source and Arabic span as a disagreement.
+    const conflict=candidates.some(x=>x!==m &&
+      (overlaps(m.replace || m,x.replace || x) || overlaps(m.src,x.src)) &&
+      (x.start!==m.start || x.end!==m.end || x.form.offset!==m.form.offset ||
+        x.kind!==m.kind || x.form.key!==m.form.key || x.form.proof.key!==m.form.proof.key));
+    if (!conflict && !usable.some(x=>overlaps(x.replace || x,m.replace || m))) usable.push(m);
+  }
+  return usable;
+}
+
 function buildLocal(rows,echo) {
+  const trusted=new Map();
   const facts = new Map(), byArabic = new Map(), kinds = new Map(), fullNames = new Set();
   for (const row of rows) if (row) {
     for (const span of row.ar.spans) if (span.mark) {
@@ -410,9 +539,11 @@ function buildLocal(rows,echo) {
         const exact=facts.get(form.proof.key+'\0'+form.key);
         const f=exact || (src.hebrew && arSkeleton(form.key).length>=3 ? byArabic.get(form.key) : null);
         const confirmed=f?.size===1 && (src.latinCase || src.distinctive || src.meta || !src.sourceHasCase) ? [...f][0] : null;
-        const authoritative=(src.entity && (src.latinCase || src.distinctive || src.hebrew)) ||
-          (form.entity && (src.latinCase || src.distinctive || src.hebrew))
-          ? 'entity' : ((src.meta && form.proof.meta) || (src.latinCase && !src.initial && src.person)) ? 'person' : null;
+        const authoritative=authorityKind(src,form);
+        // A form already marked consistently with independent source evidence
+        // is trustworthy even if other positions carry a conflicting mark.
+        if (authoritative && span.mark===authoritative &&
+            permission(form,src,authoritative,row,span)) recordTrust(trusted,row.id,form,authoritative);
         if ((f?.size > 1) || (confirmed && authoritative && confirmed !== authoritative)) continue;
         const kind = authoritative || confirmed;
         if (!kind) continue;
@@ -438,6 +569,7 @@ function buildLocal(rows,echo) {
       if (competing) ambiguity.add(c.start+':'+c.end);
       if (!competing && !row.local.some(x=>overlaps(x,c))) {
         row.local.push(c);
+        if (authorityKind(c.src,c.form)===c.kind) recordTrust(trusted,row.id,c.form,c.kind);
         if (!kinds.has(c.kind)) kinds.set(c.kind,new Set());
         kinds.get(c.kind).add(c.form.key);
       }
@@ -450,7 +582,7 @@ function buildLocal(rows,echo) {
     const spare = row.ar.spans.some(s => !s.blocked && !row.local.some(x=>overlaps(x,s)));
     row.unresolved = spare && (possible.some(s => !covered(s)) || (!possible.length && row.src.some(s => !s.excluded && !s.sourceHasCase)));
   }
-  return {facts,kinds,fullNames,byArabic};
+  return {facts,kinds,fullNames,byArabic,trusted};
 }
 
 const lenientKey = s => s.replace(TAGS,'').replace(BREAK,' ');
@@ -532,25 +664,45 @@ function readSmart(raw, batch, fullNames, byArabic, facts, echo) {
   return {decisions,missing,skipped};
 }
 
-async function runNameGuard({ cues, texts, eligible, targets = eligible, removedIds = new Set(), untranslatedIds = new Set(), cast = [], primary, backup, verify, onCheckpoint,
+async function runNameGuard({ cues, texts, eligible, targets = eligible, removedIds = new Set(), untranslatedIds = new Set(), cast = [], primary, backup, verify, onCheckpoint, preparation,
                               batchSize = 80, concurrency = 4, maxAttempts = 2, budgetMs = 45000, log = console.log }) {
   const start=Date.now(), deadline=start+budgetMs;
+  const verifyDeadline=Math.max(start,deadline-1000);
+  const verifyAbort=new AbortController(), {signal}=verifyAbort;
+  const timer=setTimeout(()=>verifyAbort.abort(),verifyDeadline-start);
+  const expired=()=>signal.aborted || Date.now()>=verifyDeadline;
+  const untilCutoff=async work=>{
+    if (expired()) return;
+    let stop;
+    const cutoff=new Promise(resolve=>{ stop=()=>resolve(); });
+    signal.addEventListener('abort',stop,{once:true});
+    try { return await Promise.race([cutoff,work()]); }
+    finally { signal.removeEventListener('abort',stop); }
+  };
   const stats={total:texts.length,eligible:0,scanned:0,removed:0,untranslated:0,quoteSkipped:0,protectedSkipped:0,ineligible:0,
-    targets:0,referenceOnly:0,localMs:0,verifyMs:0,people:0,entities:0,local:0,candidates:0,batches:0,requests:0,ok:0,failed:0,
+    targets:0,referenceOnly:0,prepared:0,overlapMs:preparation?.overlapMs ?? 0,localMs:0,verifyMs:0,people:0,entities:0,local:0,candidates:0,batches:0,requests:0,ok:0,failed:0,
     rescue:0,quotes:0,parens:0,skipped:0,ambiguous:0,missing:0};
   log(`[AI Name Guard] start | cues=${texts.length} | model=${primary || '-'}`);
   const output=texts.slice();
-  const checkpoint=async entries=>{
+  // Checkpoint updates RAM immediately and serializes durable writes. Do
+  // not make a slow write a prerequisite for entering the reserved phase.
+  const writes=[];
+  const checkpoint=async (entries,waitForVerify=true)=>{
     if (onCheckpoint && entries.length) {
-      try { await onCheckpoint(entries); } catch { /* retention is best-effort */ }
+      try {
+        const write=Promise.resolve(onCheckpoint(entries)).catch(()=>{ /* retention is best-effort */ });
+        writes.push(write);
+        if (waitForVerify && !expired()) await untilCutoff(()=>write);
+      } catch { /* retention is best-effort */ }
     }
   };
   let status='complete';
   try {
-    const rows=prepare(cues,texts,eligible,cast,stats,removedIds,untranslatedIds);
+    const rows=prepare(cues,texts,eligible,cast,stats,removedIds,untranslatedIds,preparation);
+    preparation?.prepared.clear();
     stats.scanned=rows.filter(Boolean).length;
-    const echo=memoizeEchoes();
-    const {facts,kinds,fullNames,byArabic}=buildLocal(rows,echo);
+    const echo=preparation?.echo ?? memoizeEchoes();
+    const {facts,kinds,fullNames,byArabic,trusted}=buildLocal(rows,echo);
     const addCount=m => { stats[m.kind==='person'?'quotes':'parens']++; };
     for (const row of rows) if (row) {
       if (!targets[row.id]) { stats.referenceOnly++; continue; }
@@ -571,7 +723,7 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
         ? [[id,t,!rows[id] ? 'protected' : rows[id].unresolved
           ? (verify && primary ? 'pending' : 'smart-skipped') : localStatus(id)]] : []));
     stats.candidates=todo.length;
-    const decisions=new Map();
+    const decisions=new Map(), batchStatus=new Map();
     if (todo.length && (!verify || !primary)) { stats.skipped+=todo.length; status='local-only'; }
     else if (todo.length) {
       const batches=[];
@@ -589,17 +741,19 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
       let next=0;
       const verifyStart=Date.now();
       await Promise.all(Array.from({length:Math.min(concurrency,batches.length)},async()=>{
-        while (next<batches.length) {
+        while (next<batches.length && !expired()) {
           const i=next++, batch=batches[i];
-          let done=false, attempted=false;
-          for (let attempt=0;attempt<maxAttempts && attempt<2 && Date.now()+2000<deadline;attempt++) {
+          let done=false, attempted=0, interrupted=false;
+          for (let attempt=0;attempt<maxAttempts && attempt<2 && !expired() && Date.now()+2000<verifyDeadline;attempt++) {
             const model=attempt ? backup : primary;
             if (!model) break;
             if (attempt) { stats.rescue++; log(`[AI Name Guard] fallback | batch=${i+1} | model=${model}`); }
             stats.requests++;
-            attempted=true;
+            attempted++;
             try {
-              const reply=await verify({model,deadline,prompt:smartPrompt(batch,cues,cast,facts,targets)});
+              const prompt=smartPrompt(batch,cues,cast,facts,targets);
+              const reply=await untilCutoff(()=>verify({model,deadline:verifyDeadline,signal,prompt}));
+              if (expired() || reply?.status==='deadline') { interrupted=true; break; }
               const parsed=reply?.status==='ok' && readSmart(reply.text,batch,fullNames,byArabic,facts,echo);
               if (!parsed) continue;
               for (const {id,match} of parsed.decisions) {
@@ -611,36 +765,76 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
               done=true;
               log(`[AI Name Guard] batch=${i+1} ok | model=${model}`);
               break;
-            } catch { /* optional refinement: do not feed translation retries */ }
+            } catch {
+              if (expired()) { interrupted=true; break; }
+              // Optional refinement: do not feed translation retries.
+            }
           }
-          if (onCheckpoint) await checkpoint(batch.map(({id})=>{
+          // The initial checkpoint already saved pending rows. Do not
+          // queue a duplicate durable write when the cutoff cancels them.
+          const pending=!done && (interrupted || !attempted || expired() ||
+            (backup && maxAttempts>attempted && Date.now()+2000>=verifyDeadline));
+          if (onCheckpoint && !pending) await checkpoint(batch.map(({id})=>{
             const extra=decisions.get(id);
             const final=extra ? apply(rows[id].text,[...rows[id].local,...extra]) : output[id];
-            return [id,final,extra ? 'smart' : done ? localStatus(id) : attempted ? 'smart-failed' : 'smart-skipped'];
+            const state=extra ? 'smart' : done ? localStatus(id) : 'smart-failed';
+            batchStatus.set(id,state);
+            return [id,final,state];
           }));
           stats[done?'ok':'failed']++;
           if (!done) { stats.skipped+=batch.length; log(`[AI Name Guard] batch=${i+1} skipped | model=${primary}`); }
         }
       }));
+      stats.failed+=batches.length-next;
+      for (let i=next;i<batches.length;i++) stats.skipped+=batches[i].length;
       stats.verifyMs=Date.now()-verifyStart;
     }
+    clearTimeout(timer);
     for (const [id,extra] of decisions) {
       const row=rows[id];
       for (const m of extra) {
+        recordTrust(trusted,id,m.form,m.kind);
         addCount(m);
         if (!kinds.has(m.kind)) kinds.set(m.kind,new Set());
         kinds.get(m.kind).add(m.form.key);
       }
       output[id]=apply(row.text,[...row.local,...extra]);
     }
+    const supplementStart=Date.now(), supplements=[];
+    stats.supplementStartMs=supplementStart-start;
+    stats.supplementAdded=0; stats.supplementPerson=0; stats.supplementEntity=0;
+    if (trusted.size) for (const row of rows) {
+      if (Date.now()>=deadline) break;
+      if (!row || !targets[row.id]) continue;
+      const applied=[...row.local,...(decisions.get(row.id)||[])];
+      const extra=supplementRow(row,applied,trusted,facts,fullNames,byArabic,echo);
+      if (!extra.length || Date.now()>=deadline) continue;
+      output[row.id]=apply(row.text,[...applied,...extra]);
+      for (const match of extra) {
+        stats[!match.replace?'supplementAdded':match.kind==='person'?'supplementPerson':'supplementEntity']++;
+      }
+      supplements.push([row.id,output[row.id],batchStatus.get(row.id) ?? (row.unresolved?(verify && primary?'pending':'smart-skipped'):localStatus(row.id))]);
+    }
+    stats.supplementMs=Date.now()-supplementStart;
+    const saveStart=Date.now();
+    if (supplements.length) await checkpoint(supplements,false);
+    await Promise.all(writes);
+    stats.supplementSaveMs=supplements.length ? Date.now()-saveStart : 0;
     stats.people=kinds.get('person')?.size||0;
     stats.entities=kinds.get('entity')?.size||0;
     if (stats.failed) status='partial-guard';
   } catch { status='skipped'; }
-  log(`[AI Name Guard] ${status} | total=${stats.total} eligible=${stats.eligible} scanned=${stats.scanned} removed=${stats.removed} untranslated=${stats.untranslated} quoteSkipped=${stats.quoteSkipped} protectedSkipped=${stats.protectedSkipped} ineligible=${stats.ineligible} targets=${stats.targets} referenceOnly=${stats.referenceOnly} localMs=${stats.localMs} verifyMs=${stats.verifyMs} people=${stats.people} entities=${stats.entities} local=${stats.local} candidates=${stats.candidates} batches=${stats.batches} requests=${stats.requests} ok=${stats.ok} failed=${stats.failed} fallback=${stats.rescue} quotes=${stats.quotes} parens=${stats.parens} skipped=${stats.skipped} ambiguous=${stats.ambiguous} suspectedMissing=${stats.missing} ms=${Date.now()-start}`);
+  finally {
+    clearTimeout(timer);
+    verifyAbort.abort();
+    await Promise.all(writes);
+  }
+  stats.totalMs=Date.now()-start;
+  stats.overrunMs=Math.max(0,stats.totalMs-budgetMs);
+  log(`[AI Name Guard] ${status} | total=${stats.total} eligible=${stats.eligible} scanned=${stats.scanned} removed=${stats.removed} untranslated=${stats.untranslated} quoteSkipped=${stats.quoteSkipped} protectedSkipped=${stats.protectedSkipped} ineligible=${stats.ineligible} targets=${stats.targets} referenceOnly=${stats.referenceOnly} prepared=${stats.prepared} overlapMs=${stats.overlapMs} localMs=${stats.localMs} verifyMs=${stats.verifyMs} people=${stats.people} entities=${stats.entities} local=${stats.local} candidates=${stats.candidates} batches=${stats.batches} requests=${stats.requests} ok=${stats.ok} failed=${stats.failed} fallback=${stats.rescue} quotes=${stats.quotes} parens=${stats.parens} skipped=${stats.skipped} ambiguous=${stats.ambiguous} suspectedMissing=${stats.missing} supplementStartMs=${stats.supplementStartMs||0} supplementMs=${stats.supplementMs||0} supply=${stats.supplementAdded||0}/${stats.supplementPerson||0}/${stats.supplementEntity||0} supplementSaveMs=${stats.supplementSaveMs||0} overrunMs=${stats.overrunMs} ms=${stats.totalMs}`);
   return { texts:output, stats };
 }
-module.exports={runNameGuard};
+module.exports={runNameGuard,prepareNameGuard};
 
 // ai-guard-progress.js
 function initGuardProgress() {
