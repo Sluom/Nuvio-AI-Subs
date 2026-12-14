@@ -740,28 +740,69 @@ const SUBDL_JSON_TEXT = /^(?:error(?:code|name|category|message|description|reas
 const SUBDL_JSON_NESTED = /^(?:data|response|result|payload|body|problem|errors|meta)$/;
 const SUBDL_JSON_CODE = /^(?:[1-5]\d{2}|1\d{3})$/;
 
-function subdlSafeDiagnosticText(value, field) {
-  if (value.length > 384) return '[withheld]';
-  const text=value.normalize('NFKC')
+const SUBDL_PRIVATE_LABEL = /(?<![\p{L}\p{N}])(?:(?:x[ _-]*)?api[ _-]*keys?|(?:access|refresh|session|auth)[ _-]*(?:keys?|tokens?|id)|private[ _-]*keys?|consumer[ _-]*keys?|(?:access|secret)[ _-]*keys?|keys?|(?:users?|client|account)[ _-]*(?:name|id)|(?:set[ _-]*)?cookies?(?:[ _-]header)?|auth(?:entication)?[ _-]*keys?|(?:proxy[ _-]*)?authorization(?:[ _-]header)?|bearer|(?:[a-z]*tokens?)|(?:client[ _-]*)?secrets?|credentials?|passwords?|passphrases?|signatures?|e[ _-]*mail|request[ _-]*id|session|مفتاح الوصول|رمز الدخول|كلمة المرور)(?![\p{L}\p{N}])/giu;
+const SUBDL_DIAGNOSTIC_ENUM = /^(?:(?:invalid|missing|required|expired|revoked|disabled|blocked|rejected|incorrect|malformed)[_-](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie)|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie)[_-](?:invalid|missing|required|expired|revoked|disabled|blocked|rejected|incorrect|malformed))$/i;
+// Only a diagnostic predicate can survive after an ambiguous bare value.
+// The boundary excludes a trailing identifier or another opaque payload.
+const SUBDL_LABEL_PREDICATE = /\s+(?:(?:is|was|are|were)\s+(?:not\s+)?|(?:has|have)\s+been\s+)?(?:invalid|valid|required|missing|expired|revoked|disabled|blocked|rejected|incorrect|malformed|unsupported|not (?:provided|found|recognized|allowed|valid)|verification failed|validation failed|has expired|have expired|غير صالح|مفقود|مطلوب|منتهي)(?:\s+for (?:this|the) (?:request|download|endpoint))?\s*[.!?)\]]*\s*$/iu;
+const SUBDL_JSON_EXTRA = /^(?:provider|service|source|server|origin|endpoint|method|path|route|url|link|downloadurl|signedurl|documentation(?:url)?|docs(?:url)?|help(?:url)?|support(?:url|code)?|timestamp|date|version|requestid|rayid|traceid|reference(?:id)?|instance|zone|retry|retryin|retryseconds|limit|remaining|reset|footer|action|owneractionrequired|whatyoushoulddo|success|authenticated|account|userid|username|email|address|ip|ipaddress|clientip|remoteip|key|apikey|accesskey|token|accesstoken|refreshtoken|authorization|cookie|cookies|setcookie|sessionid|password|secret|signature|metadata|request|headers|context|info)$/;
+
+function subdlRedactDiagnosticLabels(text) {
+  let parts='', cursor=0;
+  const labels=[...text.matchAll(SUBDL_PRIVATE_LABEL)];
+  for (const match of labels) {
+    const start=match.index,end=start+match[0].length;
+    if (start<cursor) continue;
+    const tail=text.slice(end);
+    parts+=text.slice(cursor,end);
+    cursor=end;
+    const next=labels.find(label=>label.index>=end);
+    const between=next ? text.slice(end,next.index) : '';
+    // These are plain references to a credential class, not a shown value.
+    const predicate=tail.match(SUBDL_LABEL_PREDICATE);
+    if (/^\s*[.!?)\]]*\s*$/.test(tail) || predicate?.index===0 ||
+        next && /^\s+(?:and|or)\s+(?:(?:an?|the)\s+)?$/i.test(between)) continue;
+    const assignment=tail.match(/^\s*["']?\s*[:=]\s*/);
+    const after=assignment ? tail.slice(assignment[0].length) : tail.trimStart();
+    const quoted=after.match(/^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/);
+    if (quoted && (after.length===quoted[0].length || /^[\s.!?,;)\]]/.test(after.slice(quoted[0].length)))) {
+      const rest=after.slice(quoted[0].length);
+      // Withhold any unrecognized tail after the value (e.g. a second
+      // unlabelled cookie). Preserve a verified status phrase if possible.
+      parts+=(assignment ? ': ' : ' ')+'[redacted]';
+      const predicate=rest.match(SUBDL_LABEL_PREDICATE);
+      if (predicate) return parts+predicate[0];
+      return parts;
+    }
+    // Bare or malformed credentials may contain spaces and punctuation.
+    // Do not guess where an unquoted value ends.
+    return parts+(assignment ? ': ' : ' ')+'[redacted]'+(assignment ? '' : predicate?.[0] ?? '');
+  }
+  return parts+text.slice(cursor);
+}
+
+function subdlSafeDiagnosticText(value, field, withhold) {
+  if (value.length > 384) return withhold('oversize-text');
+  let text=value.normalize('NFKC')
     .replace(/(?:[a-z][a-z\d+.-]*:\/\/|www\.|\/\/)[^\s"'<>]+/gi,'[redacted]')
     .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[redacted]')
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[redacted]')
     .replace(/(?:[\da-f]{0,4}:){2,}[\da-f:.]*(?:%[\w.-]+)?/gi,'[redacted]');
-  if (/^\s*(?:basic|digest)\s+/i.test(text) || /[\p{Cf}\p{Cc}<>{}\\%/@=&+]/u.test(text.replace(/[\t\r\n]/g,'')) ||
-      /(?:\d{1,3}\.){1,3}\d{1,3}|\b0[xX][\da-f]+\b|(?:::|\b[\da-f]{1,4}:[\da-f:]{1,})/i.test(text) ||
-      /\b(?:https?|www|authorization|auth(?:entication)?[ _-]*key|cookies?|credentials?|api[ _-]*keys?|access[ _-]*keys?|session(?:[ _-]*(?:id|key))?|[a-z]*tokens?|passwords?|passphrases?|secrets?|bearer|signed[ _-]*(?:links?|urls?)|signatures?|e[ _-]*mail|user[ _-]*(?:name|id)|private[ _-]*keys?)\b|(?:كلمة المرور|رمز الدخول|مفتاح الوصول)/i.test(text) ||
-      /\d{5,}|[\p{L}\p{N}_-]{28,}|(?![0-9])\p{Nd}/u.test(text)) return '[withheld]';
+  if (/[\p{Cf}\p{Cc}]/u.test(text.replace(/[\t\r\n]/g,''))) return withhold('unsafe-control');
+  if (SUBDL_DIAGNOSTIC_ENUM.test(text.trim())) return text.trim();
+  text=subdlRedactDiagnosticLabels(text.replace(/^(\s*(?:basic|digest))\s+.+$/is,'$1 [redacted]'));
+  if (/[<>{}\\%/@=&+]/u.test(text) ||
+      /(?:\d{1,3}\.){1,3}\d{1,3}|\b0[xX][\da-f]+\b|(?:::|\b[\da-f]{1,4}:[\da-f:]{1,})/i.test(text)) return withhold('unsafe-syntax');
+  if (/\d{5,}|[\p{L}\p{N}_-]{28,}|(?![0-9])\p{Nd}/u.test(text)) return withhold('opaque-value');
   const clean=text.trim().replace(/\s+/g,' ');
   if (!clean || clean==='[redacted]') return clean;
   if (SUBDL_JSON_CODE.test(clean) && /code|status|error/.test(field)) return clean;
-  // Isolated strings may be credentials rather than natural language. Keep
-  // conventional diagnostic enums, not arbitrary identifiers.
   if (!/\s/.test(clean) &&
       !/^(?:error|forbidden|unauthorized|denied|blocked|failed|failure|invalid|expired|origin|cloudflare|worker|dns|tls|ssl|config|legal|rewrite|snippet|unsupported|false|true)$/i.test(clean) &&
-      !/^(?:[a-z]{2,12}[_-]){0,2}(?:access|denied|blocked|limit(?:ed)?|forbidden|invalid|timeout|restricted|disabled|failed|error|rejected|unavailable|expired)(?:[_-](?:denied|blocked|limit(?:ed)?|exceeded|disabled|error|timeout|failed|invalid|required|restricted))?$/i.test(clean)) return '[withheld]';
+      !/^(?:[a-z]{2,12}[_-]){0,2}(?:access|denied|blocked|limit(?:ed)?|forbidden|invalid|timeout|restricted|disabled|failed|error|rejected|unavailable|expired)(?:[_-](?:denied|blocked|limit(?:ed)?|exceeded|disabled|error|timeout|failed|invalid|required|restricted))?$/i.test(clean)) return withhold('unrecognized-identifier');
   if (clean.split(/[\s,;()[\]{}'":!?]+/).some(word=>
     /[a-z]\d|\d[a-z]/i.test(word) || /^[a-z\d]{13,}$/i.test(word) && /[A-Z].*[A-Z]/.test(word) ||
-    /[._-]{1,}/.test(word) && /\d/.test(word))) return '[withheld]';
+    /[._-]/.test(word) && /\d/.test(word))) return withhold('opaque-value');
   return clean.length>220 ? clean.slice(0,219)+'…' : clean;
 }
 
@@ -769,38 +810,53 @@ function subdlDiagnosticJson(raw, bodyState) {
   if (bodyState!=='scanned') return {bodyJsonState:bodyState};
   let parsed;
   try { parsed=JSON.parse(raw); } catch { return {bodyJsonState:'invalid-json'}; }
-  let nodes=36, chars=1400;
-  const show=(value, field, depth)=>{
+  let nodes=36, chars=1400, extraCount=16;
+  const withheld=[];
+  const show=(value, field, depth, path)=>{
     if (nodes--<=0 || depth>4) return '[truncated]';
+    const withhold=reason=>{
+      if (withheld.length<16) withheld.push({field:path,reason});
+      return '[withheld]';
+    };
     if (value===null || typeof value==='boolean') return value;
     if (typeof value==='number') {
       return Number.isInteger(value) && (SUBDL_JSON_CODE.test(String(value)) && /code|status|error/.test(field) ||
-        field==='retryafter' && value>=0 && value<=86400) ? value : '[withheld]';
+        field==='retryafter' && value>=0 && value<=86400) ? value : withhold('unrecognized-number');
     }
     if (typeof value==='string') {
-      if (!SUBDL_JSON_TEXT.test(field)) return '[withheld]';
-      const safe=subdlSafeDiagnosticText(value,field);
+      if (!SUBDL_JSON_TEXT.test(field)) return withhold('not-diagnostic-field');
+      const safe=subdlSafeDiagnosticText(value,field,withhold);
       chars-=safe.length;
       return chars>=0 ? safe : '[truncated]';
     }
     if (Array.isArray(value)) {
-      const items=value.slice(0,4).map(item=>show(item,field==='errors'?'error':field,depth+1));
+      const items=value.slice(0,4).map((item,i)=>show(item,field==='errors'?'error':field,depth+1,path+'['+i+']'));
       if (value.length>4) items.push('[truncated]');
       return items;
     }
-    const fields=Object.create(null);
+    const fields=Object.create(null), extras=Object.create(null);
     let hidden=0, shown=0;
     for (const key of Object.keys(value)) {
       const name=key.length<=36 ? key.toLowerCase().replace(/[ _-]/g,'') : '';
-      if (!(SUBDL_JSON_TEXT.test(name) || SUBDL_JSON_NESTED.test(name))) { hidden++; continue; }
+      if (!(SUBDL_JSON_TEXT.test(name) || SUBDL_JSON_NESTED.test(name))) {
+        hidden++;
+        // Only known field labels, never dynamic names or additional values.
+        if (extraCount>0 && SUBDL_JSON_EXTRA.test(name)) {
+          extras[key]=value[key]===null?'null':Array.isArray(value[key])?'array':typeof value[key];
+          extraCount--;
+        }
+        continue;
+      }
       if (nodes<=0 || shown>=12) { fields._truncated=true; break; }
       shown++;
-      fields[key]=show(value[key],name,depth+1);
+      fields[key]=show(value[key],name,depth+1,path?path+'.'+key:key);
     }
     if (hidden) fields._otherFields=hidden;
+    if (Object.keys(extras).length) fields._extraFields=extras;
     return fields;
   };
-  return {bodyJsonState:'parsed',bodyJson:show(parsed,'message',0)};
+  const bodyJson=show(parsed,'message',0,'$');
+  return {bodyJsonState:'parsed',bodyJson,...(withheld.length ? {bodyJsonWithheld:withheld} : {})};
 }
 
 function subdl403Log(response, ua) {
