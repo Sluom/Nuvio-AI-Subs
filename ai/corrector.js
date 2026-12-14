@@ -938,7 +938,7 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
 const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
 // Probes are process-local and never borrow correction credentials.
-const GEMINI_PROBE_TIMEOUT_MS = 2500;
+const GEMINI_PROBE_TIMEOUT_MS = 60000;
 const GEMINI_PROBE_OPEN_MS = 60000;
 const probeBusy = new Set(), probeDead = new Set(), probeCooldown = new Map();
 const probeOpen = new Map(), probePending = new Map();
