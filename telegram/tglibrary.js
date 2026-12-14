@@ -1012,7 +1012,8 @@ const external = (() => {
       if (g) { units.push({ ...cues[k], text: cues.slice(g[0], g[1] + 1).map(c => c.text).join('\\N') }); spans.push(g); k = g[1]; }
       else { units.push(cues[k]); spans.push([k, k]); }
     }
-    const output = await corrector.correctAllCues(units, keys, cfg.model, cache, { namesModel:cfg.namesModel, externalPins:pins });
+    const correctionOpts = { namesModel:cfg.namesModel, externalPins:pins, correctionKeyWork:{} };
+    const output = await corrector.correctAllCues(units, keys, cfg.model, cache, correctionOpts);
     if (output.missing) throw new Error('التصحيح بعده ناقص. أعد المحاولة حتى يكتمل');
     const texts = [], redo = [];
     spans.forEach(([a, b], u) => {
@@ -1023,7 +1024,7 @@ const external = (() => {
     });
     if (redo.length) {
       const lines = redo.flatMap(([a, b]) => cues.slice(a, b + 1));
-      const again = await corrector.correctAllCues(lines, keys, cfg.model, cache + '-lines', { namesModel:cfg.namesModel, externalPins:pins });
+      const again = await corrector.correctAllCues(lines, keys, cfg.model, cache + '-lines', correctionOpts);
       if (again.missing) throw new Error('التصحيح بعده ناقص. أعد المحاولة حتى يكتمل');
       let n = 0;
       for (const [a, b] of redo) for (let k = a; k <= b; k++) texts[k] = again.texts[n++];

@@ -742,6 +742,52 @@ function analyzeEllipsis(cues) {
   const reversed = total >= ELL_MIN_LINES && (countRev || pairsRev) && !(countOk || pairsOk);
   return { total, startN, endN, pairOk, pairRev, reversed };
 }
+// One lease per Gemini request in this correction, including name requests
+// and hedges. A losing hedge keeps its lease until the HTTP request settles.
+function createCorrectionKeyPool(keys) {
+  const leased = new Set(), waiters = new Set();
+  function release(key) {
+    leased.delete(key);
+    for (const wake of waiters) wake();
+  }
+  async function lease(signal) {
+    while (!signal?.aborted) {
+      let next = Infinity, live = false;
+      const ready = [], now = Date.now();
+      for (const key of keys) {
+        if (deadKeys.has(key)) continue;
+        live = true;
+        if (leased.has(key)) continue;
+        const until = keyCooldowns.get(key) || 0;
+        if (until <= now) ready.push(key);
+        else next = Math.min(next, until);
+      }
+      if (!live) return null;
+      if (ready.length) {
+        const key = await acquireKey(ready, 0);
+        if (!key || leased.has(key) || deadKeys.has(key) || (keyCooldowns.get(key) || 0) > Date.now()) continue;
+        if (signal?.aborted) return null;
+        leased.add(key);
+        return key;
+      }
+      await new Promise(resolve => {
+        let timer;
+        const wake = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', wake);
+          waiters.delete(wake);
+          resolve();
+        };
+        waiters.add(wake);
+        signal?.addEventListener('abort', wake, { once: true });
+        if (Number.isFinite(next)) timer = setTimeout(wake, Math.max(0, next - Date.now()));
+      });
+    }
+    return null;
+  }
+  return { lease, release };
+}
+
 async function correctChunkStrict(items, keysArray, modelName, ctx = null, hook = null) {
   const cleanModel = isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
@@ -801,17 +847,8 @@ ${JSON.stringify(items)}`;
   const attempts = hook?.attemptLimit ?? GEMINI_CORRECTION_ATTEMPTS;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (hook && hook.cancelled) return { status: 'cancelled', map: new Map() };
-    let activeKey = hook?.firstKey;
-    if (hook) hook.firstKey = null;
-    if (!activeKey || deadKeys.has(activeKey) || (keyCooldowns.get(activeKey) || 0) > Date.now()) {
-      const fallbackKeys = !aliveKeyCount(keysArray) ? hook?.fallbackKeys?.() : null;
-      activeKey = await acquireKey(fallbackKeys || keysArray);
-      if (!activeKey && !fallbackKeys && !aliveKeyCount(keysArray)) {
-        const alternate = hook?.fallbackKeys?.();
-        if (alternate) activeKey = await acquireKey(alternate);
-      }
-    }
-    if (!activeKey) return { status: 'no_keys', map: new Map() };
+    const activeKey = await hook.pool.lease(hook.signal);
+    if (!activeKey) return { status: hook.cancelled ? 'cancelled' : 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
     try {
@@ -854,8 +891,10 @@ ${JSON.stringify(items)}`;
       console.log(`[تبريد طارئ - مصحح] (${shortModel(cleanModel)}) ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       try { require('../telegram/tgnotify').notify.apiError(status, shortModel(cleanModel)); } catch (e) {}
       if (hook && hook.onFail) hook.onFail();
-      if (attempt + 1 < attempts) await delay(2000 + (Math.random() * 2000));
+    } finally {
+      hook.pool.release(activeKey);
     }
+    if (!hook.cancelled && attempt + 1 < attempts) await delay(2000 + (Math.random() * 2000));
   }
   return { status: 'api_exhausted', map: new Map() };
 }
@@ -898,23 +937,24 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
 }
 const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
-function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted = new Set(), firstKey = null, fallbackKeys = null) {
+function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
   const fbModel = fallbackModelOf(primaryModel);
   const ids = items.map(it => it.id);
   const isComplete = m => !!m && ids.every(id => m.get(id));
-  const priHook = { cancelled: false, fails: 0, onFail: null, attempted, firstKey, fallbackKeys };
-  const fbHook = { cancelled: false, attempted, fallbackKeys };
+  const primary = new AbortController(), fallback = new AbortController();
+  const priHook = { get cancelled() { return primary.signal.aborted; }, signal: primary.signal, fails: 0, onFail: null, attempted, pool };
+  const fbHook = { get cancelled() { return fallback.signal.aborted; }, signal: fallback.signal, attempted, pool };
   return new Promise(resolve => {
     let priMap = null, fbMap = null, fbStarted = false, settled = false;
     const finish = (map, winner) => {
       if (settled) return;
       settled = true;
       if (winner === 'fb') {
-        priHook.cancelled = true;
+        primary.abort();
         console.log(`\u200F[طلب احتياطي ✅] (${shortModel(fbModel)}) أنجز الدفعة (${items.length} سطر) قبل (${shortModel(primaryModel)}).`);
         notifyModel({ ...ntf, kind: 'fallback-won', model: shortModel(fbModel), other: shortModel(primaryModel) });
       } else if (winner === 'pri') {
-        fbHook.cancelled = true;
+        fallback.abort();
         if (fbStarted) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) فاز أولاً ⟵ ألغيت الاحتياطي.`);
       }
       resolve(map);
@@ -946,65 +986,23 @@ function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attem
 }
 // A long phase uses the same Gemini request parser, cooldowns and alternate
 // model. Corrections and follow-ups share slots; a line has one owner at a time.
-async function runLongCorrection(items, keysArray, model, hedge, { context, accept, attempted, notifyCtx }) {
+async function runLongCorrection(items, keysArray, model, hedge, { context, accept, attempted, notifyCtx, pool }) {
   model = normalizeGeminiModelId(model || 'gemini-3.1-flash-lite');
-  const live = [...new Set(keysArray)].filter(k => !deadKeys.has(k));
+  const live = keysArray.filter(k => !deadKeys.has(k));
   if (!items.length || !live.length) return;
-  const now = Date.now();
-  const ready = live.filter(k => (keyCooldowns.get(k) || 0) <= now);
-  const cooling = live.filter(k => !ready.includes(k))
-    .sort((a, b) => keyCooldowns.get(a) - keyCooldowns.get(b));
-  const anchor = ready.length ? await acquireKey(ready, 0) : null;
-  const offset = Math.max(0, ready.indexOf(anchor));
-  const keys = [...ready.slice(offset), ...ready.slice(0, offset), ...cooling];
-  const firstLimit = Math.min(CORRECTOR_LAUNCH_GROUP, keys.length);
-  const secondLimit = Math.min(CORRECTOR_MAX_WORKERS - firstLimit, keys.length - firstLimit);
-  const pools = secondLimit ? [keys.slice(0, firstLimit), keys.slice(firstLimit, firstLimit + secondLimit)] : [keys, []];
-  if (secondLimit) keys.slice(firstLimit + secondLimit).forEach((k, i) => pools[i % 2].push(k));
+  const firstLimit = Math.min(CORRECTOR_LAUNCH_GROUP, live.length);
+  const secondLimit = Math.min(CORRECTOR_MAX_WORKERS - firstLimit, live.length - firstLimit);
   const running = [0, 0], limits = [firstLimit, secondLimit];
   const started = [false, false];
-  const leases = new Set(), waiters = new Set();
   let secondOpen = !secondLimit;
-  const wakeKeys = () => { for (const wake of waiters) wake(); };
-  async function lease(pool) {
-    while (true) {
-      const candidates = (secondOpen ? keys : pool).filter(k => !deadKeys.has(k));
-      if (!candidates.length) return null;
-      const free = candidates.filter(k => !leases.has(k));
-      const now = Date.now();
-      const ready = free.filter(k => (keyCooldowns.get(k) || 0) <= now);
-      if (ready.length) {
-        const local = ready.filter(k => pool.includes(k));
-        const key = await acquireKey(local.length ? local : ready, 0);
-        if (!key || leases.has(key) || deadKeys.has(key) || (keyCooldowns.get(key) || 0) > Date.now()) continue;
-        leases.add(key);
-        return key;
-      }
-      const wait = Math.min(...free.map(k => (keyCooldowns.get(k) || 0) - now));
-      if (wait <= 0) continue;
-      await new Promise(resolve => {
-        let timer;
-        const wake = () => { clearTimeout(timer); waiters.delete(wake); resolve(); };
-        waiters.add(wake);
-        if (Number.isFinite(wait)) timer = setTimeout(wake, wait);
-      });
-    }
-  }
-  async function request(batch, pool) {
+  async function request(batch) {
     let activeModel = model, failures = 0;
     const ctx = context(batch);
     for (let attempt = 0; attempt < GEMINI_CORRECTION_ATTEMPTS; attempt++) {
-      const key = await lease(pool);
-      if (!key) return { status: 'no_keys' };
-      let reply;
-      try {
-        reply = await correctChunkStrict(batch, [key], activeModel, ctx, {
-          attempted, firstKey: key, attemptLimit: 1, onFail: () => { failures++; }
-        });
-      } finally {
-        leases.delete(key);
-        wakeKeys();
-      }
+      const before = failures;
+      const reply = await correctChunkStrict(batch, keysArray, activeModel, ctx, {
+        attempted, pool, attemptLimit: 1, onFail: () => { failures++; }
+      });
       if (reply.status !== 'api_exhausted') return { ...reply, model: activeModel };
       // The fast path used to race two models with identical IDs. On long
       // tracks transfer ownership after the same choke threshold, never race.
@@ -1013,7 +1011,7 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
         console.log(`[Corrector long] sequential fallback ${shortModel(model)} -> ${shortModel(activeModel)} | ${batch.length} lines`);
         notifyModel({ ...notifyCtx, kind: 'choke', model: shortModel(model), other: shortModel(activeModel), fails: HEDGE_AFTER_FAILS });
       }
-      if (attempt + 1 < GEMINI_CORRECTION_ATTEMPTS && !deadKeys.has(key)) await delay(2000 + Math.random() * 2000);
+      if (attempt + 1 < GEMINI_CORRECTION_ATTEMPTS && failures !== before) await delay(2000 + Math.random() * 2000);
     }
     return { status: 'api_exhausted' };
   }
@@ -1052,8 +1050,8 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
       else if (waiting.size) idleTimer = setTimeout(() => { flush('idle-timeout'); pump(); }, LONG_TRACK_MISSING_WAIT_MS);
       pump();
     };
-    async function run(batch, pool) {
-      const reply = await request(batch, pool);
+    async function run(batch) {
+      const reply = await request(batch);
       if (reply.status === 'no_keys' || reply.status === 'api_exhausted') {
         console.log(`[Corrector long] defer to rescue: ${reply.status} | ${batch.length} lines`);
         return;
@@ -1062,8 +1060,8 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
           (reply.status === 'ok' && !reply.map.size)) && batch.length > 1) {
         const mid = Math.ceil(batch.length / 2);
         console.log(`[Corrector long] split malformed reply | ${batch.length} lines`);
-        await run(batch.slice(0, mid), pool);
-        await run(batch.slice(mid), pool);
+        await run(batch.slice(0, mid));
+        await run(batch.slice(mid));
         return;
       }
       const pending = [];
@@ -1078,13 +1076,12 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
       if (pending.length) defer(pending);
     }
     function pump() {
-      if (!aliveKeyCount(keys)) {
+      if (!aliveKeyCount(keysArray)) {
         primaryLeft -= primary.length;
         primary.length = queued.length = 0;
         waiting.clear();
       }
       for (let wave = 0; wave < (secondOpen ? 2 : 1); wave++) {
-        if (!aliveKeyCount(pools[wave]) && !(secondOpen && aliveKeyCount(keys))) continue;
         while (running[wave] < limits[wave] && (queued.length || primary.length)) {
           const isPrimary = !queued.length;
           const job = isPrimary ? { batch: primary.shift() } : queued.shift();
@@ -1095,7 +1092,7 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
             console.log(`[Corrector long] wave ${wave + 1}/${secondLimit ? 2 : 1} | up to ${limits[wave]} workers | ${LONG_TRACK_CHUNK} lines per base batch`);
           }
           running[wave]++;
-          void run(batch, pools[wave]).catch(e => {
+          void run(batch).catch(e => {
             console.log(`[مصحح] خطأ بمهمة (${shortModel(model)}): ${e && e.message}`);
           }).finally(() => {
             running[wave]--;
@@ -1111,7 +1108,6 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
     }
     if (secondLimit) waveTimer = setTimeout(() => {
       secondOpen = true;
-      wakeKeys();
       pump();
     }, LONG_TRACK_LAUNCH_DELAY_MS);
     pump();
@@ -1129,6 +1125,7 @@ const plainForBook = texts => texts
 const araHydratedGeneration = new WeakMap();
 async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const tStart = Date.now();
+  keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(Boolean))];
   const originalCues = cues;
   const oldFile = isVisualOrderFile(cues);
   const ell = analyzeEllipsis(cues);
@@ -1230,8 +1227,29 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
 
   if (fromCache > 0) console.log(`\u200F[كاش الأسطر] ${fromCache} جاهز ⟵ أصحح الباقي (${toDo.length})`);
   
+  // The caller owns this state for the whole track, including outer retries.
+  // Standalone corrections still get an isolated pool.
+  const pool = opts.correctionKeyWork
+    ? (opts.correctionKeyWork.pool ??= createCorrectionKeyPool(keysArray))
+    : createCorrectionKeyPool(keysArray);
   const namesDeps = {
-    axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
+    // Only ARA's parallel name requests share this lease pool. Let their
+    // existing catch handlers record auth/cooldown before waking other workers.
+    axios: {
+      post(url, body, config) {
+        const key = config.headers['x-goog-api-key'];
+        return new Promise((resolve, reject) => {
+          Promise.resolve().then(() => axios.post(url, body, config)).then(result => {
+            pool.release(key);
+            resolve(result);
+          }, error => {
+            reject(error);
+            queueMicrotask(() => pool.release(key));
+          });
+        });
+      }
+    },
+    delay, acquireKey: () => pool.lease(), deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent,
     ...(isMistralModel(namesModel) ? {
@@ -1284,20 +1302,10 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     const chunkSize = modelChunk(activeModel);
     for (let i = 0; i < itemsToRun.length; i += chunkSize) chunks.push(itemsToRun.slice(i, i + chunkSize));
     const mistral = isMistralModel(activeModel);
-    const geminiKeys = mistral ? [] : [...new Set(keysArray)].filter(k => !deadKeys.has(k));
-    const currentWorkers = Math.min(mistral ? modelKeyCount(keysArray, activeModel) : geminiKeys.length, modelWorkers(activeModel), chunks.length);
-    let wavesReleased = false;
-    const fallbackKeys = () => wavesReleased && aliveKeyCount(keysArray) ? keysArray : null;
-    async function batchWorker(workerKeys = keysArray, firstKey = null) {
-      while (chunks.length > 0) {
-        if (!modelKeyCount(workerKeys, activeModel)) {
-          if (mistral || !fallbackKeys()) return;
-          workerKeys = keysArray;
-        }
+    const currentWorkers = Math.min(modelKeyCount(keysArray, activeModel), modelWorkers(activeModel), chunks.length);
+    async function batchWorker() {
+      while (chunks.length > 0 && modelKeyCount(keysArray, activeModel)) {
         const chunk = chunks.shift();
-        if (!chunk) break;
-        const launchKey = firstKey;
-        firstKey = null;
         try {
           const ctx0 = buildChunkContext(cues, chunk);
           const ctx = { before: prepareCorrectionContext(ctx0.before), after: prepareCorrectionContext(ctx0.after) };
@@ -1309,8 +1317,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
             }
           } };
           const map = hedge && !isMistralModel(activeModel)
-            ? await hedgedCorrectItems(chunk, workerKeys, activeModel, ctx, opts.notifyCtx, attemptedModels, launchKey, fallbackKeys)
-            : await correctItemsWithRecovery(chunk, workerKeys, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, firstKey: launchKey, fallbackKeys });
+            ? await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels, pool)
+            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, pool });
           for (const it of chunk) {
             const text = map.get(it.id);
             if (text && results[it.id] == null) {
@@ -1329,38 +1337,23 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       await Promise.all(Array.from({ length: currentWorkers }, () => batchWorker()));
       return;
     }
-    const now = Date.now();
-    const ready = geminiKeys.filter(k => (keyCooldowns.get(k) || 0) <= now);
-    const cooling = geminiKeys.filter(k => (keyCooldowns.get(k) || 0) > now)
-      .sort((a, b) => (keyCooldowns.get(a) || 0) - (keyCooldowns.get(b) || 0));
-    const anchor = ready.length ? await acquireKey(ready, 0) : null;
-    const offset = Math.max(0, ready.indexOf(anchor));
-    const ordered = [...ready.slice(offset), ...ready.slice(0, offset), ...cooling];
     const firstCount = Math.min(CORRECTOR_LAUNCH_GROUP, currentWorkers);
     const secondCount = currentWorkers - firstCount;
-    const firstPool = secondCount ? ordered.slice(0, firstCount) : ordered;
-    const secondPool = secondCount ? ordered.slice(firstCount, currentWorkers) : [];
-    if (secondCount) ordered.slice(currentWorkers).forEach((key, i) => (i % 2 === 0 ? firstPool : secondPool).push(key));
-    const startWave = (pool, count, wave) => {
-      const live = pool.filter(k => !deadKeys.has(k));
-      const available = live.filter(k => (keyCooldowns.get(k) || 0) <= Date.now());
-      const launchKeys = [...available, ...live.filter(k => !available.includes(k))]
-        .slice(0, Math.min(count, chunks.length));
-      if (!launchKeys.length) return Promise.resolve();
-      console.log(`[Corrector wave ${wave}/${secondCount ? 2 : 1}] (${shortModel(activeModel)}) ${launchKeys.length} workers | ${chunkSize} lines per batch`);
-      return Promise.all(launchKeys.map(key => batchWorker(pool, key)));
+    const startWave = (count, wave) => {
+      const workerSlots = Math.min(count, aliveKeyCount(keysArray), chunks.length);
+      if (!workerSlots) return Promise.resolve();
+      console.log(`[Corrector wave ${wave}/${secondCount ? 2 : 1}] (${shortModel(activeModel)}) ${workerSlots} workers | ${chunkSize} lines per batch`);
+      return Promise.all(Array.from({ length: workerSlots }, () => batchWorker()));
     };
     if (!secondCount) {
-      wavesReleased = true;
-      await startWave(firstPool, firstCount, 1);
+      await startWave(firstCount, 1);
     } else {
-      const firstWork = startWave(firstPool, firstCount, 1);
+      const firstWork = startWave(firstCount, 1);
       let timer;
       const scheduled = new Promise(resolve => { timer = setTimeout(resolve, CORRECTOR_LAUNCH_DELAY_MS); });
       try {
         await Promise.race([scheduled, firstWork.then(() => chunks.length ? scheduled : undefined)]);
-        const secondWork = chunks.length ? startWave(secondPool, secondCount, 2) : Promise.resolve();
-        wavesReleased = true;
+        const secondWork = startWave(secondCount, 2);
         await Promise.all([firstWork, secondWork]);
       } finally {
         clearTimeout(timer);
@@ -1374,7 +1367,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   
   const runCorrection = (items, activeModel, hedge = false) => long
     ? runLongCorrection(items, keysArray, activeModel, hedge, {
-      attempted: attemptedModels, notifyCtx: opts.notifyCtx,
+      attempted: attemptedModels, notifyCtx: opts.notifyCtx, pool,
       context: batch => {
         const ctx = buildChunkContext(cues, batch);
         return { before: prepareCorrectionContext(ctx.before), after: prepareCorrectionContext(ctx.after) };
@@ -1606,7 +1599,7 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
     if (work) { work.source = originalText; work.plan = reading; }
   } catch { /* Timing optimization must not interfere with correction. */ }
   console.log(startLineOf('SRT', extraKeys, cues, keysArray, modelName));
-  const { texts: finalCorrections, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
+  const { texts: finalCorrections, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, correctionKeyWork: extraKeys.correctionKeyWork, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
   let srtOutput = '';
   let counter = 1;
   const readingIds = reading ? [] : null;
@@ -1813,7 +1806,7 @@ async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, ta
   const cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
   if (!cues.length) return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.`, missing: 0, total: 0, failed: true };
   console.log(startLineOf('ASS', extraKeys, cues, keysArray, modelName) + (isRealAss ? '' : ' | المصدر SRT (حوّلته لـ ASS)'));
-  const { texts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
+  const { texts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, correctionKeyWork: extraKeys.correctionKeyWork, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
   if (isRealAss) {
     return { content: rebuildAss(parsed, texts, localCues) + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
   }

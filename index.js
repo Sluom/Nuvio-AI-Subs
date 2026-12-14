@@ -419,7 +419,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     const queued = globalTranslationQueue.add(async () => {
         const t0 = Date.now();
         let curUrl = targetUrl;
-        let curExtra = { ...(extraKeys || {}), ...(araWrites ? { araWrites } : {}), ...(label === 'ARA-SRT' ? { readingWork: {} } : {}) };
+        let curExtra = { ...(extraKeys || {}), ...(araWrites ? { araWrites } : {}), ...(label === 'ARA-SRT' ? { readingWork: {} } : {}), ...(healKind ? { correctionKeyWork: {} } : {}) };
         let lastR = null;
         const roundPlan = healKind ? correctorRoundPlan(userKeys, userModel) : Array.from({ length: MAX_BACKGROUND_ROUNDS }, (_, i) => ({ model: geminiModelFor(userModel), phase: 'primary', round: i + 1 }));
         let activeModel = roundPlan[0].model;
