@@ -841,6 +841,7 @@ const external = (() => {
   const iconv = require('iconv-lite');
   const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames, markSplitNames, restoreWholeVoice, isolateNamePrefixes, restoreNestedVoice } = require('../ai/name-book');
   const corrector = require('../ai/corrector');
+  const readingTiming = require('../ai/reading-timing');
   const { shared } = require('../ai/ai');
   const settings = require('../core/core').settings;
   const LIMIT = 2 * 1024 * 1024;
@@ -946,8 +947,12 @@ const external = (() => {
     };
   }
 
-  async function processSub(parsed, mode, cfg, target, signature, pins) {
+  async function processSub(parsed, mode, cfg, target, signature, pins, readingRecord) {
     if (mode === 'raw') return parsed.text;
+    let reading;
+    if (mode === 'correct' && parsed.ext === 'srt') {
+      try { reading = await readingTiming.planReadingAsync(parsed.text); } catch { /* Use ordinary correction. */ }
+    }
     let cues = parsed.cues;
     if (mode === 'marks') {
       let book = makeBook(new Map());
@@ -1023,7 +1028,14 @@ const external = (() => {
       let n = 0;
       for (const [a, b] of redo) for (let k = a; k <= b; k++) texts[k] = again.texts[n++];
     }
-    return parsed.render(texts);
+    const rendered = parsed.render(texts);
+    if (!reading) return rendered;
+    try {
+      const result = readingTiming.applyReading(rendered, reading);
+      if (readingRecord && result.readingTiming) readingRecord.readingTiming = result.readingTiming;
+      readingTiming.logReading(result.stats);
+      return result.content;
+    } catch { return rendered; }
   }
 
   let H;
@@ -1141,8 +1153,9 @@ const external = (() => {
     const parsed = parse(await lib.original(d.source),d.source.name);
     if (parsed.ext==='txt' && d.target) throw new Error('النص بدون توقيت. اختَر معالجة كملف فقط');
     await say(chat,'⏳ جاري تجهيز '+d.name);
-    const content = await processSub(parsed,mode,{ ...cfg,model,translationModel,namesModel:corrector.geminiModelFor(model) },contextTarget,signature,pins);
-    const value = { content,ext:parsed.ext,ai:mode==='translate',lang:mode==='raw' && d.lang!=='ara' ? 'und':'ara' };
+    const readingRecord = {};
+    const content = await processSub(parsed,mode,{ ...cfg,model,translationModel,namesModel:corrector.geminiModelFor(model) },contextTarget,signature,pins,readingRecord);
+    const value = { content,...readingRecord,ext:parsed.ext,ai:mode==='translate',lang:mode==='raw' && d.lang!=='ara' ? 'und':'ara' };
     const id = await lib.save({...d,signature},value,prior);
     await update(d,{ completed:id });
     if (!d.target) {

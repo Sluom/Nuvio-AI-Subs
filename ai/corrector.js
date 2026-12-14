@@ -6,6 +6,7 @@ const {
   extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
 } = require('./ai').shared;
 const db = require('../core/core').database;
+const readingTiming = require('./reading-timing');
 const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-support').araClear;
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
@@ -1598,10 +1599,17 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
   }
   const cues = extractCuesUniversal(originalText, true);
   if (!cues.length) return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n", missing: 0, total: 0, failed: true };
+  let reading;
+  const work = extraKeys.readingWork;
+  try {
+    reading = work?.source === originalText ? work.plan : await readingTiming.streamPlan(originalText, cues);
+    if (work) { work.source = originalText; work.plan = reading; }
+  } catch { /* Timing optimization must not interfere with correction. */ }
   console.log(startLineOf('SRT', extraKeys, cues, keysArray, modelName));
   const { texts: finalCorrections, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
   let srtOutput = '';
   let counter = 1;
+  const readingIds = reading ? [] : null;
   cues.forEach((c, idx) => {
     if (DRAWING_RE.test(c.text)) return;
     let text = String(finalCorrections[idx] || '').replace(/\\+[nN]/g, '\n');
@@ -1614,9 +1622,17 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
     if (eTime.split(',')[1].length === 2) eTime += '0';
     if (local && c.srtTiming) [sTime, eTime] = c.srtTiming;
     srtOutput += `${counter}\n${sTime} --> ${eTime}\n${local ? text : text.trim()}\n\n`;
+    if (readingIds) readingIds.push(reading.ids[idx]);
     counter++;
   });
-  return { content: srtOutput, missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
+  let optimized = { content: srtOutput };
+  if (reading) {
+    try {
+      optimized = readingTiming.applyReading(srtOutput, reading.plan, readingIds);
+      readingTiming.logReading(optimized.stats);
+    } catch { /* Keep the normal rebuild if verification cannot complete. */ }
+  }
+  return { content: optimized.content, ...(optimized.readingTiming ? { readingTiming: optimized.readingTiming } : {}), missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
 const ASS_DLG_RE = /^(Dialogue:\s*[^,]*,[^,]*,[^,]*,(?:[^,]*,){6})(.*)$/i;
 const ASS_RTL_MARKS = true;

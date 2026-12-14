@@ -419,7 +419,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     const queued = globalTranslationQueue.add(async () => {
         const t0 = Date.now();
         let curUrl = targetUrl;
-        let curExtra = { ...(extraKeys || {}), ...(araWrites ? { araWrites } : {}) };
+        let curExtra = { ...(extraKeys || {}), ...(araWrites ? { araWrites } : {}), ...(label === 'ARA-SRT' ? { readingWork: {} } : {}) };
         let lastR = null;
         const roundPlan = healKind ? correctorRoundPlan(userKeys, userModel) : Array.from({ length: MAX_BACKGROUND_ROUNDS }, (_, i) => ({ model: geminiModelFor(userModel), phase: 'primary', round: i + 1 }));
         let activeModel = roundPlan[0].model;
@@ -529,7 +529,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         aiLive.set(cacheKey, aiDoc);
                         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
                     }
-                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null } } : {}) });
+                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null } } : {}) });
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
