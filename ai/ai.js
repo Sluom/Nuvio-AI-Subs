@@ -1162,7 +1162,7 @@ async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcL
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
   if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
-  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, targetId ? {targetId} : undefined);
+  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, targetId ? {targetId, language:srcLang} : undefined);
   const buffer = unpackSubtitle(payload, epInfo);
   const text = (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   subTextCache.set(memKey, { time: Date.now(), text });

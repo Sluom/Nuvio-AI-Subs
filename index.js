@@ -200,7 +200,8 @@ function aiSlotKey(id, ext, config) {
 const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
     async validate(item, { subsourceKey, targetId, label, fresh }) {
-        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh);
+        noteSubdlDownloadTarget(item.url, targetId, isEng(item) ? 'en' : srcOf(item));
+        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh, targetId);
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
         return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
     }
@@ -374,12 +375,19 @@ function aiTrackMeta(item) {
     return { site: d._site || d._source || '', name: d.name || '', pinLang: d.lang || '' };
 }
 
+function noteSubdlDownloadTarget(url, targetId, language) {
+    if (process.env.SUBDL_V2_API_KEY && /^https:\/\/dl\.subdl\.com\//i.test(url || '')) {
+        require('./sources/subdl-rescue').rememberTarget(url, targetId, language);
+    }
+}
+
 function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false, batchEpisode = null }) {
     const requestedKey = cacheKey;
     const aiTask = extraKeys?.aiTask;
     if (aiTask && !aiGate.begin(aiTask)) return;
     const isAra = !!HEAL_KINDS[label] && araClear.validId(targetId);
     if (isAra && !araClear.begin(targetId)) return;
+    if (isAra) noteSubdlDownloadTarget(targetUrl, targetId, 'ar');
     const araWrites = isAra ? new Set() : null;
     const araState = isAra && extraKeys.araGeneration ? { araGeneration: extraKeys.araGeneration } : {};
     let aiDoc = aiTask && { ...aiTask, requestedKey };
@@ -458,6 +466,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     if (alt) {
                         healed = true;
                         curUrl = alt.url;
+                        noteSubdlDownloadTarget(curUrl, targetId, 'ar');
                         curExtra = { ...curExtra, preloadedText: alt.text };
                         r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round, namesModel: step.namesModel });
                     }
@@ -1272,6 +1281,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
                 if (done && done.content) continue;
                 const had = await db.loadDoc('rawsrt', rawKey);
                 if (had && had.text) continue;
+                noteSubdlDownloadTarget(item.url, targetId, 'ar');
                 const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo);
                 if (!text || !String(text).trim()) continue;
                 if (isAss && !/Dialogue:/i.test(String(text))) {
@@ -2109,6 +2119,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     try {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
+        noteSubdlDownloadTarget(targetUrl, targetId, 'ar');
         const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
         const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
