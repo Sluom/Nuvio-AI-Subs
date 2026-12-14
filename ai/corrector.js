@@ -937,6 +937,99 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
 }
 const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
+// Probes are process-local and never borrow correction credentials.
+const GEMINI_PROBE_TIMEOUT_MS = 2500;
+const GEMINI_PROBE_OPEN_MS = 60000;
+const probeBusy = new Set(), probeDead = new Set(), probeCooldown = new Map();
+const probeOpen = new Map(), probePending = new Map();
+const configuredProbeKeys = () => [...new Set(String(process.env.GEMINI_PROBE_KEYS || '').split(',').map(k => k.trim()).filter(Boolean))];
+async function runModelProbe(model, key) {
+  let result = 'inconclusive';
+  const signal = AbortSignal.timeout(GEMINI_PROBE_TIMEOUT_MS);
+  try {
+    const reply = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${encodeURIComponent(model)}:generateContent`, {
+      contents: [{ parts: [{ text: 'Reply with OK.' }] }],
+      generationConfig: { maxOutputTokens: 16 }
+    }, {
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
+      timeout: GEMINI_PROBE_TIMEOUT_MS, signal, httpAgent, httpsAgent, maxRedirects: 0, maxContentLength: 16384
+    });
+    if (reply.data?.candidates?.length) result = 'ready';
+  } catch (e) {
+    const status = e?.response?.status;
+    if (status === 503 && e.response?.data?.error?.status === 'UNAVAILABLE') result = 'unavailable';
+    else if (isGeminiAuthFailure(e)) { probeDead.add(key); result = 'auth'; }
+    else if (status === 429) {
+      // Quota feedback cools only this probe credential, never the model.
+      probeCooldown.set(key, Date.now() + Math.max(cooldownForStatus(429), retryAfterMs(e.response?.headers) || 0));
+      result = 'rate-limited';
+    }
+    else if (signal.aborted || e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT') result = 'timeout';
+    else result = status ? 'http-error' : 'network';
+  } finally {
+    // Do not log an entire short or malformed credential.
+    console.log(`[ARA probe] ${model} key=${key.length > 4 && /^[\w-]{4}$/.test(key.slice(-4)) ? '...' + key.slice(-4) : '[hidden]'} result=${result}`);
+  }
+  return result;
+}
+async function selectProbedModel(configured, keys, notifyCtx) {
+  const model = normalizeGeminiModelId(configured || 'gemini-3.1-flash-lite');
+  const alternative = fallbackModelOf(model);
+  const route = () => {
+    // A known-open alternative is not a second redirect. Fail open.
+    if ((probeOpen.get(alternative) || 0) > Date.now()) {
+      console.log(`[ARA probe] both models open; keep ${model} and use normal recovery`);
+      return configured;
+    }
+    return alternative;
+  };
+  if (keys.length !== 2 || !/^gemini(?:-[a-z0-9._-]+)?$/i.test(model)) return configured;
+  const until = probeOpen.get(model) || 0;
+  const now = Date.now();
+  if (until > now) {
+    const chosen = route();
+    console.log(`[ARA probe] ${model} remaining=${until - now}ms selected=${chosen}`);
+    return chosen;
+  }
+  if (probePending.has(model)) return probePending.get(model);
+  if (keys.some(k => probeBusy.has(k) || probeDead.has(k) || (probeCooldown.get(k) || 0) > now)) return configured;
+
+  keys.forEach(k => probeBusy.add(k));
+  let decide;
+  const decision = new Promise(resolve => { decide = resolve; });
+  probePending.set(model, decision);
+  console.log(`[ARA probe] ${until ? 'recheck' : 'start'} ${model}`);
+  let ready = false;
+  let remaining = keys.length, unavailable = 0;
+  for (const key of keys) {
+    void runModelProbe(model, key).then(result => {
+      probeBusy.delete(key);
+      if (result === 'ready' && !ready) {
+        ready = true;
+        probeOpen.delete(model);
+        console.log(`[ARA probe] ${until ? 'restored' : 'ready'} ${model}`);
+        decide(configured);
+      }
+      if (result === 'unavailable') unavailable++;
+      if (--remaining !== 0) return;
+      probePending.delete(model);
+      if (ready) return;
+      if (unavailable !== keys.length) {
+        console.log(`[ARA probe] inconclusive ${model}; normal correction`);
+        decide(configured);
+        return;
+      }
+      const reopenAt = Date.now() + GEMINI_PROBE_OPEN_MS;
+      probeOpen.set(model, reopenAt);
+      keys.forEach(k => probeCooldown.set(k, reopenAt));
+      const chosen = route();
+      console.log(`[ARA probe] unavailable ${model} selected=${chosen} open=${GEMINI_PROBE_OPEN_MS}ms`);
+      if (chosen !== configured) notifyModel({ ...notifyCtx, kind: 'provider-rescue', model: shortModel(model), other: shortModel(chosen) });
+      decide(chosen);
+    });
+  }
+  return decision;
+}
 function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
   const fbModel = fallbackModelOf(primaryModel);
   const ids = items.map(it => it.id);
@@ -1125,7 +1218,8 @@ const plainForBook = texts => texts
 const araHydratedGeneration = new WeakMap();
 async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const tStart = Date.now();
-  keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(Boolean))];
+  const probeKeys = configuredProbeKeys();
+  keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(key => key && !probeKeys.includes(key)))];
   const originalCues = cues;
   const oldFile = isVisualOrderFile(cues);
   const ell = analyzeEllipsis(cues);
@@ -1134,7 +1228,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     if (oldFile) console.log('\u200F[مصحح 🔃] ملف معكوس: أقلب مكان الثلاث نقاط (...)');
     cues = cues.map(c => ({ ...c, text: flipEllipsisText(c.text) }));
   }
-  const namesModel = opts.namesModel || modelName;
+  let namesModel = opts.namesModel || modelName;
   const cacheVersion = 'ARB2';
   const seriesTid = String(cacheKey).split('|')[0];
   const sourceUrl = String(cacheKey).slice(seriesTid.length + 1);
@@ -1218,6 +1312,17 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   if (localWrites.length) {
     saveTrackMap('line', lineCacheKey, localWrites);
     console.log(`[المصحح] استكمال محلي لأسطر الترقيم فقط: ${localWrites.length} | الأسطر: ${localWrites.map(([i]) => i + 1).join('، ')}`);
+  }
+
+  const work = opts.correctionKeyWork;
+  const canProbe = toDo.length && probeKeys.length === 2 && !isMistralModel(modelName) && aliveKeyCount(keysArray);
+  if (canProbe || work?.probeChoices?.has(modelName)) {
+    const configured = modelName;
+    const choices = work && (work.probeChoices ??= new Map());
+    const choice = choices?.get(configured) ?? selectProbedModel(configured, probeKeys, opts.notifyCtx);
+    if (choices) choices.set(configured, choice);
+    modelName = await choice;
+    if (modelName !== configured && normalizeGeminiModelId(namesModel) === normalizeGeminiModelId(configured)) namesModel = modelName;
   }
 
   const long = toDo.length > LONG_TRACK_THRESHOLD &&
