@@ -2,6 +2,66 @@
 
 // The regular V1 search and download paths never call V2. Remember only
 // provider metadata, in memory, so old stored links need no schema change.
+const { AsyncLocalStorage } = require('node:async_hooks');
+const fetchLogs = new AsyncLocalStorage();
+
+function flushFetch(scope) {
+  if (!scope.closed || scope.pending || scope.flushed) return;
+  scope.flushed = true;
+  let recovered = 0;
+  for (const reason of scope.archives.values()) {
+    if (reason) console.log('[SubDL V2 rescue] failed reason=' + reason);
+    else recovered++;
+  }
+  if (recovered) console.log('[SubDL V2 rescue] success recovered=' + recovered);
+  scope.archives.clear();
+}
+
+// Observe only; never wait on late downloads just to print a summary.
+function withFetchLog(run) {
+  const parent = fetchLogs.getStore();
+  if (parent && !parent.flushed) return run();
+  const scope = { archives: new Map(), pending: 0, closed: false, flushed: false };
+  return fetchLogs.run(scope, () => {
+    const close = () => { scope.closed = true; flushFetch(scope); };
+    try {
+      const task = run();
+      void task.then(close, close);
+      return task;
+    } catch (error) {
+      close();
+      throw error;
+    }
+  });
+}
+
+function trackFetch(run) {
+  return withFetchLog(() => {
+    const scope = fetchLogs.getStore();
+    scope.pending++;
+    const settle = () => { scope.pending--; flushFetch(scope); };
+    try {
+      const task = run();
+      void task.then(settle, settle);
+      return task;
+    } catch (error) {
+      settle();
+      throw error;
+    }
+  });
+}
+
+function recordRescue(url, reason) {
+  const scope = fetchLogs.getStore();
+  if (!scope || scope.flushed) {
+    console.log('[SubDL V2 rescue] ' + (reason ? 'failed reason=' + reason : 'success recovered=1'));
+    return;
+  }
+  const archive = archiveUrl(url) || url;
+  // A confirmed recovery supersedes any failed repeat of the same archive.
+  if (scope.archives.get(archive) !== null) scope.archives.set(archive, reason);
+}
+
 const API = 'https://api.subdl.com';
 const DOWNLOAD = 'https://dl.subdl.com';
 const MAX_HINTS = 4096;
@@ -200,38 +260,33 @@ function quotaError(error) {
 }
 
 async function attempt(url, key, context, transport, validate, maxBytes) {
-  const log = (result, reason, detail) => {
-    const left = remaining(Date.now());
-    console.log('[SubDL V2 rescue] ' + result + ' reason=' + reason + (detail ? ' detail=' + detail : '') + (left === null ? '' : ' remaining_estimate=' + left));
-  };
   const now = Date.now();
-  if (remaining(now) === 0) { log('skipped', 'daily_quota'); return null; }
-  if (cooldown > now) { log('skipped', 'v2_cooldown'); return null; }
+  if (remaining(now) === 0) { return { reason: 'daily_quota' }; }
+  if (cooldown > now) { return { reason: 'v2_cooldown' }; }
   const signal = AbortSignal.timeout(10000);
   const get = (path, limit) => transport(API + path, { Authorization: 'Bearer ' + key }, 4000, limit, false, signal);
   let stage = 'resolve';
   try {
-    const { id, detail } = await resolveId(url, context, get);
-    if (!id) { log('skipped', 'identity_unverified', detail); return null; }
+    const { id } = await resolveId(url, context, get);
+    if (!id) { return { reason: 'identity_unverified' }; }
     stage = 'allowance';
     const state = await allowance(get);
-    if (!state) { cooldown = Date.now() + 30000; log('skipped', 'quota_unverified'); return null; }
-    if (state.reset <= Date.now() || signal.aborted) { log('skipped', 'allowance_stale'); return null; }
+    if (!state) { cooldown = Date.now() + 30000; return { reason: 'quota_unverified' }; }
+    if (state.reset <= Date.now() || signal.aborted) { return { reason: 'allowance_stale' }; }
     // Reserve synchronously, across different subtitles too. Never refund
     // a failed request blindly; the provider may already have counted it.
-    if (state.remaining <= 0) { log('skipped', 'daily_quota'); return null; }
+    if (state.remaining <= 0) { return { reason: 'daily_quota' }; }
     state.remaining--;
     stage = 'download';
     const bytes = await get('/api/v2/subtitles/' + encodeURIComponent(id) + '/download?format=zip', maxBytes);
     stage = 'validate';
-    if (!validate(bytes)) { log('failed', 'invalid_archive'); return null; }
-    log('success', 'validated_zip');
-    return bytes;
+    if (!validate(bytes)) { return { reason: 'invalid_archive' }; }
+    return { bytes };
   } catch (error) {
     const status = error?.response?.status;
     if (stage === 'download' && (status === 429 || status === 403) && quotaError(error)) {
       quota = { remaining: 0, reset: quota?.reset > Date.now() ? quota.reset : utcReset(Date.now()) };
-      log('failed', 'daily_quota'); return null;
+      return { reason: 'daily_quota' };
     }
     if (status === 429) {
       const retry = error.response.headers?.['retry-after'];
@@ -240,22 +295,23 @@ async function attempt(url, key, context, transport, validate, maxBytes) {
         Date.now() + (delay ?? 30) * 1000;
       cooldown = Math.max(Date.now() + 1000, Number.isFinite(when) ? Math.min(when, utcReset(Date.now())) : Date.now() + 30000);
     } else if (stage === 'allowance') cooldown = Date.now() + 30000;
-    log('failed', stage + (Number.isInteger(status) && status >= 400 && status <= 599 ? '_http_' + status : '_unavailable'));
-    return null;
+    return { reason: stage + (Number.isInteger(status) && status >= 400 && status <= 599 ? '_http_' + status : '_unavailable') };
   }
 }
 
 async function rescue(value, key, context, transport, validate, maxBytes) {
   const url = archiveUrl(value);
-  if (!url) return null;
+  if (!url) { recordRescue(value, 'identity_unverified'); return null; }
   let task = active.get(url);
   if (!task) {
-    if (active.size >= MAX_ACTIVE) return null;
+    if (active.size >= MAX_ACTIVE) { recordRescue(url, 'active_limit'); return null; }
     task = attempt(url, key, context, transport, validate, maxBytes).finally(() => { active.delete(url); });
     active.set(url, task);
   }
-  const bytes = await task;
-  return bytes?.length <= maxBytes ? bytes : null;
+  const { bytes, reason } = await task;
+  const recovered = bytes?.length <= maxBytes;
+  recordRescue(url, recovered ? null : reason || 'archive_too_large');
+  return recovered ? bytes : null;
 }
 
-module.exports = { remember, rememberTarget, rescue };
+module.exports = { remember, rememberTarget, rescue, withFetchLog, trackFetch, recordRescue };

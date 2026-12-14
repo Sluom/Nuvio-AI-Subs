@@ -730,168 +730,16 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-// Only known diagnostic phrases can reach the log. Error pages can reflect
-// request credentials, signed URLs, IP addresses, or challenge state.
-const SUBDL_403_PHRASES = /\b(?:error\s+(?:1006|1007|1008|1009|1010|1012|1015|1020)|you (?:are|have been) (?:temporarily )?(?:blocked|rate limited)|your ip(?: address)? (?:is|has been) blocked|ip (?:address )?(?:blocked|banned|not allowed)|access (?:denied|forbidden)|request (?:blocked|denied|rejected)|too many requests|(?:download |request )?rate limit(?: exceeded| reached|ed)?|(?:download )?quota (?:exceeded|reached)|(?:download |signed )?(?:link|url|token|signature) (?:expired|is invalid|is missing)|(?:invalid|expired|missing) (?:download )?(?:link|token|signature)|missing (?:referrer|referer)|invalid (?:referrer|referer)|hotlink(?:ing)? (?:denied|protection|not allowed)|(?:region|country) (?:blocked|restricted|not allowed)|just a moment|attention required|enable javascript and cookies|checking your browser|security (?:check|challenge)|cloudflare|subdl|forbidden|unauthorized)\b|تم رفض الوصول|طلبات كثيرة جدًا/gi;
-
-// Keep the names of diagnostic fields, never arbitrary keys or values. The
-// server can reflect request data even in a field called "message".
-const SUBDL_JSON_TEXT = /^(?:error(?:code|name|category|message|description|reason|detail|type)?|message|reason|detail|details|description|title|code|status(?:code|text)?|type|category|retryafter|retryable|cloudflareerror|success|ok)$/;
-const SUBDL_JSON_NESTED = /^(?:data|response|result|payload|body|problem|errors|meta)$/;
-const SUBDL_JSON_CODE = /^(?:[1-5]\d{2}|1\d{3})$/;
-
-const SUBDL_PRIVATE_LABEL = /(?<![\p{L}\p{N}])(?:(?:x[ _-]*)?api[ _-]*keys?|(?:access|refresh|session|auth)[ _-]*(?:keys?|tokens?|id)|private[ _-]*keys?|consumer[ _-]*keys?|(?:access|secret)[ _-]*keys?|keys?|(?:users?|client|account)[ _-]*(?:name|id)|(?:set[ _-]*)?cookies?(?:[ _-]header)?|auth(?:entication)?[ _-]*keys?|(?:proxy[ _-]*)?authorization(?:[ _-]header)?|bearer|(?:[a-z]*tokens?)|(?:client[ _-]*)?secrets?|credentials?|passwords?|passphrases?|signatures?|e[ _-]*mail|request[ _-]*id|session|مفتاح الوصول|رمز الدخول|كلمة المرور)(?![\p{L}\p{N}])/giu;
-const SUBDL_DIAGNOSTIC_ENUM = /^(?:(?:invalid|missing|required|expired|revoked|disabled|blocked|rejected|incorrect|malformed)[_-](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie)|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie)[_-](?:invalid|missing|required|expired|revoked|disabled|blocked|rejected|incorrect|malformed))$/i;
-// Only a diagnostic predicate can survive after an ambiguous bare value.
-// The boundary excludes a trailing identifier or another opaque payload.
-const SUBDL_LABEL_PREDICATE = /\s+(?:(?:is|was|are|were)\s+(?:not\s+)?|(?:has|have)\s+been\s+)?(?:invalid|valid|required|missing|expired|revoked|disabled|blocked|rejected|incorrect|malformed|unsupported|not (?:provided|found|recognized|allowed|valid)|verification failed|validation failed|has expired|have expired|غير صالح|مفقود|مطلوب|منتهي)(?:\s+for (?:this|the) (?:request|download|endpoint))?\s*[.!?)\]]*\s*$/iu;
-const SUBDL_JSON_EXTRA = /^(?:provider|service|source|server|origin|endpoint|method|path|route|url|link|downloadurl|signedurl|documentation(?:url)?|docs(?:url)?|help(?:url)?|support(?:url|code)?|timestamp|date|version|requestid|rayid|traceid|reference(?:id)?|instance|zone|retry|retryin|retryseconds|limit|remaining|reset|footer|action|owneractionrequired|whatyoushoulddo|success|authenticated|account|userid|username|email|address|ip|ipaddress|clientip|remoteip|key|apikey|accesskey|token|accesstoken|refreshtoken|authorization|cookie|cookies|setcookie|sessionid|password|secret|signature|metadata|request|headers|context|info)$/;
-
-function subdlRedactDiagnosticLabels(text) {
-  let parts='', cursor=0;
-  const labels=[...text.matchAll(SUBDL_PRIVATE_LABEL)];
-  for (const match of labels) {
-    const start=match.index,end=start+match[0].length;
-    if (start<cursor) continue;
-    const tail=text.slice(end);
-    parts+=text.slice(cursor,end);
-    cursor=end;
-    const next=labels.find(label=>label.index>=end);
-    const between=next ? text.slice(end,next.index) : '';
-    // These are plain references to a credential class, not a shown value.
-    const predicate=tail.match(SUBDL_LABEL_PREDICATE);
-    if (/^\s*[.!?)\]]*\s*$/.test(tail) || predicate?.index===0 ||
-        next && /^\s+(?:and|or)\s+(?:(?:an?|the)\s+)?$/i.test(between)) continue;
-    const assignment=tail.match(/^\s*["']?\s*[:=]\s*/);
-    const after=assignment ? tail.slice(assignment[0].length) : tail.trimStart();
-    const quoted=after.match(/^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/);
-    if (quoted && (after.length===quoted[0].length || /^[\s.!?,;)\]]/.test(after.slice(quoted[0].length)))) {
-      const rest=after.slice(quoted[0].length);
-      // Withhold any unrecognized tail after the value (e.g. a second
-      // unlabelled cookie). Preserve a verified status phrase if possible.
-      parts+=(assignment ? ': ' : ' ')+'[redacted]';
-      const predicate=rest.match(SUBDL_LABEL_PREDICATE);
-      if (predicate) return parts+predicate[0];
-      return parts;
-    }
-    // Bare or malformed credentials may contain spaces and punctuation.
-    // Do not guess where an unquoted value ends.
-    return parts+(assignment ? ': ' : ' ')+'[redacted]'+(assignment ? '' : predicate?.[0] ?? '');
-  }
-  return parts+text.slice(cursor);
-}
-
-function subdlSafeDiagnosticText(value, field, withhold) {
-  if (value.length > 384) return withhold('oversize-text');
-  let text=value.normalize('NFKC')
-    .replace(/(?:[a-z][a-z\d+.-]*:\/\/|www\.|\/\/)[^\s"'<>]+/gi,'[redacted]')
-    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[redacted]')
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[redacted]')
-    .replace(/(?:[\da-f]{0,4}:){2,}[\da-f:.]*(?:%[\w.-]+)?/gi,'[redacted]');
-  if (/[\p{Cf}\p{Cc}]/u.test(text.replace(/[\t\r\n]/g,''))) return withhold('unsafe-control');
-  if (SUBDL_DIAGNOSTIC_ENUM.test(text.trim())) return text.trim();
-  text=subdlRedactDiagnosticLabels(text.replace(/^(\s*(?:basic|digest))\s+.+$/is,'$1 [redacted]'));
-  if (/[<>{}\\%/@=&+]/u.test(text) ||
-      /(?:\d{1,3}\.){1,3}\d{1,3}|\b0[xX][\da-f]+\b|(?:::|\b[\da-f]{1,4}:[\da-f:]{1,})/i.test(text)) return withhold('unsafe-syntax');
-  if (/\d{5,}|[\p{L}\p{N}_-]{28,}|(?![0-9])\p{Nd}/u.test(text)) return withhold('opaque-value');
-  const clean=text.trim().replace(/\s+/g,' ');
-  if (!clean || clean==='[redacted]') return clean;
-  if (SUBDL_JSON_CODE.test(clean) && /code|status|error/.test(field)) return clean;
-  if (!/\s/.test(clean) &&
-      !/^(?:error|forbidden|unauthorized|denied|blocked|failed|failure|invalid|expired|origin|cloudflare|worker|dns|tls|ssl|config|legal|rewrite|snippet|unsupported|false|true)$/i.test(clean) &&
-      !/^(?:[a-z]{2,12}[_-]){0,2}(?:access|denied|blocked|limit(?:ed)?|forbidden|invalid|timeout|restricted|disabled|failed|error|rejected|unavailable|expired)(?:[_-](?:denied|blocked|limit(?:ed)?|exceeded|disabled|error|timeout|failed|invalid|required|restricted))?$/i.test(clean)) return withhold('unrecognized-identifier');
-  if (clean.split(/[\s,;()[\]{}'":!?]+/).some(word=>
-    /[a-z]\d|\d[a-z]/i.test(word) || /^[a-z\d]{13,}$/i.test(word) && /[A-Z].*[A-Z]/.test(word) ||
-    /[._-]/.test(word) && /\d/.test(word))) return withhold('opaque-value');
-  return clean.length>220 ? clean.slice(0,219)+'…' : clean;
-}
-
-function subdlDiagnosticJson(raw, bodyState, onParsed) {
-  if (bodyState!=='scanned') return {bodyJsonState:bodyState};
-  let parsed;
-  try { parsed=JSON.parse(raw); } catch { return {bodyJsonState:'invalid-json'}; }
-  onParsed?.(parsed);
-  let nodes=36, chars=1400, extraCount=16;
-  const withheld=[];
-  const show=(value, field, depth, path)=>{
-    if (nodes--<=0 || depth>4) return '[truncated]';
-    const withhold=reason=>{
-      if (withheld.length<16) withheld.push({field:path,reason});
-      return '[withheld]';
-    };
-    if (value===null || typeof value==='boolean') return value;
-    if (typeof value==='number') {
-      return Number.isInteger(value) && (SUBDL_JSON_CODE.test(String(value)) && /code|status|error/.test(field) ||
-        field==='retryafter' && value>=0 && value<=86400) ? value : withhold('unrecognized-number');
-    }
-    if (typeof value==='string') {
-      if (!SUBDL_JSON_TEXT.test(field)) return withhold('not-diagnostic-field');
-      const safe=subdlSafeDiagnosticText(value,field,withhold);
-      chars-=safe.length;
-      return chars>=0 ? safe : '[truncated]';
-    }
-    if (Array.isArray(value)) {
-      const items=value.slice(0,4).map((item,i)=>show(item,field==='errors'?'error':field,depth+1,path+'['+i+']'));
-      if (value.length>4) items.push('[truncated]');
-      return items;
-    }
-    const fields=Object.create(null), extras=Object.create(null);
-    let hidden=0, shown=0;
-    for (const key of Object.keys(value)) {
-      const name=key.length<=36 ? key.toLowerCase().replace(/[ _-]/g,'') : '';
-      if (!(SUBDL_JSON_TEXT.test(name) || SUBDL_JSON_NESTED.test(name))) {
-        hidden++;
-        // Only known field labels, never dynamic names or additional values.
-        if (extraCount>0 && SUBDL_JSON_EXTRA.test(name)) {
-          extras[key]=value[key]===null?'null':Array.isArray(value[key])?'array':typeof value[key];
-          extraCount--;
-        }
-        continue;
-      }
-      if (nodes<=0 || shown>=12) { fields._truncated=true; break; }
-      shown++;
-      fields[key]=show(value[key],name,depth+1,path?path+'.'+key:key);
-    }
-    if (hidden) fields._otherFields=hidden;
-    if (Object.keys(extras).length) fields._extraFields=extras;
-    return fields;
-  };
-  const bodyJson=show(parsed,'message',0,'$');
-  return {bodyJsonState:'parsed',bodyJson,...(withheld.length ? {bodyJsonWithheld:withheld} : {})};
-}
-
+// Preserve the exact V2 gate, without building or logging a diagnostic payload.
 const subdlTokenDenials = new WeakSet();
-function subdl403Log(response, ua, requestError) {
+const subdlRescueFailures = new WeakSet();
+function noteSubdlTokenDenial(response, requestError) {
   const headers=response.headers;
   const header=name=>{
     const value=headers?.get?.(name) ?? headers?.[name];
     return typeof value==='string' || typeof value==='number' ? String(value).trim() : '';
   };
-  const safeHeaders={};
-  const keep=(name,pattern)=>{
-    const value=header(name);
-    if (value) safeHeaders[name]=value.length<=100 && pattern.test(value) ? value : '[withheld]';
-  };
-  keep('server', /^(?:cloudflare(?:-nginx)?|nginx|openresty|Apache|SubDL|envoy|AmazonS3)$/i);
-  keep('cf-ray', /^[0-9a-f]{16}(?:-[A-Z]{3})?$/i);
-  keep('cf-mitigated', /^challenge$/i);
-  keep('cf-cache-status', /^(?:HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|UPDATING|REVALIDATED|NONE)$/i);
-  keep('cf-error-type', /^(?:[1-5]\d{2}|1\d{3}|access_denied|rate_limit|waf|dns|tls|ssl|config|legal|worker|rewrite|snippet|unsupported|challenge|origin|cloudflare)$/i);
-  keep('cf-error-origin', /^(?:cloudflare|origin|edge|upstream|waf|gateway|workers?|dns|ssl|tls|access|cdn|network|ratelimit|rate[_-]limit|challenge|security|firewall|ruleset|proxy|cache)$/i);
-  keep('cf-error-code', /^10(?:0[6-9]|1[025]|20)$/);
-  keep('retry-after', /^(?:\d{1,10}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)$/);
-  keep('ratelimit', /^(?:limit|remaining|reset|r|t)=\d{1,10}(?:\s*[,;]\s*(?:limit|remaining|reset|r|t)=\d{1,10})*$/i);
-  for (const prefix of ['ratelimit-', 'x-ratelimit-', 'x-rate-limit-']) {
-    for (const part of ['limit', 'remaining', 'reset']) keep(prefix+part, /^\d{1,12}$/);
-  }
-  const phrases=text=>[...new Set((text.match(SUBDL_403_PHRASES) || []).map(s=>s.toLowerCase()))];
-  for (const key of ['x-block-reason', 'x-denied-reason', 'x-error-code']) {
-    const value=header(key);
-    if (value) safeHeaders[key]=phrases(value.slice(0,256)).join('; ').slice(0,160) || '[withheld]';
-  }
-
   const type=header('content-type');
-  const bodyType=type.match(/^(?:text\/(?:html|plain|xml)|application\/(?:json|problem\+json|xml))(?:[;\s]|$)/i)?.[0].replace(/[;\s]+$/,'').toLowerCase() ?? null;
   const encoding=header('content-encoding').toLowerCase() || 'identity';
   const decoders={gzip:zlib.gunzipSync,'x-gzip':zlib.gunzipSync,deflate:zlib.inflateSync,br:zlib.brotliDecompressSync};
   const decode=Object.hasOwn(decoders,encoding) ? decoders[encoding] : null;
@@ -916,45 +764,17 @@ function subdl403Log(response, ua, requestError) {
       bodyState=e?.code==='ERR_BUFFER_TOO_LARGE' ? 'decoded-body-too-large' : 'decode-failed';
     }
   } else if (response.data != null && !bytes) bodyState='unsupported-body';
-  const isJson=/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type);
-  const rescueGate={ keyConfigured:Boolean(process.env.SUBDL_V2_API_KEY?.trim()), status:'not_json' };
-  const parsedJson=isJson ? subdlDiagnosticJson(raw,bodyState,body=>{
-    // Evaluate the machine fields before text is redacted. Never search
-    // messages, token values, or arbitrary fields for trigger strings.
-    const fields=[['error',body?.error],['error.code',body?.error?.code],['code',body?.code]];
-    const hit=fields.find(([,code])=>code==='download_token' || code==='download_token_required');
-    if (hit) {
-      [rescueGate.codeField,rescueGate.code]=hit;
-      rescueGate.status=rescueGate.keyConfigured ? 'token_match' : 'key_missing';
-    } else rescueGate.status='token_code_missing';
-  }) : null;
-  if (parsedJson && parsedJson.bodyJsonState!=='parsed') rescueGate.status=parsedJson.bodyJsonState;
-  if (/^challenge$/i.test(safeHeaders['cf-mitigated'])) rescueGate.status='cloudflare_challenge';
-  if (requestError && rescueGate.status==='token_match') subdlTokenDenials.add(requestError);
-  const visible=raw.replace(/<!--[^]*?(?:-->|$)|<(script|style)\b[^>]*>[^]*?(?:<\/\1\s*>|$)/gi,' ')
-    .replace(/<[^<>]{0,512}>|&(?:nbsp|#160|#32);/gi,' ').replace(/\s+/g,' ');
-  const matches=phrases(visible), bodyExcerpt=matches.slice(0,12).join('; ').slice(0,480);
-  const edge=/^cloudflare(?:-nginx)?$/i.test(safeHeaders.server) ||
-    /^[0-9a-f]{16}(?:-[A-Z]{3})?$/i.test(safeHeaders['cf-ray']);
-  const cfCode=/^10(?:0[6-9]|1[025]|20)$/.test(safeHeaders['cf-error-code']) ? safeHeaders['cf-error-code'] :
-    (edge || matches.includes('cloudflare')) ? matches.find(s=>s.startsWith('error '))?.slice(6) : null;
-  const challenge=/^challenge$/i.test(safeHeaders['cf-mitigated']) ||
-    ((edge || matches.includes('cloudflare')) && /\/cdn-cgi\/challenge-platform\//i.test(raw));
-  const source=challenge || cfCode ? 'cloudflare-indicated' :
-    (/^subdl$/i.test(safeHeaders.server) || matches.includes('subdl')) ? 'subdl-indicated' :
-    edge ? 'cloudflare-proxy-only' : 'undetermined';
-  const reason=cfCode ? 'Cloudflare error '+cfCode : challenge ? 'Cloudflare challenge' :
-    ['x-block-reason','x-denied-reason','x-error-code'].map(k=>safeHeaders[k]).find(s=>s && s!=='[withheld]') ||
-    matches.find(s=>!['cloudflare','subdl','forbidden','access denied','unauthorized'].includes(s)) ||
-    matches.find(s=>['forbidden','access denied','unauthorized'].includes(s)) || null;
-  console.log('[SubDL 403] '+JSON.stringify({
-    host:'dl.subdl.com',userAgent:ua===BROWSER_UA || ua==='Mozilla/5.0' ? ua : 'other',
-    source,reason,headers:safeHeaders,bodyType,bodyEncoding:encoding==='identity'||decode ? encoding : 'other',
-    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt,...parsedJson,rescueGate
-  }));
+  if (bodyState!=='scanned' || !/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type) ||
+      !process.env.SUBDL_V2_API_KEY?.trim() || /^challenge$/i.test(header('cf-mitigated'))) return;
+  let body;
+  try { body=JSON.parse(raw); } catch { return; }
+  // Evaluate machine fields only, never message text or arbitrary fields.
+  if ([body?.error,body?.error?.code,body?.code].some(code=>code==='download_token' || code==='download_token_required')) {
+    subdlTokenDenials.add(requestError);
+  }
 }
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, rescueSignal) {
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, rescueSignal, direct = false) {
   let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
@@ -969,7 +789,11 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       });
     } catch (error) {
       if (!rescueSignal && url.hostname==='dl.subdl.com' && error?.response?.status===403) {
-        try { subdl403Log(error.response,requestHeaders['User-Agent'],error); } catch { /* diagnostics must never change retries */ }
+        try { noteSubdlTokenDenial(error.response,error); } catch { /* gate must never change retries */ }
+        if (direct && (external || !subdlTokenDenials.has(error) || !/^https:\/\/dl\.subdl\.com\//i.test(rawUrl))) {
+          const ua = requestHeaders['User-Agent'];
+          console.log(`[Download] 403 (${ua===BROWSER_UA || ua==='Mozilla/5.0' ? ua.slice(0,18) : 'other'}) <- dl.subdl.com`);
+        }
       }
       throw error;
     }
@@ -1092,26 +916,33 @@ async function rescueSubdlDownload(url, error, context, maxBytes=MAX_DOWNLOAD_BY
   if (!subdlTokenDenials.has(error)) return null;
   const key=process.env.SUBDL_V2_API_KEY?.trim();
   if (!key) return null;
+  const subdl = require('../sources/subdl-rescue');
   try {
-    return await require('../sources/subdl-rescue').rescue(url,key,context,downloadSubtitleFile,bytes=>{
+    const bytes = await subdl.rescue(url,key,context,downloadSubtitleFile,bytes=>{
       if (bytes[0]!==0x50 || bytes[1]!==0x4b || bytes.length>maxBytes) return false;
       try {
         const entries=subtitleZipEntries(bytes);
         return entries.length>0 && boundedZipEntry(entries[0]).length>0;
       } catch { return false; }
     },maxBytes);
-  } catch { return null; } // Always preserve the original failure.
+    if (!bytes) subdlRescueFailures.add(error);
+    return bytes;
+  } catch {
+    subdlRescueFailures.add(error);
+    subdl.recordRescue(url, 'rescue_unavailable');
+    return null; // Always preserve the original failure.
+  }
 }
 
 function downloadSubtitleWithRescue(url, headers, timeout, maxBytes, external) {
-  const original=downloadSubtitleFile(url,headers,timeout,maxBytes,external);
+  const run = () => downloadSubtitleFile(url,headers,timeout,maxBytes,external,undefined,true);
   if (external || !process.env.SUBDL_V2_API_KEY ||
-      typeof url!=='string' || !/^https:\/\/dl\.subdl\.com\//i.test(url)) return original;
-  return original.catch(async error=>{
+      typeof url!=='string' || !/^https:\/\/dl\.subdl\.com\//i.test(url)) return run();
+  return require('../sources/subdl-rescue').trackFetch(() => run().catch(async error=>{
     const bytes=await rescueSubdlDownload(url,error,null,maxBytes);
     if (bytes) return bytes;
     throw error;
-  });
+  }));
 }
 
 async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context) {
@@ -1137,7 +968,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context)
       } catch (e) {
         lastErr = e;
         const st = e.response?.status || e.code || 'ERR';
-        console.log(`[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
+        if (!isSubdl || !subdlTokenDenials.has(e)) console.log(`[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
@@ -1145,7 +976,8 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context)
     if (!res) throw lastErr;
     return res;
   };
-  return fresh ? download() : downloadShared(decodedUrl, download);
+  const run = isSubdl ? () => require('../sources/subdl-rescue').trackFetch(download) : download;
+  return fresh ? run() : downloadShared(decodedUrl, run);
 }
 async function subtitleEntryNames(url, key) {
   const bytes = await subtitlePayload(subtitleUrl(url).href, key);
@@ -1545,7 +1377,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   let originalText = '';
   try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, targetId); }
   catch (e) {
-    console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
+    if (!subdlRescueFailures.has(e)) console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
   }
   let cues = extractCuesUniversal(originalText, AI_LOG_REJECTED_LINES);
@@ -1587,7 +1419,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   let originalText = '';
   try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, targetId); }
   catch (e) {
-    console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
+    if (!subdlRescueFailures.has(e)) console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف.', missing: 0, total: 0, failed: true };
   }
   const parsed = parseAssKeepingStructure(originalText);

@@ -235,7 +235,13 @@ async function repinFailedSlot(targetId, kind, slot, item) {
     return true;
 }
 
-async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extraKeys }) {
+const withSubdlFetchLog = run => require('./sources/subdl-rescue').withFetchLog(run);
+
+function findAlternativeSource(args) {
+    return withSubdlFetchLog(() => findAlternativeSourceOnce(args));
+}
+
+async function findAlternativeSourceOnce({ kind, targetId, trackNum, failedUrl, extraKeys }) {
     const slot = parseInt(trackNum, 10);
     const parts = String(targetId || '').split(':');
     const startedAt = Date.now();
@@ -363,9 +369,9 @@ const aiSourceSite = item => item._site || item._source ||
     (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : '');
 const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang(item), name: String(nameOf(item) || item.subtitleFileName || '').slice(0, 200) });
 function findUsableAiPin(pin, pool, id, config, checks) {
-    return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
+    return withSubdlFetchLog(() => aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
         pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
-        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
+        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks));
 }
 const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
     waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
@@ -475,7 +481,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     healTried = true;
                     translationCache[requestedKey].phase = 'alt';
                     const slot = Number(trackNum) - (label === 'ASS' ? 7 : 1);
-                    const alt = await aiSlots.replace(extraKeys.aiSlotKey, slot, curUrl, { ...extraKeys, targetId, label });
+                    const alt = await withSubdlFetchLog(() => aiSlots.replace(extraKeys.aiSlotKey, slot, curUrl, { ...extraKeys, targetId, label }));
                     if (alt) {
                         healed = true;
                         curUrl = subtitleUrl(alt.item.url).href;
@@ -1261,7 +1267,11 @@ function logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, a
 
 const rawPersistRunning = new Set();
 const RAW_PERSIST_DELAY_MS = 6000;
-async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
+function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
+    return withSubdlFetchLog(() => persistRawTracksOnce(targetId, list, subsourceKey, kind));
+}
+
+async function persistRawTracksOnce(targetId, list, subsourceKey, kind) {
     const isAss = kind === 'ass';
     const runKey = kind + '_' + targetId;
     if (!targetId || !list || !list.length || rawPersistRunning.has(runKey)) return;
