@@ -238,6 +238,9 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
       format: guessFormat(s, path),
       route: isRange ? 'official-range' : 'official'
     });
+    if (process.env.SUBDL_V2_API_KEY) require('./subdl-rescue').remember(item.url, {
+      nId: s.n_id, imdbId, season, episode, language: langCode, pack: Boolean(s.full_season || isRange)
+    });
     item.uploader = s.author || s.uploader;
     if (coverage) {
       item.coverageSeason = Number(s.season);
@@ -320,6 +323,10 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
       return true;
     });
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || ((b.lang === 'eng') - (a.lang === 'eng')));
+  if (process.env.SUBDL_V2_API_KEY) {
+    const { remember } = require('./subdl-rescue');
+    for (const s of unique) remember(s.url, { imdbId, season, episode });
+  }
   return unique;
 }
 module.exports = { fetchOfficial, getSubDL, SUBDL_LANGS, FOREIGN_LANGS };

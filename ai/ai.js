@@ -806,10 +806,11 @@ function subdlSafeDiagnosticText(value, field, withhold) {
   return clean.length>220 ? clean.slice(0,219)+'…' : clean;
 }
 
-function subdlDiagnosticJson(raw, bodyState) {
+function subdlDiagnosticJson(raw, bodyState, onParsed) {
   if (bodyState!=='scanned') return {bodyJsonState:bodyState};
   let parsed;
   try { parsed=JSON.parse(raw); } catch { return {bodyJsonState:'invalid-json'}; }
+  onParsed?.(parsed);
   let nodes=36, chars=1400, extraCount=16;
   const withheld=[];
   const show=(value, field, depth, path)=>{
@@ -859,7 +860,8 @@ function subdlDiagnosticJson(raw, bodyState) {
   return {bodyJsonState:'parsed',bodyJson,...(withheld.length ? {bodyJsonWithheld:withheld} : {})};
 }
 
-function subdl403Log(response, ua) {
+const subdlTokenDenials = new WeakSet();
+function subdl403Log(response, ua, requestError) {
   const headers=response.headers;
   const header=name=>{
     const value=headers?.get?.(name) ?? headers?.[name];
@@ -914,6 +916,21 @@ function subdl403Log(response, ua) {
       bodyState=e?.code==='ERR_BUFFER_TOO_LARGE' ? 'decoded-body-too-large' : 'decode-failed';
     }
   } else if (response.data != null && !bytes) bodyState='unsupported-body';
+  const isJson=/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type);
+  const rescueGate={ keyConfigured:Boolean(process.env.SUBDL_V2_API_KEY?.trim()), status:'not_json' };
+  const parsedJson=isJson ? subdlDiagnosticJson(raw,bodyState,body=>{
+    // Evaluate the machine fields before text is redacted. Never search
+    // messages, token values, or arbitrary fields for trigger strings.
+    const fields=[['error',body?.error],['error.code',body?.error?.code],['code',body?.code]];
+    const hit=fields.find(([,code])=>code==='download_token' || code==='download_token_required');
+    if (hit) {
+      [rescueGate.codeField,rescueGate.code]=hit;
+      rescueGate.status=rescueGate.keyConfigured ? 'token_match' : 'key_missing';
+    } else rescueGate.status='token_code_missing';
+  }) : null;
+  if (parsedJson && parsedJson.bodyJsonState!=='parsed') rescueGate.status=parsedJson.bodyJsonState;
+  if (/^challenge$/i.test(safeHeaders['cf-mitigated'])) rescueGate.status='cloudflare_challenge';
+  if (requestError && rescueGate.status==='token_match') subdlTokenDenials.add(requestError);
   const visible=raw.replace(/<!--[^]*?(?:-->|$)|<(script|style)\b[^>]*>[^]*?(?:<\/\1\s*>|$)/gi,' ')
     .replace(/<[^<>]{0,512}>|&(?:nbsp|#160|#32);/gi,' ').replace(/\s+/g,' ');
   const matches=phrases(visible), bodyExcerpt=matches.slice(0,12).join('; ').slice(0,480);
@@ -933,12 +950,11 @@ function subdl403Log(response, ua) {
   console.log('[SubDL 403] '+JSON.stringify({
     host:'dl.subdl.com',userAgent:ua===BROWSER_UA || ua==='Mozilla/5.0' ? ua : 'other',
     source,reason,headers:safeHeaders,bodyType,bodyEncoding:encoding==='identity'||decode ? encoding : 'other',
-    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt,
-    ...(/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type) ? subdlDiagnosticJson(raw,bodyState) : {})
+    bodyBytes:bytes?.length ?? null,bodyState,bodyExcerpt,...parsedJson,rescueGate
   }));
 }
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, rescueSignal) {
   let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
@@ -948,11 +964,12 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
         headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
         proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
         httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
+        ...(rescueSignal ? { signal: rescueSignal } : {}),
         validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
       });
     } catch (error) {
-      if (url.hostname==='dl.subdl.com' && error?.response?.status===403) {
-        try { subdl403Log(error.response,requestHeaders['User-Agent']); } catch { /* diagnostics must never change retries */ }
+      if (!rescueSignal && url.hostname==='dl.subdl.com' && error?.response?.status===403) {
+        try { subdl403Log(error.response,requestHeaders['User-Agent'],error); } catch { /* diagnostics must never change retries */ }
       }
       throw error;
     }
@@ -960,7 +977,7 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
       const encoding = String(response.headers?.['content-encoding'] || 'identity').trim().toLowerCase();
-      const options = { maxOutputLength: external ? maxBytes : Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
+      const options = { maxOutputLength: external || rescueSignal ? maxBytes : Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
       if (encoding === 'identity') return bytes;
       if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.gunzipSync(bytes, options);
       if (encoding === 'deflate') return zlib.inflateSync(bytes, options);
@@ -968,6 +985,9 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       throw new Error('ترميز تنزيل غير مدعوم');
     }
     const next = subtitleUrl(response.headers?.location, url, external);
+    if (rescueSignal && !['https://api.subdl.com', 'https://dl.subdl.com'].includes(next.origin)) {
+      throw new Error('Unexpected SubDL V2 redirect');
+    }
     if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('تحويل تنزيل غير آمن');
     if (next.origin !== url.origin) {
       requestHeaders = { 'User-Agent': headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
@@ -1068,7 +1088,33 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
+async function rescueSubdlDownload(url, error, context, maxBytes=MAX_DOWNLOAD_BYTES) {
+  if (!subdlTokenDenials.has(error)) return null;
+  const key=process.env.SUBDL_V2_API_KEY?.trim();
+  if (!key) return null;
+  try {
+    return await require('../sources/subdl-rescue').rescue(url,key,context,downloadSubtitleFile,bytes=>{
+      if (bytes[0]!==0x50 || bytes[1]!==0x4b || bytes.length>maxBytes) return false;
+      try {
+        const entries=subtitleZipEntries(bytes);
+        return entries.length>0 && boundedZipEntry(entries[0]).length>0;
+      } catch { return false; }
+    },maxBytes);
+  } catch { return null; } // Always preserve the original failure.
+}
+
+function downloadSubtitleWithRescue(url, headers, timeout, maxBytes, external) {
+  const original=downloadSubtitleFile(url,headers,timeout,maxBytes,external);
+  if (external || !process.env.SUBDL_V2_API_KEY ||
+      typeof url!=='string' || !/^https:\/\/dl\.subdl\.com\//i.test(url)) return original;
+  return original.catch(async error=>{
+    const bytes=await rescueSubdlDownload(url,error,null,maxBytes);
+    if (bytes) return bytes;
+    throw error;
+  });
+}
+
+async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context) {
   const ssKey = String(subsourceKey || '').trim();
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
@@ -1095,6 +1141,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
+    if (!res && lastErr && isSubdl) res=await rescueSubdlDownload(decodedUrl,lastErr,context);
     if (!res) throw lastErr;
     return res;
   };
@@ -1110,12 +1157,12 @@ async function subtitleArchiveMember(url, key, name) {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
+async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, targetId) {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
   if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
-  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh);
+  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, targetId ? {targetId} : undefined);
   const buffer = unpackSubtitle(payload, epInfo);
   const text = (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   subTextCache.set(memKey, { time: Date.now(), text });
@@ -1496,7 +1543,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, targetId); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
@@ -1538,7 +1585,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, targetId); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف.', missing: 0, total: 0, failed: true };
@@ -1590,7 +1637,7 @@ module.exports = {
   parseIdTranslations,
   translateItemsWithRecovery,
   shared: {
-    translateAllCues, resolveCastPromptBlock, subtitleUrl, downloadSubtitleFile, unpackSubtitle, subtitleZipEntries, boundedZipEntry, zipEpisodeOf,
+    translateAllCues, resolveCastPromptBlock, subtitleUrl, downloadSubtitleFile:downloadSubtitleWithRescue, unpackSubtitle, subtitleZipEntries, boundedZipEntry, zipEpisodeOf,
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
