@@ -1035,6 +1035,148 @@ function restoreWholeVoice(original, text, book = null, speakerLine = false) {
   return text;
 }
 
+// Voice-over envelope that carries nested name marks, e.g.  "وصل "بسام" في الصباح."  or  "رحل (ساسكي)."
+// The historical hint cannot classify these (inner quotes / two-word envelope), so the line was handled as
+// ordinary text. Rebuild the envelope only when every inner mark is a confirmed, non-ambiguous book name.
+// Default scope: name marks written as parentheses only (the corrector path). opts.quotedNames also accepts names
+// written as nested straight quotes; only the external-file paths (marks / manual pin) pass it.
+function restoreNestedVoice(original, text, book, blocked = new Set(), opts = {}) {
+  if (!book?.map?.size || !original || !text) return text;
+  // Cue text keeps line breaks as a literal \N while corrected text uses real breaks: compare them as breaks.
+  const litO = /\\[Nn]/.test(original), litT = /\\[Nn]/.test(text);
+  if (litO || litT) {
+    if (litT && /\n/.test(text)) return text;
+    const t2 = String(text).replace(/\\[Nn]/g, '\n');
+    const r = restoreNestedVoice(String(original).replace(/\\[Nn]/g, '\n'), t2, book, blocked, opts);
+    if (r === t2) return text;
+    return litT ? r.replace(/\n/g, String(text).match(/\\[Nn]/)[0]) : r;
+  }
+  const LETTERS = /[\p{L}\p{M}\p{N}]+/gu, bidi = /[؜‎‏‪-‮⁦-⁩]/g;
+  const src = maskTags(String(original)), out = maskTags(String(text));
+  const s = src.masked;
+  if (/[\[\]“”„«»]/u.test(s) || /[\[\]“”„«»]/u.test(out.masked)) return text;
+  if (/(^|\n)[ \t]*[-–—]/.test(s)) return text;
+  const ENV = /^([\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069 \t\r\n\d]*?)"([\s\S]*)"([.…!؟?،,؛\s\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*)$/;
+  const m = s.match(ENV);
+  if (!m) return text;
+  const lead = m[1], inner = m[2], tail = m[3];
+  if (/[^\d\s\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(lead.replace(PH_RE, ''))) return text;
+  const wordsOf = str => (str.replace(PH_RE, ' ').replace(bidi, '').match(LETTERS) || []).map(bookKey);
+  const nameOk = content => {
+    if (!/^[ء-ٰٟ-ۓـ][ء-ٰٟ-ۓـ \t]*[ء-ٰٟ-ۓـ]$|^[ء-ٰٟ-ۓ]$/.test(content)) return false;
+    const key = bookKey(content), e = book.map.get(key);
+    if (!e || !['person', 'entity'].includes(e.kind) || e.ambig || NO_BARE.has(key) || blocked.has(key)) return false;
+    return wordsOf(content).length <= (book.wordLimit?.() || MAX_NAME_WORDS);
+  };
+  // --- locate name marks in the source envelope (straight quotes or parentheses, single level)
+  const spans = [];
+  const quotes = [];
+  for (let i = 0; i < inner.length; i++) if (inner[i] === '"') quotes.push(i);
+  if (quotes.length % 2) return text;
+  // Name marks written as nested straight quotes are handled only when the caller asks for them (external-file paths).
+  if (quotes.length && !opts.quotedNames) return text;
+  for (let k = 0; k < quotes.length; k += 2) {
+    const a = quotes[k], b = quotes[k + 1];
+    const prev = inner[a - 1], next = inner[b + 1];
+    if (prev !== undefined && !/[\s(]/.test(prev)) return text;
+    if (next !== undefined && !/[\s.…!؟?،,؛)]/.test(next)) return text;
+    if (!nameOk(inner.slice(a + 1, b))) return text;
+    spans.push([a, b]);
+  }
+  const noQuotes = inner.replace(/"[^"]*"/g, m2 => ' '.repeat(m2.length));
+  let depth = 0, open = -1;
+  for (let i = 0; i < noQuotes.length; i++) {
+    const ch = noQuotes[i];
+    if (ch === '(') { if (depth) return text; depth = 1; open = i; }
+    else if (ch === ')') {
+      if (!depth) return text;
+      depth = 0;
+      if (nameOk(noQuotes.slice(open + 1, i))) spans.push([open, i]);
+    }
+  }
+  if (depth) return text;
+  if (!spans.length) return text;
+  spans.sort((x, y) => x[0] - y[0]);
+  const innerWords = wordsOf(inner);
+  const nameWords = spans.reduce((n, [a, b]) => n + wordsOf(inner.slice(a + 1, b)).length, 0);
+  if (innerWords.length <= nameWords) return text;
+  // word-index ranges of the name spans
+  const ranges = spans.map(([a, b]) => {
+    const lo = wordsOf(inner.slice(0, a)).length;
+    return [lo, lo + wordsOf(inner.slice(a + 1, b)).length - 1];
+  });
+  // --- the corrected text must carry exactly the same words
+  const seqSrc = wordsOf(s).join('\u0000'), seqOut = wordsOf(out.masked).join('\u0000');
+  if (seqSrc !== seqOut) return text;
+  // Do not rewrite outputs whose marks already form some other shape (for example a split envelope
+  // such as: قال "ساسكي" "لي ذلك."): only an envelope-with-name-marks, an intact envelope or bare name marks qualify.
+  {
+    const te = out.masked.match(ENV);
+    const rest = te ? te[2] : out.masked;
+    const q = [...rest.matchAll(/"/g)].map(x => x.index);
+    if (q.length % 2) return text;
+    for (let k = 0; k < q.length; k += 2) if (!nameOk(rest.slice(q[k] + 1, q[k + 1]))) return text;
+  }
+  // --- rebuild from the corrected text: drop quote characters and name-wrapping parentheses
+  let t = out.masked.replace(/"/g, '');
+  t = t.replace(/\(([^()\n]*)\)/g, (all, c) => (nameOk(c.trim()) && c === c.trim() ? c : all));
+  if (wordsOf(t).join('\u0000') !== seqOut) return text;
+  const blank = t.replace(PH_RE, x => '\u0001'.repeat(x.length));
+  const w = [...blank.matchAll(LETTERS)].map(x => [x.index, x.index + x[0].length]);
+  if (w.length !== innerWords.length + wordsOf(lead).length + wordsOf(tail).length) return text;
+  // rank decides the order of insertions that land on the same offset
+  const edits = [];
+  for (const [i, j] of ranges) {
+    const base = wordsOf(lead).length;
+    if (!w[base + i] || !w[base + j]) return text;
+    edits.push([w[base + i][0], '(', 2], [w[base + j][1], ')', 1]);
+  }
+  // envelope: after leading tags/space/bidi marks, and at the very end (after the terminal punctuation)
+  const SKIP = '(?:\\uE000\\d+\\uE001|\\s|[\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069])';
+  const lead2 = t.match(new RegExp('^' + SKIP + '*'))[0].length;
+  const end = t.length - t.match(new RegExp(SKIP + '*$'))[0].length;
+  if (end <= lead2) return text;
+  edits.push([lead2, '"', 3], [end, '"', 0]);
+  edits.sort((a, b) => b[0] - a[0] || a[2] - b[2]);
+  for (const [at, v] of edits) t = t.slice(0, at) + v + t.slice(at);
+  const result = t.replace(PH_RE, (_, n) => out.tags[+n]);
+  const strip = x => x.replace(/["()\s]/g, '');
+  return strip(result) === strip(text) ? result : text;
+}
+
+// A lone prefix letter that the source glued to an opening mark (و(لندن)  بـ"ساسكي") keeps that glue.
+// The model sometimes inserts a space there; the name book may not know the name (empty/absent dictionary),
+// so rely on the source spelling only.
+function regluePrefixMarks(original, text) {
+  if (!original || !text || !/[("]/.test(original)) return text;
+  if (/\\[Nn]/.test(original) || /\\[Nn]/.test(text)) {   // cue text keeps \N, corrected text real breaks: compare as breaks
+    const t2 = String(text).replace(/\\[Nn]/g, '\n'), r = regluePrefixMarks(String(original).replace(/\\[Nn]/g, '\n'), t2);
+    return r === t2 ? text : /\\[Nn]/.test(text) ? r.replace(/\n/g, String(text).match(/\\[Nn]/)[0]) : r;
+  }
+  const LETTERS = /[\p{L}\p{M}\p{N}]+/gu, PREFIX = /^[وفبلك]ـ?$/u;
+  const scan = s => { const m = maskTags(String(s)); return { m, blank: m.masked.replace(PH_RE, x => '\u0001'.repeat(x.length)) }; };
+  const o = scan(original), t = scan(text);
+  const ow = [...o.blank.matchAll(LETTERS)], tw = [...t.blank.matchAll(LETTERS)];
+  if (ow.length !== tw.length || ow.some((w, k) => bookKey(w[0]) !== bookKey(tw[k][0]))) return text;
+  const glued = new Set();
+  ow.forEach((w, k) => {
+    if (PREFIX.test(w[0]) && /[("]/.test(o.blank[w.index + w[0].length] || '') && (w.index === 0 || /[\s("\u0001\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(o.blank[w.index - 1]))) glued.add(k);
+  });
+  if (!glued.size) return text;
+  // edits are applied from the end of the text backwards, so earlier offsets stay valid
+  const edits = [];
+  tw.forEach((w, k) => {
+    if (!glued.has(k)) return;
+    const end = w.index + w[0].length, gap = /^[ \t]+(?=[("])/.exec(t.blank.slice(end));
+    const tatweel = /ـ$/.test(ow[k][0]) && !/ـ$/.test(w[0]) ? 'ـ' : '';
+    if (gap || tatweel) edits.push([end, gap ? gap[0].length : 0, tatweel]);
+  });
+  if (!edits.length) return text;
+  let out = t.m.masked;
+  for (const [at, del, ins] of edits.reverse()) out = out.slice(0, at) + ins + out.slice(at + del);
+  return out.replace(PH_RE, (_, n) => t.m.tags[+n]);
+}
+
 const AR_TOKEN = /"([^"\n]*)"|\(([^()\n]*(?:\n(?![ \t]*[-–—])[^()\n]*)*)\)|([\u0621-\u065F\u0670-\u06D3]+)/g;
 const ONE_WORD = /^[\u0621-\u065F\u0670-\u06D3]+$/;
 const nameKey = w => String(w).replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا');
@@ -1613,7 +1755,7 @@ function isolateNamePrefixes(original, corrected, book, blocked = new Set(), who
 }
 
 module.exports = {
-  isolateNamePrefixes, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
+  isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,

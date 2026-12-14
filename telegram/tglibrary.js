@@ -839,7 +839,7 @@ const external = (() => {
   const lib = require('../core/core').externalTracks;
   const db = require('../core/core').database;
   const iconv = require('iconv-lite');
-  const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames, markSplitNames, restoreWholeVoice } = require('../ai/name-book');
+  const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames, markSplitNames, restoreWholeVoice, isolateNamePrefixes, restoreNestedVoice } = require('../ai/name-book');
   const corrector = require('../ai/corrector');
   const { shared } = require('../ai/ai');
   const settings = require('../core/core').settings;
@@ -862,7 +862,7 @@ const external = (() => {
     const timed = lines.some(l => timing.test(l.trim()));
     const ext = ass ? (/^\[V4 Styles\]/im.test(text) ? 'ssa' : 'ass') : vtt ? 'vtt' : timed ? 'srt' : 'txt';
     if (ext === 'txt' && !/\.txt$/i.test(filename)) throw new Error('تعذر تمييز صيغة الترجمة. للنص بدون توقيت ارفق ملف TXT');
-    const cues = [], slots = [], events = [];
+    const cues = [], slots = [], events = [], groups = [];
     let count = 0, section = '', binding = null;
     function line(i, start, end, prefix = '') {
       const parts = lines[i].slice(prefix.length).split(/(\{[^}\n]*\}|<[^>\n]+>|\\[Nnh])/g);
@@ -873,8 +873,11 @@ const external = (() => {
         cues.push({ text: part, start, end });
       });
       slots.push(slot);
+      // an ASS line broken only by \N (no tags) is one sentence unit
+      if (parts.length > 1 && indexes_n(slot) > 1 && parts.every((p, j) => j % 2 === 0 || /^\\[Nn]$/.test(p))) groups.push([slot.indexes[0][1], slot.indexes.at(-1)[1]]);
       return parts.length > 1;
     }
+    const indexes_n = slot => slot.indexes.length;
     for (let i=0; i<lines.length; i++) {
       const l = lines[i];
       if (ass) {
@@ -899,11 +902,13 @@ const external = (() => {
       } else if (timing.test(l.trim())) {
         count++;
         const [start,end] = l.trim().split(/\s*-->\s*/);
-        const first = i + 1;
+        const first = i + 1, c0 = cues.length, g0 = groups.length;
         let fragmented = false;
         while (i+1 < lines.length && lines[i+1].trim()) {
           if (line(++i,start,end.split(/\s/)[0])) fragmented = true;
         }
+        // several tag-free physical lines of one SRT cue form one sentence unit
+        if (ext === 'srt' && !fragmented && first < i && cues.length - c0 === i - first + 1) groups.push([c0, cues.length - 1]);
         if (ext === 'srt' && (first < i || fragmented)) events.push({ first, last:i, pos:0, split:first < i });
       }
     }
@@ -911,7 +916,7 @@ const external = (() => {
     const sample = cues.map(c=>c.text).join(' ');
     const letters = sample.match(/\p{L}/gu)?.length || 1;
     const ratio = (sample.match(/\p{Script=Arabic}/gu)?.length || 0)/letters;
-    return { text, ext, count, cues, language: ratio > .75 && !/[پچژگ]/.test(sample) ? 'ara' : ratio < .1 ? 'foreign' : 'unknown',
+    return { text, ext, count, cues, groups, language: ratio > .75 && !/[پچژگ]/.test(sample) ? 'ara' : ratio < .1 ? 'foreign' : 'unknown',
       render(texts, markEvent) {
         if (texts.length !== cues.length) throw new Error('عدد المقاطع الناتجة غير مطابق');
         const output = [...lines];
@@ -958,13 +963,31 @@ const external = (() => {
       applyPins(book, pins);
       if (!book.map.size && !cfg.keys?.length && !pins?.blocked?.length) throw new Error('أضف مفتاح Gemini لاستخراج الأسماء أو ثبّت أسماء العمل بأمر /names');
       const blocked = new Set((pins?.blocked || []).map(bookKey));
-      return parsed.render(cues.map(c => applyNameExclusions(c.text, book.apply(c.text), blocked)),
+      return parsed.render(cues.map(c => {
+          const nested = restoreNestedVoice(c.text, c.text, book, blocked, { quotedNames: true });
+          return nested !== c.text ? nested : applyNameExclusions(c.text, isolateNamePrefixes(c.text, book.apply(c.text), book, blocked), blocked);
+        }),
         (original, corrected, split) => {
           // A tag can hide the whole-cue voice envelope from the fragment's name pass.
+          // A bracketed sound description is not part of the voice text: judge the envelope without it.
+          const bare = s => s.replace(/[ \t]*\[[^\[\]\n]*\]/g, '');
           if (original !== corrected && original.includes('"') && /[<{]/.test(original) &&
               corrector.quoteHint(original) === 'whole' &&
-              restoreWholeVoice(original, corrected, book) === original &&
+              (restoreWholeVoice(original, corrected, book) === original ||
+                /\[/.test(original) && restoreWholeVoice(bare(original), bare(corrected), book) === bare(original)) &&
               (!blocked.size || applyNameExclusions(original, original, blocked) === original)) return original;
+          if (split) {
+            // Dash speaker lines: a whole-voice line keeps its authored marks, like the full corrector does.
+            const sep = /(\\[Nn]|\n)/, hint = corrector.quoteHint(original);
+            const sourceParts = original.split(sep), parts = corrected.split(sep);
+            const sourceLines = sourceParts.filter((_, k) => k % 2 === 0), lines = parts.filter((_, k) => k % 2 === 0);
+            if (Array.isArray(hint) && hint.includes('whole') && !hint.some(h => h && h !== 'whole') &&
+                sourceLines.length === hint.length && lines.length === hint.length &&
+                sourceLines.every(s => /^-\s/.test(s)) && lines.every(s => /^-\s/.test(s))) {
+              const restored = lines.map((l, n) => hint[n] === 'whole' ? restoreWholeVoice(sourceLines[n], l, book, true) : l);
+              corrected = parts.map((p, k) => k % 2 ? p : restored[k / 2]).join('');
+            }
+          }
           return split ? markSplitNames(original, original, corrected, book.map, blocked, book.wordLimit()) : corrected;
         });
     }
@@ -978,9 +1001,29 @@ const external = (() => {
       cues = cues.map((c,i)=>({ ...c,text:tr.texts[i] }));
     }
     if (!keys.length && !(corrector.isMistralModel(cfg.model) && corrector.mistralAvailable(keys))) throw new Error('إعدادات المصحح تحتاج مفتاح صالح');
-    const output = await corrector.correctAllCues(cues, keys, cfg.model, cache, { namesModel:cfg.namesModel, externalPins:pins });
+    const units = [], spans = [];
+    for (let k = 0; k < cues.length; k++) {
+      const g = (parsed.groups || []).find(([a]) => a === k);
+      if (g) { units.push({ ...cues[k], text: cues.slice(g[0], g[1] + 1).map(c => c.text).join('\\N') }); spans.push(g); k = g[1]; }
+      else { units.push(cues[k]); spans.push([k, k]); }
+    }
+    const output = await corrector.correctAllCues(units, keys, cfg.model, cache, { namesModel:cfg.namesModel, externalPins:pins });
     if (output.missing) throw new Error('التصحيح بعده ناقص. أعد المحاولة حتى يكتمل');
-    return parsed.render(output.texts);
+    const texts = [], redo = [];
+    spans.forEach(([a, b], u) => {
+      if (a === b) { texts[a] = output.texts[u]; return; }
+      const parts = String(output.texts[u]).split(/\r?\n|\\[Nn]/);
+      if (parts.length === b - a + 1) parts.forEach((p, k) => { texts[a + k] = p; });
+      else redo.push([a, b]);   // the model changed the line count: correct those lines one by one, as before
+    });
+    if (redo.length) {
+      const lines = redo.flatMap(([a, b]) => cues.slice(a, b + 1));
+      const again = await corrector.correctAllCues(lines, keys, cfg.model, cache + '-lines', { namesModel:cfg.namesModel, externalPins:pins });
+      if (again.missing) throw new Error('التصحيح بعده ناقص. أعد المحاولة حتى يكتمل');
+      let n = 0;
+      for (const [a, b] of redo) for (let k = a; k <= b; k++) texts[k] = again.texts[n++];
+    }
+    return parsed.render(texts);
   }
 
   let H;
@@ -1267,7 +1310,7 @@ const external = (() => {
 const names = (() => {
   const crypto = require('crypto');
   const db = require('../core/core').database;
-  const { applyPins, applyNameExclusions, bookKey, applyReplaceRules, MAX_NAME_WORDS } = require('../ai/name-book');
+  const { applyPins, applyNameExclusions, bookKey, applyReplaceRules, isolateNamePrefixes, restoreNestedVoice, MAX_NAME_WORDS } = require('../ai/name-book');
 
   let H = null;
   const init = h => { H = h; };
@@ -1488,8 +1531,12 @@ const names = (() => {
         op,
         fn: t => {
           if (!mentions(t, key)) return t;
-          const res = book.apply(t);
-          return res !== t && res.replace(STRIP_MARKS, '') === t.replace(STRIP_MARKS, '') ? res : t;
+          const nested = restoreNestedVoice(t, t, book, undefined, { quotedNames: true });
+          if (nested !== t) return nested.replace(STRIP_MARKS, '') === t.replace(STRIP_MARKS, '') ? nested : t;
+          const applied = book.apply(t);
+          const res = isolateNamePrefixes(t, applied, book);
+          const plain = s => s.replace(STRIP_MARKS, '').replace(/\u0640/g, '');
+          return res !== t && plain(res) === plain(t) ? res : t;
         }
       };
     });

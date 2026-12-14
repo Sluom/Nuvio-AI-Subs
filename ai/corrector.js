@@ -13,7 +13,7 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreWholeVoice,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, restoreWholeVoice,
   bookKey
 } = require('./name-book');
 
@@ -1486,6 +1486,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
           }
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
+      // No dictionary: still honour the translator's own marks (an empty, incomplete book never unwraps or adds marks).
+      if (!book) { book = makeBook(new Map()); book.complete = false; }
       book = applyPins(book, pins);
       outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags, cues, blocked);
     } else {
@@ -1528,6 +1530,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     });
     outTexts = outTexts.map((t, i) => eligible[i] || nameHints[i] === 'whole'
       ? isolateNamePrefixes(cues[i].text, t, book, blocked, nameHints[i] === 'whole') : t);
+    outTexts = outTexts.map((t, i) => (eligible[i] ? restoreNestedVoice(cues[i].text, t, book, blocked) : t));
+    outTexts = outTexts.map((t, i) => (eligible[i] ? regluePrefixMarks(cues[i].text, t) : t));
 
     const changed = [];
     outTexts.forEach((t, i) => {
