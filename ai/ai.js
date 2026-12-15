@@ -798,7 +798,7 @@ function noteSubdlTokenDenial(response, requestError) {
     }
   } else if (response.data != null && !bytes) bodyState='unsupported-body';
   if (bodyState!=='scanned' || !/^application\/(?:json|[a-z0-9.+-]+\+json)(?:[;\s]|$)/i.test(type) ||
-      !process.env.SUBDL_V2_API_KEY?.trim() || /^challenge$/i.test(header('cf-mitigated'))) return;
+      !require('../sources/subdl-rescue').hasKey() || /^challenge$/i.test(header('cf-mitigated'))) return;
   let body;
   try { body=JSON.parse(raw); } catch { return; }
   // Evaluate machine fields only, never message text or arbitrary fields.
@@ -947,11 +947,10 @@ function unpackSubtitle(buffer, epInfo) {
 }
 async function rescueSubdlDownload(url, error, context, maxBytes=MAX_DOWNLOAD_BYTES) {
   if (!subdlTokenDenials.has(error)) return null;
-  const key=process.env.SUBDL_V2_API_KEY?.trim();
-  if (!key) return null;
   const subdl = require('../sources/subdl-rescue');
+  if (!subdl.hasKey()) return null;
   try {
-    const bytes = await subdl.rescue(url,key,context,downloadSubtitleFile,bytes=>{
+    const bytes = await subdl.rescue(url,context,downloadSubtitleFile,bytes=>{
       if (bytes[0]!==0x50 || bytes[1]!==0x4b || bytes.length>maxBytes) return false;
       try {
         const entries=subtitleZipEntries(bytes);
@@ -969,8 +968,8 @@ async function rescueSubdlDownload(url, error, context, maxBytes=MAX_DOWNLOAD_BY
 
 function downloadSubtitleWithRescue(url, headers, timeout, maxBytes, external) {
   const run = () => downloadSubtitleFile(url,headers,timeout,maxBytes,external,undefined,true);
-  if (external || !process.env.SUBDL_V2_API_KEY ||
-      typeof url!=='string' || !/^https:\/\/dl\.subdl\.com\//i.test(url)) return run();
+  if (external || typeof url!=='string' || !/^https:\/\/dl\.subdl\.com\//i.test(url) ||
+      !require('../sources/subdl-rescue').hasKey()) return run();
   return require('../sources/subdl-rescue').trackFetch(() => run().catch(async error=>{
     const bytes=await rescueSubdlDownload(url,error,null,maxBytes);
     if (bytes) return bytes;

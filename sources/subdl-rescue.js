@@ -67,7 +67,9 @@ const DOWNLOAD = 'https://dl.subdl.com';
 const MAX_HINTS = 4096;
 const MAX_ACTIVE = 32;
 const MAX_LOOKUP_PAGES = 4;
-const hints = new Map(), active = new Map(), lookups = new Map();
+const RESERVATION_WAIT_MS = 500;
+const ACCOUNT_BUSY = Symbol('subdl-account-busy');
+const hints = new Map(), active = new Map();
 const idOf = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id) ? id :
   Number.isSafeInteger(id) && id > 0 ? String(id) : '';
 const languageOf = value => typeof value === 'string' && /^[a-z]{2}$/i.test(value) ? value.toLowerCase() : '';
@@ -121,28 +123,74 @@ function json(bytes) {
   return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
 }
 
-let quota = null, reading = null, cooldown = 0;
-const remaining = now => quota?.reset > now ? quota.remaining : null;
+let configuredKeys, keyStates = [], downloadOwner = null, providerOwner = null;
+function accounts() {
+  const value = process.env.SUBDL_V2_API_KEY || '';
+  if (value !== configuredKeys) {
+    const previous = new Map(keyStates.map(state => [state.key, state]));
+    configuredKeys = value;
+    keyStates = [...new Set(value.split(',').map(key => key.trim()).filter(Boolean))]
+      .map(key => previous.get(key) || { key, quota: null, reading: null, inFlight: 0, drained: new Set(), cooldown: 0, lookups: new Map() });
+  }
+  return keyStates;
+}
+
+function hasKey() { return accounts().length > 0; }
+
 function quotaSnapshot(data, now) {
+  if (data?.status === false || data?.success === false) return null;
   const row = data?.usage?.downloads;
   const left = integer(row?.remaining);
-  if (left === null) return null; // No reliable allowance; do not spend a download.
+  if (left === null) return null;
   const resetValue = row.reset_at ?? row.resets_at ?? row.reset;
-  const numeric = integer(resetValue);
+  const numeric = typeof resetValue === 'string' && /^\d{13}$/.test(resetValue)
+    ? Number(resetValue) : integer(resetValue);
   const time = numeric !== null ? (numeric < 1e11 ? numeric * 1000 : numeric) :
     typeof resetValue === 'string' && resetValue.length <= 40 ? Date.parse(resetValue) : NaN;
-  return { remaining: left, reset: time > now && time <= now + 26 * 3600000 ? time : utcReset(now) };
+  // SubDL documents 00:00 UTC for daily account quotas. Even at reset we
+  // fetch /me again; the passage of time does not grant a download.
+  const reset = time > now && time <= now + 26 * 3600000 ? time : utcReset(now);
+  return { remaining: left, confirmedExhausted: left === 0, reset };
 }
-async function allowance(get) {
-  const now = Date.now();
-  if (quota?.reset > now) return quota;
-  if (!reading) {
-    reading = (async () => {
-      quota = quotaSnapshot(json(await get('/api/v2/me', 128 * 1024)), Date.now());
-      return quota;
-    })().finally(() => { reading = null; });
+
+function waitForDrain(account, wait) {
+  if (!account.inFlight || wait.used || wait.signal.aborted) return;
+  wait.used = true;
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      account.drained.delete(done);
+      wait.signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, RESERVATION_WAIT_MS);
+    account.drained.add(done);
+    wait.signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function releaseDownload(account) {
+  if (--account.inFlight) return;
+  downloadOwner = null;
+  for (const done of account.drained) done();
+}
+
+async function allowance(account, get, wait) {
+  const snapshot = account.quota;
+  if (snapshot?.reset > Date.now() && (snapshot.remaining > 0 || snapshot.confirmedExhausted)) return snapshot;
+  // A locally exhausted reservation is not evidence of account exhaustion.
+  // Do not read counters while a reserved download may still be uncounted.
+  if (account.inFlight) await waitForDrain(account, wait);
+  if (wait.signal.aborted || account.inFlight) return null;
+  const refreshed = account.quota;
+  if (refreshed?.reset > Date.now() && (refreshed.remaining > 0 || refreshed.confirmedExhausted)) return refreshed;
+  if (!account.reading) {
+    account.reading = (async () => {
+      account.quota = quotaSnapshot(json(await get('/api/v2/me', 128 * 1024)), Date.now());
+      return account.quota;
+    })().finally(() => { account.reading = null; });
   }
-  return reading;
+  return account.reading;
 }
 
 function subtitleRows(data, imdb) {
@@ -195,7 +243,7 @@ function nextPage(data, page, params) {
   return more && !next ? -1 : next;
 }
 
-async function lookupPage(params,get) {
+async function lookupPage(params,get,lookups) {
   const query = params.toString();
   let task=lookups.get(query);
   if (!task) {
@@ -205,7 +253,7 @@ async function lookupPage(params,get) {
   return task;
 }
 
-async function resolveId(url, context, get) {
+async function resolveId(url, context, get, lookups) {
   const saved = hints.get(url);
   if (saved?.conflict) return { detail:'conflicting_v1_ids' };
   if (saved?.id) return { id:saved.id }; // Same exact URL and explicit n_id in the same V1 result.
@@ -232,7 +280,7 @@ async function resolveId(url, context, get) {
       if (++requests > MAX_LOOKUP_PAGES) return { detail:'page_budget' };
       if (page===1) params.delete('page');
       else params.set('page',String(page));
-      const data = await lookupPage(params,get);
+      const data = await lookupPage(params,get,lookups);
       const list = subtitleRows(data,imdb);
       if (!list.shape) return { detail:'unexpected_search_shape' };
       for (const row of list.rows) {
@@ -259,53 +307,116 @@ function quotaError(error) {
   } catch { return false; }
 }
 
-async function attempt(url, key, context, transport, validate, maxBytes) {
+async function attempt(url, account, context, transport, validate, maxBytes, wait) {
+  const { signal } = wait;
   const now = Date.now();
-  if (remaining(now) === 0) { return { reason: 'daily_quota' }; }
-  if (cooldown > now) { return { reason: 'v2_cooldown' }; }
-  const signal = AbortSignal.timeout(10000);
-  const get = (path, limit) => transport(API + path, { Authorization: 'Bearer ' + key }, 4000, limit, false, signal);
+  if (account.quota?.reset > now && account.quota.confirmedExhausted) return { reason: 'daily_quota', exhausted: true };
+  if (account.cooldown > now) return { reason: 'v2_cooldown' };
+  const get = async (path, limit) => {
+    if (providerOwner && providerOwner.account !== account) await waitForDrain(providerOwner, wait);
+    if (signal.aborted || (providerOwner && providerOwner.account !== account)) throw ACCOUNT_BUSY;
+    const slot = providerOwner ??= { account, inFlight: 0, drained: new Set() };
+    slot.inFlight++;
+    try {
+      return await transport(API + path, { Authorization: 'Bearer ' + account.key }, 4000, limit, false, signal);
+    } finally {
+      if (!--slot.inFlight) {
+        providerOwner = null;
+        for (const done of slot.drained) done();
+      }
+    }
+  };
   let stage = 'resolve';
+  let state;
   try {
-    const { id } = await resolveId(url, context, get);
-    if (!id) { return { reason: 'identity_unverified' }; }
+    // Retain the exact identity path and its order for a fresh account.
+    // If a previous reservation used the last known slot, recheck first.
+    if (account.quota && account.quota.remaining === 0) {
+      stage = 'allowance';
+      state = await allowance(account, get, wait);
+      if (!state) {
+        if (signal.aborted) return { reason: 'allowance_stale' };
+        if (account.inFlight) return { reason: 'allowance_reserved' };
+        account.cooldown = Date.now() + 30000;
+        return { reason: 'quota_unverified' };
+      }
+      if (state !== account.quota || state.reset <= Date.now() || signal.aborted) return { reason: 'allowance_stale' };
+      if (state.confirmedExhausted) return { reason: 'daily_quota', exhausted: true };
+      stage = 'resolve';
+    }
+    const { id } = await resolveId(url, context, get, account.lookups);
+    if (!id) return { reason: 'identity_unverified' };
     stage = 'allowance';
-    const state = await allowance(get);
-    if (!state) { cooldown = Date.now() + 30000; return { reason: 'quota_unverified' }; }
-    if (state.reset <= Date.now() || signal.aborted) { return { reason: 'allowance_stale' }; }
-    // Reserve synchronously, across different subtitles too. Never refund
-    // a failed request blindly; the provider may already have counted it.
-    if (state.remaining <= 0) { return { reason: 'daily_quota' }; }
+    state = await allowance(account, get, wait);
+    if (state?.remaining === 0 && !state.confirmedExhausted) state = await allowance(account, get, wait);
+    if (downloadOwner && downloadOwner !== account) await waitForDrain(downloadOwner, wait);
+    if (providerOwner && providerOwner.account !== account) await waitForDrain(providerOwner, wait);
+    if (signal.aborted) return { reason: 'allowance_stale' };
+    if (!state) {
+      if (account.inFlight) return { reason: 'allowance_reserved' };
+      account.cooldown = Date.now() + 30000;
+      return { reason: 'quota_unverified' };
+    }
+    if (state !== account.quota || state.reset <= Date.now() || signal.aborted) return { reason: 'allowance_stale' };
+    if (state.confirmedExhausted) return { reason: 'daily_quota', exhausted: true };
+    if (state.remaining <= 0 || (downloadOwner && downloadOwner !== account) ||
+        (providerOwner && providerOwner.account !== account)) return { reason: 'allowance_reserved' };
     state.remaining--;
+    downloadOwner = account;
+    account.inFlight++;
     stage = 'download';
-    const bytes = await get('/api/v2/subtitles/' + encodeURIComponent(id) + '/download?format=zip', maxBytes);
+    let bytes;
+    try {
+      bytes = await get('/api/v2/subtitles/' + encodeURIComponent(id) + '/download?format=zip', maxBytes);
+    } finally { releaseDownload(account); }
     stage = 'validate';
-    if (!validate(bytes)) { return { reason: 'invalid_archive' }; }
+    if (!validate(bytes)) return { reason: 'invalid_archive' };
     return { bytes };
   } catch (error) {
+    if (error === ACCOUNT_BUSY) return { reason: signal.aborted ? 'allowance_stale' : 'allowance_reserved' };
     const status = error?.response?.status;
     if (stage === 'download' && (status === 429 || status === 403) && quotaError(error)) {
-      quota = { remaining: 0, reset: quota?.reset > Date.now() ? quota.reset : utcReset(Date.now()) };
-      return { reason: 'daily_quota' };
+      if (account.quota === state) account.quota = null;
+      try {
+        const verified = await allowance(account, get, wait);
+        if (verified?.confirmedExhausted && verified.reset > Date.now() && !signal.aborted) {
+          return { reason: 'daily_quota', exhausted: true };
+        }
+      } catch { /* Failure to confirm is never permission to change accounts. */ }
     }
     if (status === 429) {
       const retry = error.response.headers?.['retry-after'];
       const delay = integer(retry);
       const when = delay === null && typeof retry === 'string' && retry.length <= 40 ? Date.parse(retry) :
         Date.now() + (delay ?? 30) * 1000;
-      cooldown = Math.max(Date.now() + 1000, Number.isFinite(when) ? Math.min(when, utcReset(Date.now())) : Date.now() + 30000);
-    } else if (stage === 'allowance') cooldown = Date.now() + 30000;
+      account.cooldown = Math.max(Date.now() + 1000, Number.isFinite(when) ? Math.min(when, utcReset(Date.now())) : Date.now() + 30000);
+    } else if (stage === 'allowance') account.cooldown = Date.now() + 30000;
     return { reason: stage + (Number.isInteger(status) && status >= 400 && status <= 599 ? '_http_' + status : '_unavailable') };
   }
 }
 
-async function rescue(value, key, context, transport, validate, maxBytes) {
+async function attemptInOrder(url, allowed, context, transport, validate, maxBytes) {
+  const signal = AbortSignal.timeout(10000);
+  const wait = { used: false, signal };
+  let result = { reason: 'daily_quota' };
+  for (const account of allowed) {
+    if (signal.aborted) return { reason: 'allowance_stale' };
+    result = await attempt(url, account, context, transport, validate, maxBytes, wait);
+    if (!result.exhausted) break;
+  }
+  return result;
+}
+
+async function rescue(value, context, transport, validate, maxBytes) {
+  // Review candidate only. Deployment requires explicit SubDL authorization.
+  const allowed = accounts();
+  if (!allowed.length) return null;
   const url = archiveUrl(value);
   if (!url) { recordRescue(value, 'identity_unverified'); return null; }
   let task = active.get(url);
   if (!task) {
     if (active.size >= MAX_ACTIVE) { recordRescue(url, 'active_limit'); return null; }
-    task = attempt(url, key, context, transport, validate, maxBytes).finally(() => { active.delete(url); });
+    task = attemptInOrder(url, allowed, context, transport, validate, maxBytes).finally(() => { active.delete(url); });
     active.set(url, task);
   }
   const { bytes, reason } = await task;
@@ -314,4 +425,4 @@ async function rescue(value, key, context, transport, validate, maxBytes) {
   return recovered ? bytes : null;
 }
 
-module.exports = { remember, rememberTarget, rescue, withFetchLog, trackFetch, recordRescue };
+module.exports = { hasKey, remember, rememberTarget, rescue, withFetchLog, trackFetch, recordRescue };
