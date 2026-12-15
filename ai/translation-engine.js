@@ -6,7 +6,7 @@ function initScheduler() {
 
 const { alternate, raceTranslation } = module.exports.race;
 
-const CHUNK = 120;
+const CHUNK = 300;
 const MAX_WORKERS = 16;
 const GROUP = 8;
 const LAUNCH_DELAY_MS = 3000;
@@ -24,7 +24,7 @@ async function scheduleTranslation(items, keys, model, deps) {
   const long = items.length > LONG_THRESHOLD;
   const size = long ? LONG_CHUNK : CHUNK;
   const backup = alternate(model);
-  const { accepted, event, delay } = deps;
+  const { accepted, event, delay, takeKey } = deps;
   if (long) console.log(`[AI long] enabled | pending=${items.length} | base chunk=${size}`);
   await phase(items, model, backup);
   const missing = items.filter(it => !accepted(it.id));
@@ -35,61 +35,16 @@ async function scheduleTranslation(items, keys, model, deps) {
   await phase(missing, backup, null);
 
   async function phase(work, active, alternateModel) {
-    const { deadKeys, keyCooldowns, acquireKey, context, accept, request, recover, maxMissingRetries } = deps;
+    const { deadKeys, context, accept, request, recover, maxMissingRetries } = deps;
     const primary = [];
     for (let i = 0; i < work.length; i += size) primary.push(work.slice(i, i + size));
     const live = [...new Set(keys)].filter(k => !deadKeys.has(k));
     if (!live.length) return;
-    const now = Date.now();
-    const ready = live.filter(k => (keyCooldowns.get(k) || 0) <= now);
-    const cooling = live.filter(k => !ready.includes(k)).sort((a, b) => keyCooldowns.get(a) - keyCooldowns.get(b));
-    const anchor = ready.length ? await acquireKey(ready, 0) : null;
-    const offset = Math.max(0, ready.indexOf(anchor));
-    const ordered = [...ready.slice(offset), ...ready.slice(0, offset), ...cooling];
-    const keyLimit = Math.min(MAX_WORKERS, ordered.length);
-    const workers = long ? keyLimit : Math.min(keyLimit, primary.length);
+    const workers = Math.min(MAX_WORKERS, live.length, long ? MAX_WORKERS : primary.length);
     const first = Math.min(GROUP, workers);
     const second = workers - first;
-    const pools = second ? [ordered.slice(0, first), ordered.slice(first, workers)] : [ordered, []];
-    if (second) ordered.slice(workers).forEach((key, i) => pools[i % 2].push(key));
-
     const limits = [first, second], running = [0, 0], started = [false, false];
-    const leases = new Set(), waiters = new Set();
     let secondOpen = !second;
-    const wakeKeys = () => { for (const wake of waiters) wake(); };
-    async function takeKey(pool, signal) {
-      while (!signal?.aborted) {
-        const candidates = (secondOpen ? ordered : pool).filter(k => !deadKeys.has(k));
-        if (!candidates.length) return null;
-        const free = candidates.filter(k => !leases.has(k));
-        const now = Date.now();
-        const ready = free.filter(k => (keyCooldowns.get(k) || 0) <= now);
-        if (leases.size < (secondOpen ? keyLimit : GROUP) && ready.length) {
-          const local = ready.filter(k => pool.includes(k));
-          const key = await acquireKey(local.length ? local : ready, 0);
-          if (signal?.aborted) return null;
-          if (!key || leases.size >= (secondOpen ? keyLimit : GROUP) || leases.has(key) || deadKeys.has(key) ||
-              (keyCooldowns.get(key) || 0) > Date.now()) continue;
-          leases.add(key);
-          return { key, release() { leases.delete(key); wakeKeys(); } };
-        }
-        const wait = Math.min(...free.filter(k => (keyCooldowns.get(k) || 0) > now)
-          .map(k => keyCooldowns.get(k) - now));
-        await new Promise(resolve => {
-          let timer;
-          const wake = () => {
-            clearTimeout(timer);
-            waiters.delete(wake);
-            signal?.removeEventListener('abort', wake);
-            resolve();
-          };
-          waiters.add(wake);
-          signal?.addEventListener('abort', wake, { once: true });
-          if (Number.isFinite(wait)) timer = setTimeout(wake, wait);
-        });
-      }
-      return null;
-    }
 
     const choke = (batch, other) => {
       console.log(`[AI ${long ? 'long] sequential fallback' : 'hedge]'} ${active} -> ${other} | ${batch.length} lines`);
@@ -99,31 +54,27 @@ async function scheduleTranslation(items, keys, model, deps) {
       console.log(`[AI fallback-won] ${other} | ${batch.length} lines`);
       event({ kind: 'fallback-won', model: other, other: active });
     };
-    async function runShort(batch, pool) {
+    async function runShort(batch) {
       const ctx = context(batch);
       const run = (part, model, hooks) => recover(part, model, ctx, {
         ...hooks, onTransportFailure: hooks.onFailure, onFailure: undefined,
-        takeKey: signal => takeKey(pool, signal), splitMin: 1
+        takeKey, splitMin: 1
       });
       if (alternateModel) {
-        const map = await raceTranslation(batch, active, run, (a, b) => choke(batch, b), accept);
+        const map = await raceTranslation(batch, active, run, (a, b) => choke(batch, b), accept, true);
         if (map.size === batch.length && map.lastModel === alternateModel) won(batch, alternateModel);
       } else {
         await run(batch, active, { onProgress: delta => accept(delta, active) });
       }
     }
-    async function sendLong(batch, pool) {
+    async function sendLong(batch) {
       let current = active, failures = 0;
       const ctx = context(batch);
       for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
-        let key;
+        const before = failures;
         const reply = await request(batch, current, ctx, {
           attemptLimit: 1,
-          takeKey: async () => {
-            const lease = await takeKey(pool);
-            key = lease?.key;
-            return lease;
-          },
+          takeKey,
           onTransportFailure: () => { failures++; }
         });
         if (reply.status !== 'api_exhausted') return { ...reply, model: current };
@@ -131,7 +82,7 @@ async function scheduleTranslation(items, keys, model, deps) {
           current = alternateModel;
           choke(batch, current);
         }
-        if (attempt + 1 < REQUEST_ATTEMPTS && !deadKeys.has(key)) await delay(2000 + Math.random() * 2000);
+        if (attempt + 1 < REQUEST_ATTEMPTS && failures !== before) await delay(2000 + Math.random() * 2000);
       }
       return { status: 'api_exhausted' };
     }
@@ -151,6 +102,7 @@ async function scheduleTranslation(items, keys, model, deps) {
       }
       function defer(batch) {
         for (const it of batch) {
+          if (accepted(it.id)) continue;
           const count = retries.get(it.id) || 0;
           if (count < maxMissingRetries) {
             retries.set(it.id, count + 1);
@@ -166,8 +118,8 @@ async function scheduleTranslation(items, keys, model, deps) {
         else if (waiting.size) idleTimer = setTimeout(() => { flush('idle-timeout'); pump(); }, MISSING_WAIT_MS);
         pump();
       }
-      async function runLong(batch, pool) {
-        const reply = await sendLong(batch, pool);
+      async function runLong(batch) {
+        const reply = await sendLong(batch);
         if (reply.status === 'no_keys' || reply.status === 'api_exhausted') {
           console.log(`[AI long] defer to rescue: ${reply.status} | ${batch.length} lines`);
           return;
@@ -175,24 +127,24 @@ async function scheduleTranslation(items, keys, model, deps) {
         if ((reply.status === 'bad_ids' || reply.status === 'bad_format') && batch.length > 1) {
           const mid = Math.ceil(batch.length / 2);
           console.log(`[AI long] split malformed reply | ${batch.length} lines`);
-          await runLong(batch.slice(0, mid), pool);
-          await runLong(batch.slice(mid), pool);
+          await runLong(batch.slice(0, mid));
+          await runLong(batch.slice(mid));
           return;
         }
         const delta = reply.map || new Map();
         accept(delta, reply.model);
-        const missing = batch.filter(it => !delta.has(it.id));
+        if (reply.status === 'aborted') return;
+        const missing = batch.filter(it => !accepted(it.id));
         if (!missing.length && reply.model !== active) won(batch, reply.model);
         if (missing.length) defer(missing);
       }
       function pump() {
-        if (ordered.every(k => deadKeys.has(k))) {
+        if (live.every(k => deadKeys.has(k))) {
           primaryLeft -= primary.length;
           primary.length = queued.length = 0;
           waiting.clear();
         }
         for (let wave = 0; wave < (secondOpen ? 2 : 1); wave++) {
-          if ((secondOpen ? ordered : pools[wave]).every(k => deadKeys.has(k))) continue;
           while (running[wave] < limits[wave] && (queued.length || primary.length)) {
             const isPrimary = !queued.length;
             const job = isPrimary ? { batch: primary.shift() } : queued.shift();
@@ -202,7 +154,7 @@ async function scheduleTranslation(items, keys, model, deps) {
               console.log(`[AI${long ? ' long' : ''} wave ${wave + 1}/${second ? 2 : 1}] ${active} | up to ${Math.min(limits[wave], 1 + primary.length + queued.length)} workers | ${size} lines per base batch`);
             }
             running[wave]++;
-            void (long ? runLong : runShort)(job.batch, pools[wave]).catch(e => {
+            void (long ? runLong : runShort)(job.batch).catch(e => {
               console.log(`[AI scheduler] batch failed | ${active} | ${e?.name || 'Error'}`);
             }).finally(() => {
               running[wave]--;
@@ -218,7 +170,6 @@ async function scheduleTranslation(items, keys, model, deps) {
       }
       if (second) waveTimer = setTimeout(() => {
         secondOpen = true;
-        wakeKeys();
         pump();
       }, long ? LONG_LAUNCH_DELAY_MS : LAUNCH_DELAY_MS);
       pump();
@@ -389,13 +340,15 @@ function selectAiModel(enabled, original, selected, batch) {
 }
 
 // Only this coordinator passes accepted race results to the line-cache owner.
-async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}) {
+async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}, detachTransport = false) {
   const other = alternate(primary);
   if (!other) return recover(items, primary, {});
   const controllers = [new AbortController(), new AbortController()];
   const wanted = new Set(items.map(it => it.id));
   const collected = new Map();
   let failures = 0, hedge = null, lastModel = null;
+  let complete;
+  const completed = detachTransport ? new Promise(resolve => { complete = resolve; }) : null;
   const accept = (delta, model) => {
     const fresh = new Map();
     for (const [id, text] of delta) if (wanted.has(id) && text && !collected.has(id)) {
@@ -413,29 +366,41 @@ async function raceTranslation(items, primary, recover, onHedge = () => {}, onAc
         onProgress: delta => {
           if (controllers[idx].signal.aborted) return;
           accept(delta, model);
-          if (collected.size === wanted.size) controllers[1 - idx].abort();
+          if (collected.size === wanted.size) {
+            controllers[1 - idx].abort();
+            complete?.(Object.assign(collected, { lastModel }));
+          }
         }
       });
-      if (!controllers[idx].signal.aborted) accept(map, model);
+      if (!controllers[idx].signal.aborted) {
+        accept(map, model);
+        if (collected.size === wanted.size) complete?.(Object.assign(collected, { lastModel }));
+      }
     } catch (e) {
       if (!controllers[idx].signal.aborted) throw e;
     }
   };
-  try {
-    await run(items, primary, 0, () => {
-      if (++failures !== 2 || hedge || controllers[0].signal.aborted || collected.size === wanted.size) return;
-      onHedge(primary, other);
-      hedge = run(items.filter(it => !collected.has(it.id)), other, 1).then(() => null, error => error);
-    });
-    if (collected.size === wanted.size) controllers[1].abort();
-    if (hedge) {
-      const error = await hedge;
-      if (error && collected.size < wanted.size) throw error;
+  const drain = async () => {
+    try {
+      await run(items, primary, 0, () => {
+        if (++failures !== 2 || hedge || controllers[0].signal.aborted || collected.size === wanted.size) return;
+        onHedge(primary, other);
+        hedge = run(items.filter(it => !collected.has(it.id)), other, 1).then(() => null, error => error);
+      });
+      if (collected.size === wanted.size) controllers[1].abort();
+      if (hedge) {
+        const error = await hedge;
+        if (error && collected.size < wanted.size) throw error;
+      }
+      return Object.assign(collected, { lastModel });
+    } finally {
+      controllers.forEach(c => c.abort());
     }
-    return Object.assign(collected, { lastModel });
-  } finally {
-    controllers.forEach(c => c.abort());
-  }
+  };
+  const result = drain();
+  // The winning branch owns the rows; a losing HTTP request keeps its lease
+  // until transport finishes, but must not delay the next batch or round.
+  return completed ? Promise.race([completed, result]) : result;
 }
 
 const bothModelsFailed = (result, attempted) =>

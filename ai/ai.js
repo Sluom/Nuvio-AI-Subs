@@ -1,6 +1,7 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
+const { configuredProbeKeys, createKeyPool, createModelProbe } = require('./gemini-work');
 const { runNameGuard, prepareNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
 const { validateArabicTranslation } = require('./translation-engine').quality;
@@ -148,10 +149,17 @@ function cooldownForStatus(status) {
   if (status === 0) return 2000;
   return 60000;
 }
-function shortErr(e) {
-  const m = e?.response?.data?.error?.message || e?.message || '';
-  return String(m).replace(/\s+/g, ' ').slice(0, 140);
-}
+const selectProbedModel = createModelProbe({
+  alternate: alternateAiModel, isGeminiAuthFailure, cooldownForStatus,
+  request: (model, key, timeout, signal) =>
+    axios.post(`${DEFAULT_GEMINI_API_URL}/models/${encodeURIComponent(model)}:generateContent`, {
+      contents: [{ parts: [{ text: 'Reply with OK.' }] }],
+      generationConfig: { maxOutputTokens: 16 }
+    }, {
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
+      timeout, signal, httpAgent, httpsAgent, maxRedirects: 0, maxContentLength: 16384
+    })
+});
 function fixArabicEncoding(buffer) {
   if (!buffer || !Buffer.isBuffer(buffer)) return buffer;
   if (buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b) return buffer;
@@ -449,17 +457,25 @@ const SAFETY_SETTINGS_OFF = [
   { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' }
 ];
-async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false, signal }) {
+async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false, signal, takeKey }) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   for (let attempt = 0; attempt < attempts; attempt++) {
     const remaining = deadline - Date.now();
     if (signal?.aborted || remaining <= 2000) return { status: 'deadline', text: '' };
     const abort = quiet && Number.isFinite(remaining) ? new AbortController() : null;
     const timer = abort ? setTimeout(() => abort.abort(), Math.max(0, remaining - 2000)) : null;
-    let activeKey;
-    try { activeKey = await acquireKey(keysArray, remaining, signal && abort ? AbortSignal.any([signal,abort.signal]) : signal ?? abort?.signal); }
-    finally { if (timer) clearTimeout(timer); }
-    if (signal?.aborted || (quiet && deadline - Date.now() <= 2000)) return { status: 'deadline', text: '' };
+    const gate = signal && abort ? AbortSignal.any([signal, abort.signal]) : signal ?? abort?.signal;
+    let activeKey, lease;
+    try {
+      if (takeKey) {
+        lease = await takeKey(gate, remaining);
+        activeKey = lease?.key;
+      } else activeKey = await acquireKey(keysArray, remaining, gate);
+    } finally { if (timer) clearTimeout(timer); }
+    if (signal?.aborted || (quiet && deadline - Date.now() <= 2000)) {
+      lease?.release();
+      return { status: 'deadline', text: '' };
+    }
     if (!activeKey) return { status: 'no_keys', text: '' };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
@@ -487,20 +503,22 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
       const status = e.response?.status || 0;
       if (isGeminiAuthFailure(e)) {
         deadKeys.add(activeKey);
-        if (!quiet) console.log(`[مفتاح ميت] ...${cleanKey.slice(-4)} (status:${status}) ${shortErr(e)}`);
+        if (!quiet) console.log(`[مفتاح ميت] (status:${status})`);
         continue;
       }
       if (isGeminiConfigError(e)) {
-        if (!quiet) console.log(`[إعداد موديل] ${cleanModel} (status:${status}) ${shortErr(e)}`);
+        if (!quiet) console.log(`[إعداد موديل] ${cleanModel} (status:${status})`);
         return { status: 'config_error', text: '' };
       }
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Date.now() + cd);
-      if (!quiet) console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
+      if (!quiet) console.log(`[تبريد طارئ] -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       if (!quiet) noteApiError(status, cleanModel);
       if (status === 429 && stopOn429) return { status: 'rate_limited', text: '' };
-      if (attempt < attempts - 1) await delay(1000 + Math.random() * 1000);
+    } finally {
+      lease?.release();
     }
+    if (attempt < attempts - 1) await delay(1000 + Math.random() * 1000);
   }
   return { status: 'api_exhausted', text: '' };
 }
@@ -509,22 +527,23 @@ async function translateChunkStrict(items, keysArray, modelName, castPromptBlock
   const isGemini3 = isGemini3Model(cleanModel);
   const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
   if (isGemini3) { generationConfig.thinkingConfig = { thinkingLevel: 'minimal' }; }
-  const ctxBlock = ctx && (ctx.before.length || ctx.after.length)
-    ? `
-15. CONTEXT (READ-ONLY): The lines below are NOT part of the content to translate. Use them ONLY to understand sentences that continue across entries, who is speaking, and references to people/places/objects.
-   - NEVER translate, modify, or output any context line.
-   - Do NOT apply any formatting rule (parentheses, quotation marks, brackets, narration quotes) to context lines.
-context_before: ${JSON.stringify(ctx.before)}
-context_after: ${JSON.stringify(ctx.after)}
-`
-    : '';
   const srcName = srcLang === 'he' ? 'Hebrew' : srcLang === 'hi' ? 'Hindi' : '';
   const rule8b = srcName
     ? `8c. PUNCTUATION IN ARABIC ORDER: Hebrew subtitle files often store punctuation in visual order (a leading "?" or "." , a trailing dialogue dash "-"). Ignore where the source puts punctuation. In the Arabic output, a dialogue dash "-" always goes at the START of its line, and "؟" "!" "." always go at the END of the sentence.
 8d. NO SQUARE BRACKETS: Never output the characters [ or ] anywhere (this overrides rule 4). Translate bracketed tags and on-screen text without the brackets.
 8b. SOURCE-GRAMMAR GENDER (this takes priority over the hint mechanism above, which is not used for this track): the source language is ${srcName}, and it marks gender in verbs, adjectives and participles (Hebrew: הולך/הולכת, בוא/בואי, עייף/עייפה; Hindi: जा रहे हो/जा रही हो, थका/थकी). Read the gender of the speaker and of the person addressed from these forms and use the matching Arabic gendered verbs, adjectives and pronouns. Write the Arabic with NO diacritics at all (no fatha/kasra on endings: write أنت, بيتك, لك, عندك).`
     : '';
-  const prompt = `You will receive a JSON array of subtitle entries. Each entry is an object: {"id": <number>, "text": "<subtitle text>"} and may also include "g": a hint code.
+  const buildPrompt = (items, ctx) => {
+    const ctxBlock = ctx && (ctx.before.length || ctx.after.length)
+      ? `
+15. CONTEXT (READ-ONLY): The lines below are NOT part of the content to translate. Use them ONLY to understand sentences that continue across entries, who is speaking, and references to people/places/objects.
+   - NEVER translate, modify, or output any context line.
+   - Do NOT apply any formatting rule (parentheses, quotation marks, brackets, narration quotes) to context lines.
+context_before: ${JSON.stringify(ctx.before)}
+context_after: ${JSON.stringify(ctx.after)}
+`
+      : '';
+    return `You will receive a JSON array of subtitle entries. Each entry is an object: {"id": <number>, "text": "<subtitle text>"} and may also include "g": a hint code.
 "g" = two letters: the first letter is the SPEAKER's gender, the second letter is the gender of the person being ADDRESSED. If the entry holds several speaker turns (lines starting with "-"), "g" has one two-letter code per turn, separated by "/", in the same order as the turns (for example "FM/MF"): apply each code only to its own turn. M = male, F = female, G = group or mixed, U = unknown, N = none. Never output "g".
 Translate the "text" of every entry to Arabic while:
 1. Returning a JSON array of objects in the exact same shape: [{"id": <same number>, "text": "<Arabic translation>"}].
@@ -550,6 +569,7 @@ Do NOT include acknowledgements, explanations, notes or alternative translations
 Output ONLY A VALID JSON ARRAY OF OBJECTS {"id","text"}, nothing else.
 Content to translate:
 ${JSON.stringify(items)}`;
+  };
   const attempts = hooks.attemptLimit ?? 4;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
@@ -559,8 +579,14 @@ ${JSON.stringify(items)}`;
     if (!activeKey) return { status: 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
-    hooks.onAttempt?.(cleanModel);
     try {
+      // Nothing may yield between this snapshot and dispatch. Only these IDs
+      // may be accepted, even if a provider returns earlier rows too.
+      const sent = hooks.accepted ? items.filter(it => !hooks.accepted(it.id)) : items;
+      if (!sent.length) return { status: 'aborted', map: new Map() };
+      const actualContext = hooks.context ? hooks.context(sent) : ctx;
+      const prompt = buildPrompt(sent, actualContext);
+      hooks.onAttempt?.(cleanModel);
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig,
@@ -568,42 +594,47 @@ ${JSON.stringify(items)}`;
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
         timeout: 60000,
-        ...(hooks.signal ? { signal: hooks.signal } : {}),
+        ...(!hooks.accepted && hooks.signal ? { signal: hooks.signal } : {}),
         httpAgent, httpsAgent,
         maxContentLength: MAX_AI_RESPONSE_BYTES
       });
       const parts = r.data?.candidates?.[0]?.content?.parts || [];
       const responseText = parts.map(p => p?.text || '').join('');
+      if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
       const rawTexts = AI_LOG_REJECTED_LINES && hooks.onLanguageReject ? new Map() : null;
       const map = parseIdTranslations(responseText, true, rawTexts);
       if (map) {
-        const allowedIds = new Set(items.map(i => i.id));
+        const allowedIds = new Set(sent.map(i => i.id));
         let extraIds = 0;
         for (const id of map.keys()) if (!allowedIds.has(id)) extraIds++;
-        if (extraIds > Math.max(3, Math.floor(items.length * 0.02))) {
-          console.log(`[حارس الأرقام] الرد فيه ${extraIds} رقم ما طلبته (من ${items.length}). أرفضه.`);
+        if (extraIds > Math.max(3, Math.floor(sent.length * 0.02))) {
+          console.log(`[حارس الأرقام] الرد فيه ${extraIds} رقم ما طلبته (من ${sent.length}). أرفضه.`);
           hooks.onFailure?.();
           return { status: 'bad_ids', map: new Map() };
         }
-        if (items.length >= 80) console.log(`[Success] chunk ${items.length} via ...${cleanKey.slice(-4)} (${map.size} رجعت)`);
+        if (hooks.accepted) for (const id of map.keys()) if (!allowedIds.has(id)) map.delete(id);
+        if (sent.length >= 80) console.log(`[Success] chunk ${sent.length} via ${cleanModel} (${map.size} رجعت)`);
         return { status: 'ok', map, ...(rawTexts ? { rawTexts } : {}) };
       }
       hooks.onFailure?.();
       return { status: 'bad_format', map: new Map() };
     } catch (e) {
-      if (hooks.signal?.aborted) return { status: 'aborted', map: new Map() };
+      const late = hooks.signal?.aborted;
+      if (late && !hooks.accepted) return { status: 'aborted', map: new Map() };
       const status = e.response?.status || 0;
       if (isGeminiAuthFailure(e)) {
         deadKeys.add(activeKey);
+        if (late) return { status: 'aborted', map: new Map() };
         hooks.onFailure?.();
-        console.log(`[مفتاح ميت] ...${cleanKey.slice(-4)} (status:${status}) ${shortErr(e)}`);
+        console.log(`[مفتاح ميت] (status:${status}) ${cleanModel}`);
         continue;
       }
-      hooks.onTransportFailure?.();
       const cd = cooldownForStatus(status);
-      keyCooldowns.set(activeKey, Date.now() + cd);
+      keyCooldowns.set(activeKey, Math.max(keyCooldowns.get(activeKey) || 0, Date.now() + cd));
+      if (late) return { status: 'aborted', map: new Map() };
+      hooks.onTransportFailure?.();
       hooks.onFailure?.();
-      console.log(`[تبريد طارئ] ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status}) ${shortErr(e)}`);
+      console.log(`[تبريد طارئ] ${cleanModel} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       noteApiError(status, cleanModel);
     } finally {
       lease?.release();
@@ -619,7 +650,7 @@ function acceptedTranslations({ map, rawTexts }, pending, hooks, model) {
   const delta = new Map();
   const wanted = new Map(pending.map(it => [it.id, it.text]));
   for (const [id, text] of map) {
-    if (!wanted.has(id)) continue;
+    if (!wanted.has(id) || hooks.accepted?.(id)) continue;
     const reason = validateArabicTranslation(hooks.originalForId?.(id) ?? wanted.get(id), text);
     if (reason) hooks.onLanguageReject?.(id, reason, rawTexts?.get(id) ?? text, model);
     else delta.set(id, text);
@@ -631,6 +662,8 @@ async function translateItemsWithRecovery(items, keysArray, modelName, castPromp
   if (!items || items.length === 0) return done;
   let pending = items;
   for (let round = 0; round <= MAX_MISSING_RETRIES && pending.length > 0 && !hooks.signal?.aborted; round++) {
+    pending = pending.filter(it => !hooks.accepted?.(it.id));
+    if (!pending.length) break;
     const result = await translateChunkStrict(pending, keysArray, modelName, castPromptBlock, ctx, srcLang, hooks);
     if (result.status === 'aborted') break;
     if (result.status === 'api_exhausted' || result.status === 'no_keys') {
@@ -657,7 +690,7 @@ async function translateItemsWithRecovery(items, keysArray, modelName, castPromp
       hooks.onProgress?.(delta);
     }
     const before = pending.length;
-    pending = pending.filter(it => !done.has(it.id));
+    pending = pending.filter(it => !done.has(it.id) && !hooks.accepted?.(it.id));
     if (pending.length > 0 && round < MAX_MISSING_RETRIES) {
       console.log(`[إعادة الناقص 🔁] ناقص ${pending.length} من ${before}. أعيد طلبهم فقط...`);
     }
@@ -1104,6 +1137,31 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const resume = !!(guardOptions?.resume || state?.existed || ((fromCache || invalidCached.size) && toDo.length) || (fromCache && removed.size));
   if (fromCache > 0) console.log(`[كاش الأسطر] ${fromCache} سطر جاهز من قبل، أترجم الباقي (${toDo.length}) فقط.`);
   console.log(`[AI recovery] ${state?.rebuild ? 'rebuild' : resume ? 'resume' : 'new'} | missingBefore=${toDo.length} sdh=${removed.size} invalidCache=${invalidCached.size}`);
+  const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
+  // Keep the external-library any-script entry outside this AI scheduler.
+  const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
+  let takeKey, selectedModel = primary;
+  const modelEvent = ev => {
+    if (!guardOptions?.notifyCtx) return;
+    try { require('../telegram/tgnotify').notify.modelEvent({ ...guardOptions.notifyCtx, ...ev }); } catch {}
+  };
+  if (scheduled) {
+    const work = guardOptions?.keyWork || {};
+    const probeKeys = work.probeKeys ??= configuredProbeKeys();
+    keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(key => key && !probeKeys.includes(key)))];
+    takeKey = work.takeKey ??= createKeyPool(keysArray, { acquireKey, deadKeys, keyCooldowns });
+    if (toDo.length && aliveKeyCount(keysArray) && probeKeys.length === 2) {
+      const choices = work.probeChoices ??= new Map();
+      if (!choices.has(primary)) {
+        choices.set(primary, selectProbedModel(primary, probeKeys).then(chosen => {
+          if (chosen !== primary) modelEvent({ kind: 'provider-rescue', model: primary, other: chosen });
+          return chosen;
+        }));
+      }
+      selectedModel = await choices.get(primary);
+    }
+  }
+  const withWorkKey = args => callGeminiText({ ...args, takeKey });
   const { enhancedCastPrompt, annotationSummary, regIndex, sdhRemovedIds } = await analyzeSubtitlesGender({
     cues,
     toDo,
@@ -1114,7 +1172,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     resume,
     enableGender: ENABLE_GENDER_ANALYSIS && !GENDER_SOURCE_LANGS.has(srcLang),
     deps: {
-      callGeminiText,
+      callGeminiText: withWorkKey,
       runConcurrentPool,
       aliveKeyCount,
       normalizeGeminiModelId,
@@ -1155,26 +1213,21 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       preparation?.enqueue(fresh);
     }
   };
-  const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
-  // External-library translation opts into any-script mode and keeps its existing scheduler.
-  const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
   const validator = { originalForId: id => originals[id], onLanguageReject: rejected };
   try {
   if (scheduled) {
-    const withTracking = hooks => ({ ...hooks, ...validator, onAttempt: name => attemptedModels.add(name) });
-    await scheduleTranslation(toDo, keysArray, primary, {
-      deadKeys, keyCooldowns, acquireKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
-      accepted: id => results[id] != null, accept,
-      context: batch => buildChunkContext(cues, batch),
-      event: ev => {
-        if (!guardOptions?.notifyCtx) return;
-        try { require('../telegram/tgnotify').notify.modelEvent({ ...guardOptions.notifyCtx, ...ev }); } catch (e) {}
-      },
+    const accepted = id => results[id] != null;
+    const context = batch => buildChunkContext(cues, batch);
+    const guarded = { ...validator, accepted };
+    const withTracking = hooks => ({ ...hooks, ...guarded, context, onAttempt: name => attemptedModels.add(name) });
+    await scheduleTranslation(toDo, keysArray, selectedModel, {
+      deadKeys, takeKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
+      accepted, accept, context, event: modelEvent,
       recover: (batch, model, ctx, hooks) =>
         translateItemsWithRecovery(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks)),
       request: async (batch, model, ctx, hooks) => {
         const reply = await translateChunkStrict(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks));
-        if (reply.status === 'ok') reply.map = acceptedTranslations(reply, batch, validator, model);
+        if (reply.status === 'ok') reply.map = acceptedTranslations(reply, batch, guarded, model);
         return reply;
       }
     });
@@ -1267,7 +1320,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         primary, backup,
         batchSize: AI_NAME_GUARD_BATCH_SIZE, concurrency: AI_NAME_GUARD_CONCURRENCY,
         maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
-        verify: canVerify ? ({model,deadline,signal,prompt}) => callGeminiText({
+        verify: canVerify ? ({model,deadline,signal,prompt}) => withWorkKey({
           modelName:model, deadline, signal, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
           generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192,
             thinkingConfig:{thinkingLevel:'minimal'}}
@@ -1389,7 +1442,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   }
   console.log(`[Nuvio] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
-    cast, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
+    cast, keyWork: extraKeys.aiKeyWork, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
     notifyCtx: targetId ? { label: 'SRT', trackNum: extraKeys.trackNum, targetId } : null,
     diagnostic: { targetId, format: 'SRT', trackNum: extraKeys.trackNum, sourceTexts }
   });
@@ -1433,7 +1486,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
-    cast, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
+    cast, keyWork: extraKeys.aiKeyWork, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
     notifyCtx: targetId ? { label: 'ASS', trackNum: extraKeys.trackNum, targetId } : null,
     diagnostic: { targetId, format: 'ASS', trackNum: extraKeys.trackNum, sourceTexts }
   });
