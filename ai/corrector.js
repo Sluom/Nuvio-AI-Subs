@@ -400,7 +400,6 @@ function fixForeignLeak(orig, out) {
 }
 const LEAD_TAGS = /^(?:\{[^}]*\}|<[^>]*>|\s)*/;
 const LINE_SPLIT = /\\+[nN]|\r?\n/;
-const UNRESTORABLE_SOURCE_TAGS = Symbol();
 function restoreTags(orig, out) {
   const vis = l => l.replace(TAG_RE, '').trim();
   const o = String(orig == null ? '' : orig).split(LINE_SPLIT).map(l => l.trim()).filter(l => l && vis(l));
@@ -412,7 +411,7 @@ function restoreTags(orig, out) {
     const rest = o[i].slice(lead.length);
     const tail = rest.match(TAIL_TAGS)[0];
     const body = rest.slice(0, rest.length - tail.length);
-    if (TAG_ONE.test(body)) return UNRESTORABLE_SOURCE_TAGS;
+    if (TAG_ONE.test(body)) return null;
     res.push(lead.trim() + n[i].replace(TAG_RE, '').trim() + tail.trim());
   }
   return res.join('\n');
@@ -792,11 +791,10 @@ function createCorrectionKeyPool(keys) {
 async function correctChunkStrict(items, keysArray, modelName, ctx = null, hook = null) {
   const cleanModel = isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
-  const buildPrompt = (items, ctx) => {
-    const ctxBlock = ctx && (ctx.before.length || ctx.after.length || ctx.between?.length)
-      ? `\nCONTEXT (READ-ONLY): Use these lines ONLY to understand if a sentence continues across entries.\ncontext_before: ${JSON.stringify(ctx.before)}\ncontext_after: ${JSON.stringify(ctx.after)}\n${ctx.between?.length ? `context_between (original cue ids, read-only; NEVER return these ids): ${JSON.stringify(ctx.between)}\n` : ''}`
-      : '';
-    return `You will receive a JSON array of Arabic subtitle entries: {"id": <number>, "text": "<Arabic words>"}. Some entries also have "q" (a quotation hint, see rule 7).
+  const ctxBlock = ctx && (ctx.before.length || ctx.after.length)
+    ? `\nCONTEXT (READ-ONLY): Use these lines ONLY to understand if a sentence continues across entries.\ncontext_before: ${JSON.stringify(ctx.before)}\ncontext_after: ${JSON.stringify(ctx.after)}\n`
+    : '';
+  const prompt = `You will receive a JSON array of Arabic subtitle entries: {"id": <number>, "text": "<Arabic words>"}. Some entries also have "q" (a quotation hint, see rule 7).
 Most punctuation of every entry was REMOVED on purpose. What was kept: the speaker dashes "-", the line-break markers \\N, any "...", and any "?", "!", "؟" or ":" that stands at the very end of a line.
 Your job: write the punctuation of each entry from scratch, correctly, in logical Unicode order for modern right-to-left Arabic.
 
@@ -820,9 +818,7 @@ Output: [{"id": 1, "text": "هل أخبرت \\"مصطفى\\" عن شركة (أب
 ${ctxBlock}
 Content to punctuate:
 ${JSON.stringify(items)}`;
-  };
   if (isMistralModel(cleanModel)) {
-    const prompt = buildPrompt(items, ctx);
     if (!mistralAuthorized(keysArray)) return { status: 'no_keys', map: new Map() };
     for (let attempt = 0; attempt < 4; attempt++) {
       const r = await mistralClient.request(prompt, { expectedOutputTokens: estimateTokens(JSON.stringify(items)) + 256, cancelled: () => !!hook?.cancelled, onAttempt: () => hook?.attempted?.add(cleanModel) });
@@ -848,7 +844,6 @@ ${JSON.stringify(items)}`;
     }
     return { status: 'api_exhausted', map: new Map() };
   }
-  let prompt;
   const attempts = hook?.attemptLimit ?? GEMINI_CORRECTION_ATTEMPTS;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (hook && hook.cancelled) return { status: 'cancelled', map: new Map() };
@@ -858,17 +853,6 @@ ${JSON.stringify(items)}`;
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
     try {
       if (hook?.cancelled) return { status: 'cancelled', map: new Map() };
-      // A sibling may have saved results while this attempt waited for a key.
-      // No await between this snapshot and transport; parse against exactly what was sent.
-      if (hook?.progress) {
-        const missing = items.filter(it => !hook.progress.done(it.id));
-        if (!missing.length) return { status: 'cancelled', map: new Map() };
-        if (missing.length !== items.length) {
-          items = missing;
-          prompt = undefined;
-        }
-      }
-      prompt ??= buildPrompt(items, hook?.progress ? hook.progress.context(items) : ctx);
       hook?.attempted?.add(cleanModel);
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
@@ -921,12 +905,8 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
   let pending = items;
   for (let round = 0; round <= MAX_MISSING_RETRIES && pending.length > 0; round++) {
     if (hook && hook.cancelled) break;
-    if (hook?.progress) pending = pending.filter(it => !hook.progress.done(it.id));
-    if (!pending.length) break;
     const result = await correctChunkStrict(pending, keysArray, modelName, ctx, hook);
-    if (result.status === 'cancelled' || hook?.cancelled) break;
-    if (hook?.progress) pending = pending.filter(it => !hook.progress.done(it.id));
-    if (!pending.length) break;
+    if (result.status === 'cancelled') break;
     if (result.status === 'api_exhausted' || result.status === 'no_keys') {
       console.log(`[تجاوز طارئ - مصحح] (${shortModel(modelName)}) مختنق. تأجيل (${pending.length}) سطر لجولة الإنقاذ.`);
       break;
@@ -943,19 +923,12 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
     }
     if (result.status === 'ok') {
       const wanted = new Set(pending.map(it => it.id));
-      const sentModel = isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName);
       for (const [id, text] of result.map) {
-        if (!wanted.has(id) || !text) continue;
-        if (hook?.progress) hook.progress.take(id, text, sentModel);
-        else {
-          done.set(id, text);
-          done.modelById.set(id, sentModel);
-        }
+        if (wanted.has(id) && text) { done.set(id, text); done.modelById.set(id, isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName)); }
       }
-      hook?.progress?.flush();
     }
     const before = pending.length;
-    pending = pending.filter(it => hook?.progress ? !hook.progress.done(it.id) : !done.has(it.id));
+    pending = pending.filter(it => !done.has(it.id));
     if (pending.length > 0 && round < MAX_MISSING_RETRIES) {
       console.log(`[إعادة الناقص - مصحح 🔁] ناقص ${pending.length} من ${before}. أعيد طلبهم فقط...`);
     }
@@ -964,57 +937,51 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
 }
 const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
-function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool, progress) {
+function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
   const fbModel = fallbackModelOf(primaryModel);
+  const ids = items.map(it => it.id);
+  const isComplete = m => !!m && ids.every(id => m.get(id));
   const primary = new AbortController(), fallback = new AbortController();
+  const priHook = { get cancelled() { return primary.signal.aborted; }, signal: primary.signal, fails: 0, onFail: null, attempted, pool };
+  const fbHook = { get cancelled() { return fallback.signal.aborted; }, signal: fallback.signal, attempted, pool };
   return new Promise(resolve => {
-    let priDone = false, fbDone = false, fbStarted = false, settled = false;
-    const finish = winner => {
+    let priMap = null, fbMap = null, fbStarted = false, settled = false;
+    const finish = (map, winner) => {
       if (settled) return;
       settled = true;
-      // Signals stop queued attempts only. In-flight HTTP keeps its key lease.
       if (winner === 'fb') {
         primary.abort();
-        console.log(`\u200F[طلب احتياطي ✅] (${shortModel(fbModel)}) أكمل الدفعة (${items.length} سطر).`);
+        console.log(`\u200F[طلب احتياطي ✅] (${shortModel(fbModel)}) أنجز الدفعة (${items.length} سطر) قبل (${shortModel(primaryModel)}).`);
         notifyModel({ ...ntf, kind: 'fallback-won', model: shortModel(fbModel), other: shortModel(primaryModel) });
       } else if (winner === 'pri') {
         fallback.abort();
-        if (fbStarted) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) أكمل الدفعة ⟵ ألغيت محاولات الاحتياطي الباقية.`);
+        if (fbStarted) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) فاز أولاً ⟵ ألغيت الاحتياطي.`);
       }
-      resolve();
+      resolve(map);
     };
-    const makeHook = (controller, side) => ({
-      get cancelled() { return controller.signal.aborted; }, signal: controller.signal, attempted, pool,
-      progress: {
-        ...progress,
-        flush() {
-          progress.flush();
-          if (items.every(it => progress.done(it.id))) finish(side);
-        }
+    const check = () => {
+      if (settled) return;
+      if (isComplete(priMap)) return finish(priMap, 'pri');
+      if (isComplete(fbMap)) return finish(fbMap, 'fb');
+      if (priMap !== null && (!fbStarted || fbMap !== null)) {
+        const merged = new Map(fbMap || []);
+        merged.modelById = new Map(fbMap?.modelById || []);
+        for (const [id, text] of priMap) if (text) { merged.set(id, text); merged.modelById.set(id, priMap.modelById?.get(id) || primaryModel); }
+        finish(merged, 'merge');
       }
-    });
-    const priHook = makeHook(primary, 'pri'), fbHook = makeHook(fallback, 'fb');
-    let failures = 0;
+    };
     priHook.onFail = () => {
-      if (++failures !== HEDGE_AFTER_FAILS || fbStarted || settled || priHook.cancelled) return;
+      if (++priHook.fails !== HEDGE_AFTER_FAILS || fbStarted || settled) return;
       fbStarted = true;
-      const missing = items.filter(it => !progress.done(it.id));
-      if (!missing.length) return finish('pri');
-      console.log(`\u200F[طلب احتياطي 🏇] (${shortModel(primaryModel)}) اختنق ${HEDGE_AFTER_FAILS} مرات ⟵ شغّلت (${shortModel(fbModel)}) بالتوازي لهالدفعة (${missing.length} سطر).`);
+      console.log(`\u200F[طلب احتياطي 🏇] (${shortModel(primaryModel)}) اختنق ${HEDGE_AFTER_FAILS} مرات ⟵ شغّلت (${shortModel(fbModel)}) بالتوازي لهالدفعة (${items.length} سطر).`);
       notifyModel({ ...ntf, kind: 'choke', model: shortModel(primaryModel), other: shortModel(fbModel), fails: HEDGE_AFTER_FAILS });
-      correctItemsWithRecovery(missing, keysArray, fbModel, ctx, fbHook)
-        .catch(() => {})
-        .then(() => {
-          fbDone = true;
-          if (priDone) finish();
-        });
+      correctItemsWithRecovery(items, keysArray, fbModel, ctx, fbHook)
+        .catch(() => new Map())
+        .then(m => { fbMap = m; check(); });
     };
     correctItemsWithRecovery(items, keysArray, primaryModel, ctx, priHook)
-      .catch(() => {})
-      .then(() => {
-        priDone = true;
-        if (!fbStarted || fbDone) finish();
-      });
+      .catch(() => new Map())
+      .then(m => { priMap = m; check(); });
   });
 }
 // A long phase uses the same Gemini request parser, cooldowns and alternate
@@ -1306,7 +1273,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const dirty = [];
   const workerCount = Math.max(1, Math.min(modelKeyCount(keysArray, modelName), modelWorkers(modelName)));
   
-  const applyLine = (id, text, acceptedOnly = false) => {
+  const applyLine = (id, text) => {
     const orig = cues[id].text;
     text = spell.restoreFinalYa(orig, text);
     let leakBad = false;
@@ -1314,25 +1281,15 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     if (lk == null) { leakBad = true; leakRejected++; } else if (lk.fixed) { text = lk.text; leakFixed++; }
     let src = text;
     if (leakBad || !sameWords(orig, text) || shapeOf(text) !== shapeOf(sentText.get(id) || orig)) {
-      rejected++;
-      if (acceptedOnly) return false;
-      src = orig;
+      rejected++; src = orig;
     } else {
       const withTags = restoreTags(orig, text);
-      if (withTags == null || withTags === UNRESTORABLE_SOURCE_TAGS) {
-        rejected++;
-        if (acceptedOnly && withTags == null) return false;
-        // Interior source tags cannot be placed by the historical guard, no
-        // matter what the model returns. Keep its local source fallback;
-        // a retry can only help when the rejection depends on the reply.
-        src = orig;
-      } else src = withTags;
+      if (withTags == null) { rejected++; src = orig; } else src = withTags;
     }
     const clean = fixMarks(cleanCorrectorOutput(src) || cleanCorrectorOutput(orig), quoteHint(orig));
     results[id] = clean;
     cache.set(id, clean);
     dirty.push([id, clean]);
-    return true;
   };
   
   const persistDirty = () => {
@@ -1359,32 +1316,9 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
               notifyModel({ ...opts.notifyCtx, kind: 'choke', model: 'Mistral', fails: mistralFailures });
             }
           } };
-          if (hedge && !mistral) {
-            await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels, pool, {
-              done: id => results[id] != null,
-              take(id, text, sentModel) {
-                if (results[id] == null && applyLine(id, text, true)) lastModel = sentModel;
-              },
-              flush: persistDirty,
-              context(pending) {
-                if (pending.length === chunk.length) return ctx;
-                const bounds = buildChunkContext(cues, pending);
-                const between = [];
-                // Give each side of an interior gap its nearest original cue,
-                // as read-only context (never as a correction target).
-                for (let i = 1; i < pending.length; i++) {
-                  const left = pending[i - 1].id + 1, right = pending[i].id - 1;
-                  for (const id of left === right ? [left] : left < right ? [left, right] : []) {
-                    const text = sentText.get(id) ?? prepareForModel(cues[id].text);
-                    if (hasCorrectionContent(text)) between.push({ id, text });
-                  }
-                }
-                return { before: prepareCorrectionContext(bounds.before), after: prepareCorrectionContext(bounds.after), between };
-              }
-            });
-            continue;
-          }
-          const map = await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, pool });
+          const map = hedge && !isMistralModel(activeModel)
+            ? await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels, pool)
+            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, pool });
           for (const it of chunk) {
             const text = map.get(it.id);
             if (text && results[it.id] == null) {
