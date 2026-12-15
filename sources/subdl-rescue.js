@@ -408,7 +408,6 @@ async function attemptInOrder(url, allowed, context, transport, validate, maxByt
 }
 
 async function rescue(value, context, transport, validate, maxBytes) {
-  // Review candidate only. Deployment requires explicit SubDL authorization.
   const allowed = accounts();
   if (!allowed.length) return null;
   const url = archiveUrl(value);
