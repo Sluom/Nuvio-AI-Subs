@@ -1,7 +1,7 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
-const { configuredProbeKeys, createKeyPool, createModelProbe } = require('./gemini-work');
+const { createKeyPool } = require('./gemini-work');
 const { runNameGuard, prepareNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
 const { validateArabicTranslation } = require('./translation-engine').quality;
@@ -149,17 +149,6 @@ function cooldownForStatus(status) {
   if (status === 0) return 2000;
   return 60000;
 }
-const selectProbedModel = createModelProbe({
-  alternate: alternateAiModel, isGeminiAuthFailure, cooldownForStatus,
-  request: (model, key, timeout, signal) =>
-    axios.post(`${DEFAULT_GEMINI_API_URL}/models/${encodeURIComponent(model)}:generateContent`, {
-      contents: [{ parts: [{ text: 'Reply with OK.' }] }],
-      generationConfig: { maxOutputTokens: 16 }
-    }, {
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
-      timeout, signal, httpAgent, httpsAgent, maxRedirects: 0, maxContentLength: 16384
-    })
-});
 function fixArabicEncoding(buffer) {
   if (!buffer || !Buffer.isBuffer(buffer)) return buffer;
   if (buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b) return buffer;
@@ -1139,26 +1128,15 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   // Keep the external-library any-script entry outside this AI scheduler.
   const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
-  let takeKey, selectedModel = primary;
+  let takeKey;
   const modelEvent = ev => {
     if (!guardOptions?.notifyCtx) return;
     try { require('../telegram/tgnotify').notify.modelEvent({ ...guardOptions.notifyCtx, ...ev }); } catch {}
   };
   if (scheduled) {
     const work = guardOptions?.keyWork || {};
-    const probeKeys = work.probeKeys ??= configuredProbeKeys();
-    keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(key => key && !probeKeys.includes(key)))];
+    keysArray = [...new Set(keysArray.map(key => String(key).trim()).filter(Boolean))];
     takeKey = work.takeKey ??= createKeyPool(keysArray, { acquireKey, deadKeys, keyCooldowns });
-    if (toDo.length && aliveKeyCount(keysArray) && probeKeys.length === 2) {
-      const choices = work.probeChoices ??= new Map();
-      if (!choices.has(primary)) {
-        choices.set(primary, selectProbedModel(primary, probeKeys).then(chosen => {
-          if (chosen !== primary) modelEvent({ kind: 'provider-rescue', model: primary, other: chosen });
-          return chosen;
-        }));
-      }
-      selectedModel = await choices.get(primary);
-    }
   }
   const withWorkKey = args => callGeminiText({ ...args, takeKey });
   const { enhancedCastPrompt, annotationSummary, regIndex, sdhRemovedIds } = await analyzeSubtitlesGender({
@@ -1219,7 +1197,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     const context = batch => buildChunkContext(cues, batch);
     const guarded = { ...validator, accepted };
     const withTracking = hooks => ({ ...hooks, ...guarded, context, onAttempt: name => attemptedModels.add(name) });
-    await scheduleTranslation(toDo, keysArray, selectedModel, {
+    await scheduleTranslation(toDo, keysArray, primary, {
       deadKeys, takeKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
       accepted, accept, context, event: modelEvent,
       recover: (batch, model, ctx, hooks) =>
