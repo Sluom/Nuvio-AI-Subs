@@ -1347,8 +1347,6 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     const selection = !preview ? srtSelectionPass(isPrefetch && !languageRequest?.used, windowMs, languageRequest) : null;
     const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, selection);
-    // Workers can continue past the response window; only the log waits.
-    require('./subdl-rescue').trackFetch(() => job.allPromise);
     await job.windowPromise;
 
     const snapshot = preview
@@ -1456,11 +1454,7 @@ async function retryForPins(args, first, key, t0) {
     return best;
 }
 
-function getArabicSubsForCorrection(args) {
-    return require('./subdl-rescue').withFetchLog(() => fetchArabicSubs(args));
-}
-
-async function fetchArabicSubs(args) {
+async function getArabicSubsForCorrection(args) {
     const t0 = Date.now();
     const key = resultKeyOf(args);
     const canRetry = !args.preview && !!args.isPrefetch && !(pinRetryDone.get(key) && Date.now() - pinRetryDone.get(key) < PIN_RETRY_COOLDOWN_MS);
