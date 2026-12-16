@@ -244,11 +244,11 @@ function resolveEpInfoForUrl(url, defaultEpInfo) {
     return urlEpOverrideMap.get(cleanPath(url)) || defaultEpInfo;
 }
 
-async function loadSubText(url, subsourceKey, epInfo) {
+async function loadSubText(url, subsourceKey, epInfo, context) {
     const osComId = isOsComUrl(url);
     if (osComId) return downloadOsComText(osComId);
     const { fetchAndExtractSub } = require('../ai/ai').shared;
-    return fetchAndExtractSub(url, subsourceKey, epInfo);
+    return fetchAndExtractSub(url, subsourceKey, epInfo, '', false, context);
 }
 
 async function getAbsoluteEpisodeNumber(imdbId, season, episode) {
@@ -614,7 +614,7 @@ function detectAssContent(text, item) {
     return /^\s*Dialogue:/im.test(text) || /\[Events\]/i.test(text) || /\[Script Info\]/i.test(text);
 }
 
-async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, selection) {
+async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, selection, context) {
     let timer;
     try {
         const { extractCuesUniversal } = require('../ai/ai').shared;
@@ -624,7 +624,7 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
         let text = getRawCache(primaryRawKey) || getRawCache(effectiveRawKey);
         if (!text) {
             text = await Promise.race([
-                loadSubText(s.url, subsourceKey, effectiveEpInfo),
+                loadSubText(s.url, subsourceKey, effectiveEpInfo, { format: s.format, stage: 'verify', ...context }),
                 new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), verifyTimeoutMs); })
             ]);
         }
@@ -694,13 +694,13 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
     }
 }
 
-async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null) {
+async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, context) {
     const effectiveEpInfo = resolveEpInfoForUrl(targetUrl, epInfo);
     const primaryKey = makeRawKey(targetUrl, epInfo);
     const effectiveKey = makeRawKey(targetUrl, effectiveEpInfo);
     const cached = getRawCache(primaryKey) || getRawCache(effectiveKey);
     if (cached) return cached;
-    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo);
+    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo, context);
     if (!text || !String(text).trim()) {
         throw new Error('ملف الترجمة فارغ');
     }
@@ -842,7 +842,7 @@ function srtSelectionPass(extended, windowMs, requestState) {
     };
 }
 
-function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS, selection) {
+function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS, selection, targetId, diagnosticPins) {
     const verified = [];
     let done = false, timer, resolveWindow;
     const windowPromise = new Promise(r => { resolveWindow = r; });
@@ -865,7 +865,9 @@ function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perIte
             const item = candidates[idx++];
             if (!item) continue;
             try {
-                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs, selection);
+                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs, selection, {
+                    targetId, trackNum: diagnosticPins?.get(item)?.track
+                });
                 if (res) verified.push(res);
             } catch {
             }
@@ -1338,15 +1340,20 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     }
 
     const allPre = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
-    const priorityCandidates = pins.map(pin => allPre.flatMap(pre => pre[pin.kind + 'List'])
-        .find(item => srcpins.matches(pin, item))).filter(Boolean);
+    const diagnosticPins = new Map();
+    const priorityCandidates = pins.map(pin => {
+        const item = allPre.flatMap(pre => pre[pin.kind + 'List']).find(item => srcpins.matches(pin, item));
+        if (item && !diagnosticPins.has(item)) diagnosticPins.set(item, pin);
+        return item;
+    }).filter(Boolean);
     const candidates = [...new Set([...priorityCandidates, ...zipCandidates])];
     const epInfo = (season != null && episode != null) ? { season, episode } : null;
     const windowMs = isPrefetch ? BG_VERIFY_WINDOW_MS : FAST_VERIFY_WINDOW_MS;
     const itemTimeoutMs = isPrefetch ? BG_VERIFY_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
 
     const selection = !preview ? srtSelectionPass(isPrefetch && !languageRequest?.used, windowMs, languageRequest) : null;
-    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, selection);
+    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, selection,
+        epInfo ? [imdbId, season, episode].join(':') : imdbId, diagnosticPins);
     await job.windowPromise;
 
     const snapshot = preview

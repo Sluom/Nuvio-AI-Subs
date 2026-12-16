@@ -204,8 +204,8 @@ function aiSlotKey(id, ext, config) {
 
 const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
-    async validate(item, { subsourceKey, targetId, label, fresh }) {
-        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh);
+    async validate(item, { subsourceKey, targetId, label, fresh, diagnostic }) {
+        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh, { targetId, stage: 'verify', ...diagnostic });
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
         return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
     }
@@ -302,9 +302,9 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
             try {
                 const ms = Math.min(ALT_ITEM_TIMEOUT_MS, left());
                 if (ms < 300) return null;
-                const v = await verifyArabicSub({ ...it }, subsourceKey, epInfo, ms);
+                const v = await verifyArabicSub({ ...it }, subsourceKey, epInfo, ms, undefined, { targetId, format: kind, trackNum, stage: 'alternative' });
                 if (!v || v.format !== kind) return null;
-                const text = await raceMs(getRawArabicSubContent(it.url, subsourceKey, epInfo), Math.max(300, left()));
+                const text = await raceMs(getRawArabicSubContent(it.url, subsourceKey, epInfo, { targetId, format: kind, trackNum, stage: 'alternative' }), Math.max(300, left()));
                 if (text === ALT_TIMEOUT || !text || !String(text).trim()) return null;
                 return { item: it, text: String(text) };
             } catch {
@@ -379,7 +379,7 @@ const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang
 function findUsableAiPin(pin, pool, id, config, checks) {
     return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
         pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
-        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
+        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase(), diagnostic: { trackNum: pin.track, format: pin.kind } }, checks);
 }
 const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
     waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
@@ -1318,7 +1318,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
                 if (done && done.content) continue;
                 const had = await db.loadDoc('rawsrt', rawKey);
                 if (had && had.text) continue;
-                const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo);
+                const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo, { targetId, trackNum: n, format: kind, stage: 'persist' });
                 if (!text || !String(text).trim()) continue;
                 if (isAss && !/Dialogue:/i.test(String(text))) {
                     console.log(tag + ' Track ' + n + ' ما انحفظ: الملف ما هو ASS (' + getSourceLabel(item._site || item._source) + ')');
@@ -2161,7 +2161,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     try {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
-        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
+        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, { targetId, trackNum, format: ext, stage: 'ready' });
         const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
     } catch (e) {

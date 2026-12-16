@@ -8,6 +8,7 @@ const {
 const db = require('../core/core').database;
 const readingTiming = require('./reading-timing');
 const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-support').araClear;
+const subdl429 = require('./subdl-429-diagnostic');
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
 
 const {
@@ -1569,9 +1570,9 @@ const epInfoOf = id => {
   const p = String(id || '').split(':');
   return (p.length >= 3 && /^\d+$/.test(p[2])) ? { season: p[1], episode: p[2] } : null;
 };
-function loadArabicSub(url, subsourceKey, targetId) {
+function loadArabicSub(url, subsourceKey, targetId, trackNum, format) {
   if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId));
-  return fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)));
+  return fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)), '', false, { targetId, trackNum, format, stage: 'original' });
 }
 async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork) {
   if (targetId && trackNum) {
@@ -1583,13 +1584,13 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWor
       return saved.text;
     }
   }
-  return loadArabicSub(url, subsourceKey, targetId);
+  return loadArabicSub(url, subsourceKey, targetId, trackNum, 'srt');
 }
 async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
   try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork); }
   catch (e) {
-    console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message} <- ${subUrl}`);
+    console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${subdl429.diagnosed(e) ? 'HTTP 429' : `${e.message} <- ${subUrl}`}`);
     return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true };
   }
   const cues = extractCuesUniversal(originalText, true);
@@ -1904,9 +1905,9 @@ function rebuildAss(parsed, texts, localCues) {
 }
 async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
-  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId); }
+  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, 'ass'); }
   catch (e) {
-    console.log(`[مصحح Nuvio ASS] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
+    console.log(`[مصحح Nuvio ASS] فشل تحميل ملف الترجمة الأصلي: ${subdl429.diagnosed(e) ? 'HTTP 429' : e.message}`);
     return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف العربي.`, missing: 0, total: 0, failed: true };
   }
   const parsed = parseAssKeepingStructure(originalText);
