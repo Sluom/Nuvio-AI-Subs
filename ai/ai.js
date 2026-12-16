@@ -4,7 +4,7 @@ const { scheduleTranslation } = require('./translation-engine').scheduler;
 const { createKeyPool } = require('./gemini-work');
 const { runNameGuard, prepareNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
-const { validateArabicTranslation } = require('./translation-engine').quality;
+const { validateArabicTranslation, isSourceCredit, decodeSubtitleEntities } = require('./translation-engine').quality;
 const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/core-support').aiJobs;
 const axios = require('axios');
 const subdl429 = require('./subdl-429-diagnostic');
@@ -988,16 +988,11 @@ function needsTranslation(text, anyScript = false) {
   const raw = String(text || '');
   if (DRAWING_RE.test(raw)) return false;
   const t = raw.replace(/<[^>]*>|\{[^}]*\}|\\N|\\n/g, '');
-  if (anyScript) return /\p{L}/u.test(t);
+  const visible = decodeSubtitleEntities(t.replace(/\\h/g,''));
+  if (anyScript) return /\p{L}/u.test(visible);
   // Script blocks include punctuation, digits and vowel marks. Test the
   // visible letters in those same blocks, not the raw Unicode range.
-  const letters = t
-    .replace(/\\h|&(?:amp|lt|gt|quot|apos|nbsp|ensp|emsp|thinsp|lrm|rlm|zwnj|zwj|hellip|ndash|mdash|lsquo|rsquo|ldquo|rdquo);/gi, '')
-    .replace(/&#(x[\da-f]+|\d+);/gi, (_, entity) => {
-      const cp = /^x/i.test(entity) ? parseInt(entity.slice(1), 16) : Number(entity);
-      return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-    })
-    .replace(/[^\p{L}]|[ـー]/gu, '');
+  const letters = visible.replace(/[^\p{L}]|[ـー]/gu, '');
   return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(letters);
 }
 async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKey, castPromptBlock = '', srcLang = '', anyScript = false, managed = false, guardOptions = null) {
@@ -1028,6 +1023,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     }));
   };
   const translatable = cues.map(c => needsTranslation(c.text, anyScript));
+  const sourceCreditIds = new Set();
   const state = AI_NAME_GUARD_ENABLED && guardOptions ? await openGuardProgress(db, guardOptions.key || cacheKey, sourceFingerprint(cues)) : null;
   let fromCache = 0;
   cues.forEach((c, i) => {
@@ -1035,6 +1031,8 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     // The existing SDH predicate is deterministic on the original. Re-run
     // this cheap test instead of storing a blank in the translation cache.
     if (stripSdhCue(c.text).removed) { results[i] = ''; removed.add(i); return; }
+    const credit = isSourceCredit(c.text);
+    if (credit) sourceCreditIds.add(i);
     if (cache.has(i)) {
       const prior = cache.get(i);
       if (!validateArabicTranslation(c.text, prior)) {
@@ -1044,6 +1042,13 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       }
       invalidCached.add(i);
       cache.delete(i);
+    }
+    if (credit) {
+      // Keep credits as delivered by the source, outside the AI work queue.
+      // Previously accepted cache rows above retain their existing priority.
+      results[i] = c.text;
+      translatable[i] = false;
+      return;
     }
     toDo.push({ id: i, text: prepCueText(c.text) });
   });
@@ -1064,8 +1069,11 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     takeKey = work.takeKey ??= createKeyPool(keysArray, { acquireKey, deadKeys, keyCooldowns });
   }
   const withWorkKey = args => callGeminiText({ ...args, takeKey });
+  // Keep indices and the display cues intact, but do not send credits even
+  // indirectly as neighbouring context, registry evidence or guard context.
+  const workCues = sourceCreditIds.size ? cues.map((c,id) => sourceCreditIds.has(id) ? { ...c, text: '' } : c) : cues;
   const { enhancedCastPrompt, annotationSummary, regIndex, sdhRemovedIds } = await analyzeSubtitlesGender({
-    cues,
+    cues: workCues,
     toDo,
     keysArray,
     modelName,
@@ -1094,7 +1102,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   };
   let preparation=null;
   if (state && toDo.length) {
-    try { preparation=prepareNameGuard(cues,guardOptions.cast,formatTranslated); }
+    try { preparation=prepareNameGuard(workCues,guardOptions.cast,formatTranslated); }
     catch { /* optional preparation must not interrupt translation */ }
   }
   const lineWrites = [];
@@ -1119,7 +1127,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   try {
   if (scheduled) {
     const accepted = id => results[id] != null;
-    const context = batch => buildChunkContext(cues, batch);
+    const context = batch => buildChunkContext(workCues, batch);
     const guarded = { ...validator, accepted };
     const withTracking = hooks => ({ ...hooks, ...guarded, context, onAttempt: name => attemptedModels.add(name) });
     await scheduleTranslation(toDo, keysArray, primary, {
@@ -1139,7 +1147,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     for (let i = 0; i < toDo.length; i += CHUNK) pendingChunks.push(toDo.slice(i, i + CHUNK));
     const work = async (chunks, active, hedge, workers) => {
       const tasks = chunks.map(chunk => async () => {
-        const ctx = buildChunkContext(cues, chunk);
+        const ctx = buildChunkContext(workCues, chunk);
         const recover = (items, model, hooks) => translateItemsWithRecovery(items, keysArray, model, enhancedCastPrompt, ctx, srcLang,
           { ...hooks, ...validator, onAttempt: name => attemptedModels.add(name) });
         const map = hedge ? await raceTranslation(chunk, active, recover,
@@ -1195,11 +1203,19 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     const backup = alternateAiModel(primary);
     const canVerify = !!backup && aliveKeyCount(keysArray) > 0;
     const eligible = cues.map((c,i) => results[i] != null && !removed.has(i) && translatable[i] &&
-      normalizeLineBreakArtifacts(results[i]) !== normalizeLineBreakArtifacts(c.text));
+      !sourceCreditIds.has(i) && normalizeLineBreakArtifacts(results[i]) !== normalizeLineBreakArtifacts(c.text));
     const base = texts.slice();
     let restored = 0, referenceOnly = 0;
     const targets = eligible.map((e,id) => {
-      if (!e) return false;
+      if (!e) {
+        // Reuse any existing formatted checkpoint for a cached credit, but
+        // do not put that credit back into local or remote name verification.
+        if (translatable[id] && results[id] != null && sourceCreditIds.has(id)) {
+          const prior = state.read(id,base[id]);
+          if (prior) { texts[id] = prior.text; restored++; }
+        }
+        return false;
+      }
       // A raw line cache hit is not evidence that this cue reached the guard.
       const prior = state.read(id,base[id]);
       if (!prior) return true;
@@ -1216,7 +1232,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         ` | skipped: no pending guard work | total=${cues.length} eligible=${eligibleCount} scanned=0 removed=${removed.size} untranslated=${missing}`));
     if (targetsCount) try {
       ({ texts } = await runNameGuard({
-        cues, texts, cast: guardOptions.cast, preparation,
+        cues: workCues, texts, cast: guardOptions.cast, preparation,
         eligible, targets, removedIds: removed, untranslatedIds,
         onCheckpoint: entries => state.checkpoint(entries,base),
         primary, backup,
