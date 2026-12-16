@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { settings } = require('../core/core');
 const SUBDL_API = 'https://api.subdl.com/api/v1/subtitles';
 const SUBDL_DL = 'https://dl.subdl.com';
 const SUBDL_STREM = 'https://subdl.strem.top';
@@ -143,6 +144,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   return p;
 }
 async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
+  if (!settings.get('show_ai_always')) return [];
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -285,6 +287,7 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
 async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack }) {
+  if (!settings.get('show_ai_always')) return [];
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');

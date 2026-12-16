@@ -1,6 +1,7 @@
 const axios = require('axios');
 const { getSubDL } = require('./subdl');
 const { getSubSource } = require('./subsource');
+const { settings } = require('../core/core');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -76,11 +77,16 @@ const cache = new Map();
 async function getHebHindiSubs(a) {
   const want = a.want || 4;
   if (!a.imdbId) return [];
-  const cKey = a.targetId || [a.imdbId, a.season, a.episode].join(':');
-  const hit = cache.get(cKey);
+  const fullKey = a.targetId || [a.imdbId, a.season, a.episode].join(':');
+  const searchSites = !!settings.get('show_ai_always');
+  const cKey = searchSites ? fullKey : fullKey + ':no-subdl-subsource';
+  // An existing full list is still usable when searches are disabled.
+  const fullHit = !searchSites && cache.get(fullKey);
+  const hit = fullHit && Date.now() - fullHit.time < fullHit.ttl ? fullHit : cache.get(cKey);
   if (hit && Date.now() - hit.time < hit.ttl) return hit.list;
   const out = [];
   const store = (list, ttl) => {
+    if (searchSites !== !!settings.get('show_ai_always')) return;
     cache.set(cKey, { time: Date.now(), list, ttl });
     if (cache.size > 100) cache.delete(cache.keys().next().value);
   };

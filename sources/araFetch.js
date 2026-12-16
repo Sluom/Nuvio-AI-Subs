@@ -1243,10 +1243,10 @@ async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, su
     };
 }
 
-function resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins = false }) {
+function resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins = false, searchSites = true }) {
     const rawKeysStr = [subdlKey || '', subsourceKey || ''].join('|');
     const keyHash = crypto.createHash('md5').update(rawKeysStr).digest('hex').slice(0, 8);
-    return [imdbId, season, episode, keyHash].join(':') + (priorityPins ? ':first' : '');
+    return [imdbId, season, episode, keyHash].join(':') + (priorityPins ? ':first' : '') + (searchSites ? '' : ':no-subdl-subsource');
 }
 
 function logPinDiag(missing, preLists) {
@@ -1263,8 +1263,13 @@ function logPinDiag(missing, preLists) {
 }
 
 async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false, languageRequest }) {
-    const cacheKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins });
-    const hit = resultCache.get(cacheKey);
+    const searchSites = !!settings.get('show_ai_always');
+    const fullKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins });
+    const cacheKey = searchSites ? fullKey : resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins, searchSites });
+    // A restricted search must not replace the full list or block fresh searches after re-enabling.
+    const fullHit = !searchSites && resultCache.get(fullKey);
+    const hit = fullHit && Date.now() - fullHit.time < RESULT_TTL && (!isPrefetch || fullHit.isComplete)
+        ? fullHit : resultCache.get(cacheKey);
 
     if (!preview && !noCache && hit && Date.now() - hit.time < RESULT_TTL) {
         if (!isPrefetch || hit.isComplete) return hit.value;
@@ -1379,13 +1384,13 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         console.log('[subsource] جلب ' + subsourceRawList.length + ' → بعد التصفية ' + (subsourcePre.assList.length + subsourcePre.srtList.length) + ' | جاهز (' + ssReady + ')' + (isPrefetch ? ' [تحميل مسبق]' : ''));
     } catch (_) {}
 
-    if (!preview && (value.ass.length > 0 || value.srt.length > 0)) {
+    if (!preview && searchSites === !!settings.get('show_ai_always') && (value.ass.length > 0 || value.srt.length > 0)) {
         setResultCache(cacheKey, value, isPrefetch);
     }
 
     if (!preview && !isPrefetch) {
         job.allPromise.then(() => {
-            if (job.verified.length > snapshot.length) {
+            if (searchSites === !!settings.get('show_ai_always') && job.verified.length > snapshot.length) {
                 const updated = buildFinalArabicLists({
                     legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre,
                     verifiedZipItems: job.verified,
@@ -1450,13 +1455,13 @@ async function retryForPins(args, first, key, t0) {
         pinRetryDone.set(key, Date.now());
         console.log('[تثبيت ❌🔁] ' + tag + ': المثبّت ما رجع بعد ' + PIN_RETRY_WAITS_MS.length + ' محاولات ⟵ ترتيب الخانات العادي');
     }
-    if (readyCount(best) > 0) setResultCache(key, best, true);
+    if (readyCount(best) > 0 && key === resultKeyOf({ ...args, searchSites: !!settings.get('show_ai_always') })) setResultCache(key, best, true);
     return best;
 }
 
 async function getArabicSubsForCorrection(args) {
     const t0 = Date.now();
-    const key = resultKeyOf(args);
+    const key = resultKeyOf({ ...args, searchSites: !!settings.get('show_ai_always') });
     const canRetry = !args.preview && !!args.isPrefetch && !(pinRetryDone.get(key) && Date.now() - pinRetryDone.get(key) < PIN_RETRY_COOLDOWN_MS);
     const running = pinRetryInflight.get(key);
     if (running && canRetry) return running;
