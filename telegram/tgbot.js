@@ -589,7 +589,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
   const rawCfg = rawOverride || ctx.rawConfig;
   const path = (rawCfg ? '/' + encodeURIComponent(rawCfg) : '')
     + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1' + (batch ? '&batch=1' : '')
-    + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : '') + (refresh ? '&refresh=1' : '');
+    + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : mode === 'complete' ? '&complete=1' : '') + (refresh ? '&refresh=1' : '');
   const hdrs = { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto };
   if (rawOverride) hdrs['x-nuvio-nonote'] = '1';
   const r = await axios.get('http://127.0.0.1:' + PORT + path, {
@@ -616,6 +616,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       const id = parseRequest(targetId);
       out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
         ...(mode === 'best' ? { sdhMeta: s.sdhMeta === true, uploader: s.uploader } : {}),
+        ...(mode === 'complete' ? { uploader: s.uploader, sourceId: s.player?.sourceId } : {}),
         source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
@@ -629,7 +630,8 @@ async function startPath(path, nopf, batch) {
   try {
     const aiPath = aiJobs.fromPath(path);
     const resume = aiPath && nopf && !path.includes('&airetry=1') && settings.get('show_ai_always');
-    const res = await axios.get('http://127.0.0.1:' + PORT + path + (nopf ? '&nopf=1' : '') + (resume ? '&airetry=1' : ''), {
+    const resumeAra = batch?.completion && /\/stream-ara\.(srt|ass)\?/.test(path);
+    const res = await axios.get('http://127.0.0.1:' + PORT + path + (nopf ? '&nopf=1' : '') + (resume ? '&airetry=1' : '') + (resumeAra ? '&araresume=1' : ''), {
       headers: { 'x-forwarded-host': (ctx && ctx.host) || ('127.0.0.1:' + PORT), 'x-forwarded-proto': (ctx && ctx.proto) || 'https', ...(batch?.owner ? { 'x-nuvio-nonote': '1', 'x-nuvio-batch-lease': batch.owner } : {}) },
       timeout: START_TIMEOUT_MS, validateStatus: () => true, responseType: 'text'
     });
@@ -642,6 +644,11 @@ async function startPath(path, nopf, batch) {
       const fname = String(res.headers?.['content-disposition'] || '');
       if (res.status !== 200 || !/Trans-(?:Track|Wait|Partial)/i.test(fname)) return null;
       return /Trans-(?:Wait|Partial)/i.test(fname);
+    }
+    if (resumeAra) {
+      const fname = String(res.headers?.['content-disposition'] || '');
+      if (res.status !== 200 || !/Trans-(?:Track|Wait)/i.test(fname)) return null;
+      return /Trans-Wait/i.test(fname);
     }
     return /قيد التنفيذ/.test(String(res.data || ''));
   } catch (e) {
@@ -722,13 +729,134 @@ const BATCH_MODELS = [
   { code: 'm', model: 'mistral', label: 'Mistral' }
 ];
 
+const GET_BATCH_PICK = 'اختَر الموديل والفاصل، ثم ابدأ تصحيح الحلقات الناقصة.';
+const batchPickText = r => r.completion ? GET_BATCH_PICK : BATCH_PICK_TEXT;
+
+async function openCompletionBatch(chatId, title, ext, ids, stored) {
+  if (!ctx) await loadCtx();
+  if (!ctx) return tg('sendMessage', { chat_id: chatId, text: rtl('افتح حلقة من Nuvio مرة وحدة أول حتى نقرأ إعدادات التصحيح.') });
+  const targetId = ids[0][0];
+  const h = crypto.randomBytes(4).toString('hex');
+  const head = [rtl('🎬 ' + latin(title) + ' · ' + latin(ext.toUpperCase()))];
+  const history = await completionHistory(ext, stored);
+  const r = { targetId, title, head, tracks: [{ ext, track: 1 }], completion: { ids, ...history },
+    remainingIds: ids.map(x => x[0]), allMode: 'series', count: ids.length, model: '', gapMin: 0, lineIdx: head.length };
+  reqs.set(h, r);
+  while (reqs.size > MAX_REQS) reqs.delete(reqs.keys().next().value);
+  head.push(rtl(batchLineText(r.count, 0, r.allMode)));
+  await tg('sendMessage', { chat_id: chatId, text: head.concat(rtl(batchPickText(r))).join('\n'), reply_markup: { inline_keyboard: trackRows(h, r) } });
+}
+
+const sourceIdentity = t => {
+  const site = String(t?.source || '').toLowerCase();
+  const sourceId = String(t?.sourceId || srcpins.packOf(t?.url) || '').trim().toLowerCase();
+  const by = typeof t?.uploader === 'string' ? t.uploader : t?.uploader?.username || t?.uploader?.name;
+  const uploader = String(by || '').normalize('NFC').trim().toLowerCase();
+  return site ? { site, ...(sourceId ? { sourceId } : {}), ...(uploader && !/^(anonymous|unknown|deleted|guest|n\/a|[-_ ]+)$/i.test(uploader) ? { uploader } : {}) } : null;
+};
+
+async function completionHistory(ext, stored) {
+  const recordedCounts = new Map(), legacyCounts = new Map(), sources = new Map();
+  const saved = await db.araCorrectionSources(stored.map(x => x.key));
+  // A failed read is not evidence that the corrected records lack provenance.
+  if (!saved) return { recorded: [], preferred: [] };
+  const legacy = stored.filter(x => saved.has(x.key) && saved.get(x.key) === undefined);
+  let offset = 0;
+  const ids = [...new Set(legacy.map(x => x.id))];
+  const workers = Array.from({ length: Math.min(ids.length, 8) }, async () => {
+    while (offset < ids.length) {
+      const id = ids[offset++];
+      const doc = await withTimeout(db.loadDoc('job', 'corr_pins_' + id + TRACKS_TAG), STEP_TIMEOUT_MS);
+      sources.set(id, doc?.[ext] || []);
+    }
+  });
+  await Promise.all(workers);
+  for (const x of stored) {
+    if (!saved.has(x.key)) continue;
+    const persisted = saved.get(x.key);
+    const meta = persisted === undefined ? sources.get(x.id)?.[x.n - 1] : persisted;
+    const counts = persisted === undefined ? legacyCounts : recordedCounts;
+    const identity = sourceIdentity(meta && { source: meta.site || meta._site || meta._source,
+      sourceId: meta.sourceId || meta.playerSourceId, uploader: meta.uploader, url: meta.url });
+    if (!identity) continue;
+    for (const kind of ['sourceId', 'uploader']) if (identity[kind]) {
+      const key = JSON.stringify([identity.site, kind, identity[kind]]);
+      if (!counts.has(key)) counts.set(key, new Set());
+      counts.get(key).add(x.ep.abs);
+    }
+  }
+  const votes = counts => [...counts].map(([key, eps]) => [...JSON.parse(key), eps.size]);
+  return { recorded: votes(recordedCounts), preferred: votes(legacyCounts) };
+}
+
+async function completionReady(ids, ext) {
+  const rows = ids.flatMap(id => [1, 2, 3, 4].map(track => ({ id, track, key: trackKey('ARA-' + ext.toUpperCase(), id, track) })));
+  const live = rows.find(x => completionLive(x.key));
+  if (live) return live;
+  const found = await db.existingDocKeys('job', rows.map(x => x.key));
+  if (!found) throw new Error('Database unavailable while checking corrected episodes');
+  return rows.find(x => found.has(x.key));
+}
+
+async function selectCompletionTrack(b, tracks) {
+  const valid = (tracks || []).filter(t => !t.ai && t.ext === b.ext && t.track >= 1 && t.path && t.url)
+    .sort((a,z) => a.track - z.track);
+  if (!valid.length) return null;
+  const pins = (await srcpins.forSeries(b.targetId || valid[0].targetId)).filter(p => p.kind === b.ext).sort((a,z) => a.track - z.track);
+  for (const pin of pins) {
+    const match = valid.find(t => t.source && srcpins.matches({ ...pin, strictPack: true }, { _site: t.source, url: t.url, name: t.name }));
+    if (match) return match;
+  }
+  // Preserve an actual partially corrected source when there is no matching permanent pin.
+  const generations = new Map();
+  const candidates = await Promise.all(valid.filter(t => validAraId(t.targetId || '')).map(async t => {
+    if (!generations.has(t.targetId)) generations.set(t.targetId, db.araClearGeneration(t.targetId));
+    let url;
+    try { url = new URL(t.url).href; } catch { url = t.url; }
+    return { t, key: lineKey(t.targetId, url), generation: await generations.get(t.targetId) };
+  }));
+  if (candidates.length) {
+    const existing = await db.existingLineMaps(candidates);
+    const resume = candidates.find(x => existing.has(x.key));
+    if (resume) return resume.t;
+  }
+  const fromHistory = history => {
+    if (!history?.length) return null;
+    const ranked = valid.map(t => {
+      const ident = sourceIdentity(t);
+      const points = kind => history.reduce((best, [site, k, value, n]) =>
+        site === ident?.site && kind === k && value === ident?.[kind] ? Math.max(best, n) : best, 0);
+      return { t, count: Math.max(points('sourceId'), points('uploader')), exact: points('sourceId') };
+    }).sort((a,z) => z.count - a.count || z.exact - a.exact);
+    const [first, second] = ranked;
+    return first.count && (!second || first.count !== second.count || first.exact !== second.exact) ? first.t : null;
+  };
+  const historical = fromHistory(b.completion.recorded) || fromHistory(b.completion.preferred);
+  if (historical) return historical;
+  const local = b.completion.local;
+  if (local) {
+    const matching = valid.filter(t => {
+      const id = sourceIdentity(t);
+      return id?.site === local.site && (local.sourceId && local.sourceId === id.sourceId || local.uploader && local.uploader === id.uploader);
+    });
+    const exact = local.sourceId && matching.filter(t => sourceIdentity(t)?.sourceId === local.sourceId);
+    if (exact?.length === 1) return exact[0];
+    if (matching.length === 1) return matching[0];
+  }
+  // Do not keep changing the batch's fallback identity if it is absent on a later episode.
+  if (!local) b.completion.local = sourceIdentity(valid[0]);
+  return valid[0];
+}
+
+let completionLive = () => false;
+
 function trackRows(h, r) {
   const rows = [];
   const indexed = r.tracks.map((t, i) => ({ t, i }));
   // Group corrected ARA before AI while preserving each button's original index.
   for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
     const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
-      text: ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
+      text: r.completion ? '▶️ ابدأ تصحيح ' + ext.toUpperCase() : ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
       style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
@@ -809,7 +937,7 @@ async function onGapCallback(cq) {
   r.gapMin = +m[2];
   await answerCb(cq, 'الفاصل: ' + r.gapMin + ' دقائق');
   if (r.lineIdx >= 0 && r.head[r.lineIdx] !== undefined) r.head[r.lineIdx] = rtl(batchLineText(r.count, r.gapMin, r.allMode));
-  await editMsg(cq.message, r.head.concat(rtl(BATCH_PICK_TEXT)).join('\n'), { inline_keyboard: trackRows(m[1], r) });
+  await editMsg(cq.message, r.head.concat(rtl(batchPickText(r))).join('\n'), { inline_keyboard: trackRows(m[1], r) });
 }
 
 function batchConfigOf(raw) {
@@ -849,7 +977,7 @@ async function onGoCallback(cq) {
     reqs.delete(m[1]);
     const opt = BATCH_MODELS.find(x => x.model === (r.model || ''));
     const head = r.model ? r.head.concat(rtl('🧠 الموديل: ' + latin(opt ? opt.label : r.model))) : r.head;
-    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, title: r.title, head, track: t, count: r.count, allMode: r.allMode, remainingIds: r.remainingIds, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
+    await startBatch({ chat: cq.message && cq.message.chat, messageId: cq.message && cq.message.message_id, targetId: r.targetId, title: r.title, head, track: t, count: r.count, allMode: r.allMode, remainingIds: r.remainingIds, completion: r.completion, model: r.model || '', gapMs: r.gapMin ? r.gapMin * 60000 : 0 });
     return;
   }
   const started = await startPath(t.path, true);
@@ -1087,7 +1215,7 @@ const {
   isMistralModel, geminiModelFor, selectCorrectorModel, notify, filler, settings,
   getter, withStyle, trackStyle, batchState, rtl, latin, scrub, tg, logErr, answerCb,
   codeIn, editMsg, trackKey, retryEpisode, getCtx: () => ctx, loadCtx, fetchTracks, startPath,
-  batchConfigOf, configWithModel, swapPathConfig, PENDING_TTL_MS, retryAiPath
+  batchConfigOf, configWithModel, swapPathConfig, PENDING_TTL_MS, retryAiPath, completionReady, selectCompletionTrack
 });
 
 const DB_LIMIT_MB = Number(process.env.MONGO_LIMIT_MB) || 512;
@@ -1566,12 +1694,12 @@ function stop() { stopped = true; stopBatchRecovery(); simkl.stop(); }
 
 search.init({ tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, getMeta, onRequest, takeCount, onBestTitle });
 external.init({ tg, answerCb, getMeta, titleOf: (id,type) => notify?.titleOf(id,type), sendDoc: getter.sendDoc, tgDownload: search.tgDownload });
-getter.init({ getMeta, cinemetaSearch, tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf });
+getter.init({ getMeta, cinemetaSearch, tg, withTimeout, logErr, answerCb, scrub, loadCtx, getCtx: () => ctx, parseRequest, loadLast, idsOf, openCompletionBatch });
 pinner.init({ tg, withTimeout, logErr, answerCb });
 namesFix.init({ tg, withTimeout, logErr, answerCb, editMsg, rtl, latin, getNamesCur: () => namesCur, loadNamePins, sendNamesView, getMeta, trackKey, dropMem: key => { for (const fn of memDrops) { try { fn(key); } catch (e) {} } }, searchGemini: search.searchGemini, extractJson: search.extractJson, titleOf: sid => (notify && notify.titleOf ? notify.titleOf(sid, 'series') : null), LABELS, MAX_TRACK });
 loadCtx().catch(() => {});
 
 module.exports = {
-  start, stop, batchDispatch: batchState.dispatchState, holdBatchEpisode: batchState.holdEpisode, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, enabled: ENABLED,
+  start, stop, batchDispatch: batchState.dispatchState, holdBatchEpisode: batchState.holdEpisode, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, registerCompletionLive: fn => { completionLive = fn; }, enabled: ENABLED,
   _t: { recoverBatches, seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive }
 };

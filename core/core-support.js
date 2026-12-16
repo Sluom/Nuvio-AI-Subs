@@ -280,7 +280,7 @@ async function clear(ids, { rev, tag, jobsInMemory, dropMemory, normalizeUrl }) 
   }
 }
 
-return { clear, blocked, begin, end, version: id => epochs.get(id) || 0, validId, matchJob, lineTarget, mapKeys };
+return { clear, blocked, begin, end, isActive: id => active.has(id), version: id => epochs.get(id) || 0, validId, matchJob, lineTarget, mapKeys };
 }
 
 // ai-jobs.js

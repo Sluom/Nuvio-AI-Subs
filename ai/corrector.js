@@ -1573,10 +1573,12 @@ function loadArabicSub(url, subsourceKey, targetId) {
   if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId));
   return fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)));
 }
-async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum) {
+async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork) {
   if (targetId && trackNum) {
     const saved = await db.loadDoc('rawsrt', targetId + '_track' + trackNum + TRACKS_TAG);
     if (saved && saved.text) {
+      // Legacy raw text may belong to an earlier occupant of this slot.
+      if (sourceWork) sourceWork.actual = saved.source || null;
       console.log(`\u200F[مصحح] Track ${trackNum}: المصدر من التخزين الدائم`);
       return saved.text;
     }
@@ -1585,7 +1587,7 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum) {
 }
 async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
-  try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum); }
+  try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork); }
   catch (e) {
     console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message} <- ${subUrl}`);
     return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true };

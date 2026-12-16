@@ -185,12 +185,12 @@ function pathFor(ref, raw) {
 
 const pick = (obj, keys) => Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
 const BATCH_KEYS = ['messageId', 'targetId', 'title', 'head', 'ai', 'site', 'ext', 'track', 'pin', 'count', 'allMode',
-  'remainingIds', 'gapMs', 'model', 'lines', 'final', 'nextAt', 'stopped', 'cur', 'left', 'started', 'skipRun', 'notes', 'pending'];
+  'remainingIds', 'completion', 'gapMs', 'model', 'lines', 'final', 'nextAt', 'stopped', 'cur', 'left', 'started', 'skipRun', 'notes', 'pending'];
 const REPORT_KEYS = ['key', 'runKey', 'ai', 'ext', 'track', 'allMode', 'title', 'head', 'startId', 'gapMs', 'count', 'model',
-  'startedAt', 'final', 'ended', 'done', 'retrying', 'durationSec', 'slowText', 'text', 'entities', 'deadline'];
+  'startedAt', 'completion', 'final', 'ended', 'done', 'retrying', 'durationSec', 'slowText', 'text', 'entities', 'deadline'];
 function reportSnapshot(rep) {
   return {
-    ...pick(rep, REPORT_KEYS), chat: { id: rep.chat.id }, msg: rep.msg?.message_id ? { message_id: rep.msg.message_id } : null,
+    ...pick(rep, REPORT_KEYS), ...(rep.completion ? { completion: pick(rep.completion, ['recorded', 'preferred', 'local']) } : {}), chat: { id: rep.chat.id }, msg: rep.msg?.message_id ? { message_id: rep.msg.message_id } : null,
     eps: rep.eps.map(({ path, ...r }) => ({ ...r, ...(path ? { path: '/' + pathRef(path) } : {}) })),
     retryRun: rep.retryRun ? { stopped: rep.retryRun.stopped, indexes: rep.retryRun.recs.map(r => rep.eps.indexOf(r)) } : null
   };
@@ -461,7 +461,7 @@ function createBatchController({
   isMistralModel, geminiModelFor, selectCorrectorModel, notify, filler, settings,
   getter, withStyle, trackStyle, batchState, rtl, latin, scrub, tg, logErr, answerCb,
   codeIn, editMsg, trackKey, retryEpisode, getCtx, loadCtx, fetchTracks, startPath,
-  batchConfigOf, configWithModel, swapPathConfig, PENDING_TTL_MS, retryAiPath
+  batchConfigOf, configWithModel, swapPathConfig, PENDING_TTL_MS, retryAiPath, completionReady, selectCompletionTrack
 }) {
 const COUNTS = [4, 6, 8, 10, 'ALL', 'END'];
 const ABSOLUTE_BATCH_LIMIT = 50;
@@ -665,7 +665,7 @@ async function epInfo(id) {
 async function epText(id) { return (await epInfo(id)).text; }
 
 function renderBatch(b) {
-  const out = [rtl('📦 دفعة تجهيز: ' + b.count + ' حلقات'), ...b.head.slice(0, 1), rtl('📄 التراك: ' + latin(b.ext.toUpperCase() + ' ' + displayTrackNumber(b.ext, b.track, b.ai)))];
+  const out = [rtl('📦 دفعة تجهيز: ' + b.count + ' حلقات'), ...b.head.slice(0, 1), rtl('📄 التراك: ' + latin(b.ext.toUpperCase() + (b.completion ? '' : ' ' + displayTrackNumber(b.ext, b.track, b.ai))))];
   let budget = 3800 - out.join('\n').length;
   let first = b.lines.length;
   while (first > 0 && budget >= b.lines[first - 1].length + 2) {
@@ -826,6 +826,7 @@ async function releaseBatch(b, terminal) {
 
 function restoredRun(state) {
   const b = { ...state.batch, runKey: state.key, rep: hydrateReport(state.report), restored: true };
+  if (b.completion) b.rep.completion = b.completion;
   // Reuse the existing Telegram context for service keys. The original batch
   // model override, not the operator's current selection, drives this batch.
   b.rawOverride = b.model ? configWithModel(getCtx()?.rawConfig, b.model) : '';
@@ -843,6 +844,12 @@ async function findReport(key) {
 
 async function savedBatchResult(rep, rec) {
   const done = () => ({ kind: 'done', pin: 'none', pinRetry: false, secs: 0, doneBy: '', ts: Date.now() });
+  if (rep.completion) {
+    const saved = await completionReady(rec.completionIds || [rec.id], rep.ext);
+    if (!saved) return null;
+    Object.assign(rec, { track: saved.track, storageId: saved.id });
+    return { ...done(), targetId: saved.id };
+  }
   if (rep.ai) {
     if (!rec.aiKey) return null;
     const rows = await db.aiJobsByEpisode([rec.storageId || rec.id, rec.id]);
@@ -996,7 +1003,7 @@ const trackOfPath = path => { const m = /[?&]track=(\d+)/.exec(String(path || ''
 function newBatchRep(b) {
   return {
     key: newBatchKey(), chat: b.chat, msg: null, ai: b.ai, ext: b.ext, track: b.track, allMode: b.allMode,
-    title: b.title, head: b.head.slice(0, 1), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
+    title: b.title, head: b.head.slice(0, 1), ...(b.completion ? { completion: b.completion } : {}), startId: b.targetId, rawOverride: b.rawOverride, gapMs: b.gapMs, count: b.count,
     startedAt: Date.now(), final: '', eps: [], byId: new Map(), ended: false, done: false, timer: null, retrying: false,
     durationSec: 0, slowText: undefined, retryRun: null, text: '', entities: []
   };
@@ -1094,6 +1101,7 @@ function reasonOf(rep, rec, icon) {
   }
   if (icon === '🧩') return 'ناقص ' + r.missing + ' سطر من ' + r.total + ' بعد ' + (r.rounds || '?') + ' جولات' + googleHint(rec) + '.';
   if (r.kind === 'partial') return 'فشل كلي، كل الأسطر ما انترجمت' + googleHint(rec) + '.';
+  if (r.kind === 'failed' && r.noTrack) return 'لم يتوفر تراك من الصيغة المختارة أو تعذّر جلب القائمة.';
   if (r.kind === 'failed') return 'الملف الأصلي ما انحمّل أو ما انستخرج.';
   return 'خطأ غير متوقع' + (r.error ? ': ' + r.error : '') + '.';
 }
@@ -1115,7 +1123,7 @@ function buildBatchReport(rep) {
   const s0 = parseEpId(rep.startId);
   add(rtl('📊 تقرير الدفعة'));
   for (const h of rep.head) add(h);
-  add(rtl('📄 التراك: ' + latin((rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + ' ' + displayTrackNumber(rep.ext, rep.track, rep.ai)) + (rep.allMode === 'absolute' || rep.allMode === 'series' || !s0.season ? '' : ' — الموسم ' + s0.season)));
+  add(rtl('📄 التراك: ' + latin((rep.ai ? 'AI ' : '') + rep.ext.toUpperCase() + (rep.completion ? '' : ' ' + displayTrackNumber(rep.ext, rep.track, rep.ai))) + (rep.allMode === 'absolute' || rep.allMode === 'series' || !s0.season ? '' : ' — الموسم ' + s0.season)));
   add(rtl(rep.final || '🏁 انتهت الدفعة'));
   const lastTs = Math.max(rep.startedAt, ...eps.map(r => (r.result && r.result.ts) || r.startedAt || 0));
   if (!rep.durationSec) rep.durationSec = Math.round((lastTs - rep.startedAt) / 1000);
@@ -1321,6 +1329,17 @@ function onBatchResult(r) {
 }
 if (notify && notify.onResult) notify.onResult(onBatchResult);
 
+async function fetchCompletion(b, id) {
+  for (let a = 0; a <= BATCH_LIST_RETRIES && !b.stopped && !b.lost; a++) {
+    if (a) await sleepFor(b, BATCH_LIST_RETRY_MS);
+    if (b.stopped || b.lost) break;
+    const tracks = await fetchTracks('series', id, b.rawOverride, true, 'complete').catch(() => null);
+    const t = await selectCompletionTrack(b, tracks);
+    if (t) return t;
+  }
+  return null;
+}
+
 async function runRetry(rep, rb, list) {
   const gap = rep.gapMs || batchGapMs(list.length);
   const processed = list.slice(0, rb.offset || 0);
@@ -1351,6 +1370,7 @@ async function runRetry(rep, rb, list) {
         if (selected) {
           Object.assign(rec, { storageId: selected.targetId || tid, site: selected.site, url: selected.url });
           rec.path = selected.path;
+          if (rep.completion) rec.track = selected.track;
           if (!rep.byId.has(rec.storageId)) rep.byId.set(rec.storageId, rec);
         }
         rb.pending = { index: rep.eps.indexOf(rec), prev: prev || null, ref: pathRef(rec.path) };
@@ -1358,7 +1378,26 @@ async function runRetry(rep, rb, list) {
         if (rb.stopped || rb.lost) throw new Error('batch stopped');
       };
       let r;
-      if (rb.pending || rb.owner && rep.ai) {
+      if (rep.completion) {
+        const ready = await savedBatchResult(rep, rec);
+        if (rb.stopped || rb.lost) break;
+        if (ready) { rec.result = ready; r = { state: 'ready' }; }
+        else {
+          if (!rb.pending) {
+            const selected = !pathRef(rec.path) ? await fetchCompletion(rb, rec.id) : null;
+            if (rb.stopped || rb.lost) break;
+            await prepare(selected);
+          }
+          const path = pathFor(rb.pending.ref, rb.rawOverride || getCtx()?.rawConfig);
+          const latest = await savedBatchResult(rep, rec);
+          if (rb.stopped || rb.lost) break;
+          if (latest) { rec.result = latest; r = { state: 'ready' }; }
+          else {
+            const ans = path ? await startPath(path, true, rb) : null;
+            r = { state: ans === null ? 'failed' : ans ? 'started' : 'ready' };
+          }
+        }
+      } else if (rb.pending || rb.owner && rep.ai) {
         if (!rb.pending) await prepare();
         else await persistBatch(rb);
         const path = pathFor(rb.pending.ref, rb.rawOverride || getCtx()?.rawConfig);
@@ -1432,7 +1471,7 @@ async function onBatchRetryCallback(cq) {
     rep.deadline = 0;
     rep.archived = false;
     if (!rep.msg && cq.message?.message_id) rep.msg = cq.message;
-    const rb = { chat: rep.chat, head: rep.head, ai: rep.ai, ext: rep.ext, track: rep.track, model: rep.model,
+    const rb = { chat: rep.chat, head: rep.head, targetId: rep.startId, completion: rep.completion, ai: rep.ai, ext: rep.ext, track: rep.track, model: rep.model,
       rawOverride: rep.rawOverride || (rep.model ? configWithModel(getCtx().rawConfig, rep.model) : ''),
       stopped: false, nextAt: 0, runKey: newBatchKey(), rep,
       retryIds: list.map(r => rep.eps.indexOf(r)), offset: 0 };
@@ -1477,7 +1516,19 @@ async function runBatch(b) {
     while (!b.final && !b.lost && started < b.count && !b.stopped) {
       let path = b.firstPath;
       let fb = b.pending?.fb || '';
-      if (started > 0 && !b.pending) {
+      let completionIds, ready;
+      if (b.completion && !b.pending) {
+        completionIds = b.completion.ids[b.offset || 0];
+        if (!completionIds) break;
+        cur = completionIds[0];
+        if (b.nextAt > Date.now()) await sleepFor(b, b.nextAt - Date.now());
+        if (b.stopped || b.lost) break;
+        ready = await completionReady(completionIds, b.ext);
+        const track = ready ? null : await fetchCompletion(b, cur);
+        if (b.stopped || b.lost) break;
+        path = track?.path || '';
+        site = track?.site || '';
+      } else if (started > 0 && !b.pending) {
         const nx = b.remainingIds
           ? await nextInSeries(b.remainingIds, b.count - left - 1, filler?.skipFillerAhead)
           : await nextOf(cur, left);
@@ -1541,7 +1592,8 @@ async function runBatch(b) {
         path = pathFor(pathRef(rec.path), b.rawOverride || getCtx()?.rawConfig);
       } else {
         const params = new URL(path, 'http://localhost').searchParams;
-        rec = addRec(rep, { kind: 'ep', id: cur, storageId: params.get('id') || cur, url: params.get('url'), site, ...parseEpId(cur), track: trackOfPath(path), aiKey: aiJobs.fromPath(path)?.key, path, startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
+        rec = addRec(rep, { kind: 'ep', id: cur, storageId: ready?.id || params.get('id') || cur,
+          ...(completionIds ? { completionIds } : {}), url: params.get('url'), site, ...parseEpId(cur), track: ready?.track || trackOfPath(path), aiKey: aiJobs.fromPath(path)?.key, path, startedAt: Date.now(), res: undefined, result: null, retrying: false, altId: '', abs: '' });
         if (b.owner) {
           rec.dispatching = true;
           b.pending = { index: rep.eps.length - 1, fb };
@@ -1549,18 +1601,19 @@ async function runBatch(b) {
       }
       await checkpoint();
       if (b.stopped || b.lost) break;
-      const saved = interrupted && await savedBatchResult(rep, rec);
+      const saved = (interrupted || b.completion) && await savedBatchResult(rep, rec);
       if (b.stopped || b.lost) break;
-      const res = (saved || rec.result?.kind === 'done') ? false : await startPath(path, true, b);
+      const res = (saved || rec.result?.kind === 'done') ? false : path ? await startPath(path, true, b) : null;
       if (saved) rec.result = saved;
       rec.res = res;
       delete rec.dispatching;
       b.pending = null;
       const info = await epInfo(cur);
       const txt = info.text;
-      setAlt(rep, rec, info.altId);
-      if (res === null && b.ai) {
-        rec.result = { kind: 'failed', error: 'تعذّر بدء تراك AI', ts: Date.now() };
+      setAlt(rep, rec, b.completion ? rec.completionIds?.find(id => id !== rec.id) : info.altId);
+      if (b.completion) b.offset = (b.offset || 0) + 1;
+      if (res === null && (b.ai || b.completion)) {
+        rec.result = { kind: 'failed', ...(b.completion && !path ? { noTrack: true } : {}), error: b.ai ? 'تعذّر بدء تراك AI' : 'تعذّر بدء التصحيح', ts: Date.now() };
         started++;
         b.lines.push('❌ تعذّر بدء ' + txt);
         b.nextAt = Date.now() + BATCH_SKIP_GAP_MS;
@@ -1611,7 +1664,7 @@ async function runBatch(b) {
   await releaseBatch(b, true);
 }
 
-async function startBatch({ chat, messageId, targetId, title, head, track, count, allMode, remainingIds, model, gapMs }) {
+async function startBatch({ chat, messageId, targetId, title, head, track, count, allMode, remainingIds, completion, model, gapMs }) {
   if (activeBatch || batchAdmission) {
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
@@ -1623,21 +1676,21 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   }
   const pin = track.pinned ? { site: track.source, ...(track.ai ? { lang: track.sourceLang } : { pack: srcpins.packOf(track.url) }), name: track.name, strictPack: true } : null;
   let rawOverride = '';
-  let firstPath = track.path;
+  let firstPath = track.path || '';
   if (model) {
     const fail = async why => { if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('⚠️ ' + why + ' ما بدأت الدفعة، جرّب مرة ثانية.') }).catch(() => {}); };
     rawOverride = getCtx() && getCtx().rawConfig ? configWithModel(getCtx().rawConfig, model) : null;
     if (!rawOverride) { await fail('تعذر تبديل الموديل بإعدادك.'); return; }
-    firstPath = swapPathConfig(track.path, rawOverride);
-    if (!firstPath) {
+    if (!completion) firstPath = swapPathConfig(track.path, rawOverride);
+    if (!completion && !firstPath) {
       const tr = await fetchTracks(/^tt\d+$/.test(targetId) ? 'movie' : 'series', targetId, rawOverride, true).catch(() => null);
       const t2 = pin ? pickBatchTrack(tr, track.ext, track.track, pin, track.ai)?.t
         : tr?.find(x => x.ext === track.ext && x.track === track.track && !!x.ai === !!track.ai);
       firstPath = t2?.path || '';
     }
-    if (!firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
+    if (!completion && !firstPath) { await fail('تعذر تجهيز مسار التراك بالموديل المختار.'); return; }
   }
-  const b = { chat, messageId, targetId, title, head, ai: !!track.ai, site: track.site, ext: track.ext, track: track.track, pin, firstPath, count, allMode, remainingIds, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
+  const b = { chat, messageId, targetId, title, head, ...(completion ? { completion } : {}), ai: !!track.ai, site: track.site, ext: track.ext, track: track.track, pin, firstPath, count, allMode, remainingIds, gapMs: gapMs || 0, model: model || '', rawOverride, lines: [], final: '', nextAt: 0, stopped: false, timer: null, wake: null };
   b.rep = newBatchRep(b);
   b.runKey = b.rep.key;
   if (activeBatch || batchAdmission) return batchNotice(b, [batchBusy]);

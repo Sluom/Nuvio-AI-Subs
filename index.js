@@ -48,6 +48,7 @@ function makePinEntry(item) {
     _site: item._site || item._source || 'subdl',
     name: nameOf(item),
     playerSourceId: readyIdOf(item),
+    uploader: sourceUploader(item) || undefined,
     ...(item._pinRetry ? { _pinRetry: true } : {})
   };
 }
@@ -129,6 +130,10 @@ const DEFAULT_MODEL = 'gemini-3.1-flash-lite';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const translationCache = {};
+tgbot.registerCompletionLive?.(key => {
+    const data = translationCache[key];
+    return data?.status === 'done' && data.complete === true;
+});
 const pinnedCorrectorMemCache = new Map();
 tgbot.onDrop(k => { const c = translationCache[k]; if (c && c.status !== 'pending') delete translationCache[k]; pinnedCorrectorMemCache.delete(k); });
 
@@ -219,6 +224,15 @@ async function loadPinsDoc(targetId) {
         if (doc && (Array.isArray(doc.srt) || Array.isArray(doc.ass))) pinnedCorrectorMemCache.set(pinKey, doc);
     }
     return { pinKey, doc: doc || null };
+}
+
+// Compare the real requested URL, never the track number or a path on another provider.
+async function araRequestedSource(targetId, kind, url) {
+    const { doc } = await raceMs(loadPinsDoc(targetId), ALT_ITEM_TIMEOUT_MS);
+    const matches = (Array.isArray(doc?.[kind]) ? doc[kind] : []).filter(item => {
+        try { return subtitleUrl(item.url).href === url; } catch { return false; }
+    });
+    return araSourceIdentity(url, matches.length === 1 ? matches[0] : null);
 }
 
 async function repinFailedSlot(targetId, kind, slot, item) {
@@ -323,9 +337,10 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     }
     const pinned = await repinFailedSlot(targetId, kind, slot, found.item).catch(() => false);
     const rawKey = (kind === 'ass' ? 'ass_' : '') + targetId + '_track' + slot + TRACKS_TAG;
-    try { await db.saveDoc('rawsrt', rawKey, { text: found.text }); } catch { }
+    const source = araSourceIdentity(found.item.url, found.item);
+    try { await db.saveDoc('rawsrt', rawKey, { text: found.text, source }); } catch { }
     console.log(tag + ': لقيت بديل ✅ (' + secs + ' ث، جرّبت ' + found.tried + ') ⟵ ' + getSourceLabel(found.item._site || found.item._source) + ' | ' + nameOf(found.item) + (pinned ? ' | ثبّتُه' : ' | ما قدرت أثبّته'));
-    return { url: found.item.url, text: found.text };
+    return { url: found.item.url, text: found.text, source };
 }
 
 async function clearAiJobs(ids, onlyKey = null) {
@@ -439,6 +454,9 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 dropIfNotDone();
                 return;
             }
+            const sourceWork = healKind ? {
+                requested: araRequestedSource(targetId, healKind, curUrl).catch(() => araSourceIdentity(targetUrl, null)), actual: null
+            } : null;
             for (let round = 1; round <= roundPlan.length; round++) {
                 if (round > 1 && batchEpisode && !await batchEpisode.alive()) return;
                 const step = roundPlan[round - 1];
@@ -450,7 +468,8 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     if (healKind) notify.modelEvent({ kind: 'provider-rescue', label, trackNum, targetId, model: roundPlan[0].model, other: activeModel });
                 }
                 if (healKind) console.log(`[Corrector round] ${step.phase} ${step.round} | ${activeModel}`);
-                const roundExtra = { ...curExtra, round, namesModel: step.namesModel };
+                if (sourceWork) sourceWork.actual = sourceWork.requested;
+                const roundExtra = { ...curExtra, round, namesModel: step.namesModel, araSourceWork: sourceWork };
                 let r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, roundExtra);
                 if (r.failed && healKind && round === 1) {
                     healTried = true;
@@ -459,7 +478,8 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         healed = true;
                         curUrl = alt.url;
                         curExtra = { ...curExtra, preloadedText: alt.text };
-                        r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round, namesModel: step.namesModel });
+                        sourceWork.requested = sourceWork.actual = alt.source;
+                        r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, { ...curExtra, round, namesModel: step.namesModel, araSourceWork: sourceWork });
                     }
                 }
                 if (r.failed && isAiLabel && round === 1 && extraKeys.aiSlotKey) {
@@ -514,7 +534,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         aiLive.set(cacheKey, aiDoc);
                         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
                     }
-                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null } } : {}) });
+                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null, source: await sourceWork.actual } } : {}) });
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
@@ -1119,6 +1139,29 @@ const PLAYER_SITES = {
     subsource: 'subs', 'opensubtitles.com': 'com', 'opensubtitles.org': 'org', opensubtitles: 'os'
 };
 
+function sourceUploader(sub) {
+    const by = sub?.uploader;
+    return String(typeof by === 'string' ? by : by?.username || by?.userName || by?.nickname || by?.name || '').trim().slice(0, 100);
+}
+
+function araSourceIdentity(url, item) {
+    let parsed;
+    try { parsed = subtitleUrl(url); } catch { return null; }
+    const { hostname, pathname } = parsed;
+    const under = domain => hostname === domain || hostname.endsWith('.' + domain);
+    const site = String(item?._site || item?._source ||
+        (under('subdl.com') || hostname === 'subdl.strem.top' || hostname === 'subdl-stremio.vercel.app' ? 'subdl' :
+         under('subsource.net') || hostname === 'subsource.strem.top' ? 'subsource' :
+         under('opensubtitles.org') ? 'os_legacy' : under('opensubtitles.com') ? 'oscom' :
+         under('wyzie.io') ? 'wyzie' : '')).trim().toLowerCase();
+    if (!/^[a-z0-9_.-]{1,48}$/.test(site)) return null;
+    const numericId = /(?:^|\/)([0-9]+(?:-[0-9]+)?)(?=(?:\.(?:zip|srt|ass|ssa|gz))?\/?(?:download)?$)/i.exec(pathname)?.[1];
+    const supported = /^(subdl|subsource|os_legacy|oscom|opensubtitles|os_mirror|wyzie)$/.test(site);
+    const id = String(item?.playerSourceId || (item && readyIdOf(item)) || (supported ? numericId : '') || '');
+    const uploader = sourceUploader(item);
+    return { site, ...(/^[a-z0-9_.-]{1,64}$/i.test(id) ? { sourceId: id } : {}), ...(uploader ? { uploader } : {}) };
+}
+
 function playerLabel(sub, kind, fmt, number, site, sourceId) {
     const provider = getSourceLabel(site || sub._site || sub._source || 'opensubtitles');
     const key = sourceId || sub.playerSourceId || readyIdOf(sub) || /\/file\/(\d+)/i.exec(sub.url || '')?.[1];
@@ -1278,7 +1321,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
                     console.log(tag + ' Track ' + n + ' ما انحفظ: الملف ما هو ASS (' + getSourceLabel(item._site || item._source) + ')');
                     continue;
                 }
-                const ok = await db.saveDoc('rawsrt', rawKey, { text: String(text) });
+                const ok = await db.saveDoc('rawsrt', rawKey, { text: String(text), source: araSourceIdentity(item.url, item) });
             } catch (e) {
                 console.log(tag + ' Track ' + n + ' ما انحفظ: ' + e.message);
             }
@@ -1431,6 +1474,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const preferred = srcpins.firstSlots(pins).filter(pin => pin.track === 1);
             const matchedPreferred = new Set();
             const counts = new Map();
+            const completionSlots = req.query.complete === '1' && fromBatch ? (await loadPinsDoc(finalTargetId)).doc : null;
             const subtitles = saved.subs.map(s => {
                 let path = s.path;
                 if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
@@ -1442,6 +1486,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (s.source) track.source = s.source;
                 }
                 const corrected = /\/stream-ara\.(srt|ass)\?/.exec(path);
+                if (corrected && completionSlots) {
+                    const params = new URL(track.url).searchParams;
+                    const entry = completionSlots?.[corrected[1]]?.[Number(params.get('track')) - 1];
+                    if (entry?.uploader && entry.url === params.get('url')) track.uploader = entry.uploader;
+                }
                 if (corrected && pins.length) {
                     const url = new URL(track.url);
                     const site = s.source || /^trans-(.+)-ara-/.exec(track.id)?.[1];
@@ -1684,7 +1733,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(preview ? { sdhMeta: corrSrtList[i]._sdhMeta ?? corrSrtList[i].hearingImpaired === true, uploader: corrSrtList[i].uploader } : {}),
+                    ...(preview ? { sdhMeta: corrSrtList[i]._sdhMeta ?? corrSrtList[i].hearingImpaired === true, uploader: corrSrtList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrSrtList[i]) } : {}),
                     rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source,
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
@@ -1701,7 +1750,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
-                    ...(preview ? { sdhMeta: corrAssList[i]._sdhMeta ?? corrAssList[i].hearingImpaired === true, uploader: corrAssList[i].uploader } : {}),
+                    ...(preview ? { sdhMeta: corrAssList[i]._sdhMeta ?? corrAssList[i].hearingImpaired === true, uploader: corrAssList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrAssList[i]) } : {}),
                     rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source,
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
@@ -2182,6 +2231,18 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         cached = undefined;
     }
     if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
+    // /get completion resumes ARA's existing line maps, not a finished job.
+    const resumeAra = isCorrector && req.query.nopf === '1' && req.query.araresume === '1' &&
+        /^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(req.socket?.remoteAddress || '');
+    if (resumeAra && cached?.complete === false) {
+        if (dispatchOwner && !await tgbot.batchDispatch(dispatchOwner)) return batchPaused();
+        if (araBlocked() || araClear.isActive(targetId)) return wait();
+        cached = translationCache[primaryCacheKey];
+        if (cached?.complete === false) {
+            delete translationCache[primaryCacheKey];
+            cached = undefined;
+        }
+    }
     const retryAi = !isCorrector && req.query.nopf === '1' && req.query.airetry === '1';
     // A retry after a failed download is not a resumed translation. After
     // restart, the handler detects prior work from durable state/cached rows.

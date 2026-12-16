@@ -225,9 +225,14 @@ const packs = (() => {
     s.episodes = [];
     for (const [season, count] of [...meta.all].sort((a,b) => a[0] - b[0])) {
       for (let episode = 1; episode <= count; episode++) {
-        s.episodes.push({ season, episode, abs: s.episodes.length + 1, tag: 'S' + pad(season) + 'E' + pad(episode) });
+        s.episodes.push({ season, episode, aired: meta.airedEpisodes?.has(season + ':' + episode) ?? true, abs: s.episodes.length + 1, tag: 'S' + pad(season) + 'E' + pad(episode) });
       }
     }
+    // Only use absolute aliases where the metadata establishes a contiguous numbering.
+    const contiguous = [...meta.all.keys()].every((_, i) => meta.all.has(i + 1)) &&
+      meta.episodeCount === s.episodes.length;
+    for (const ep of s.episodes) ep.ids = [[s.imdb, ep.season, ep.episode].join(':'),
+      ...(contiguous && ep.season > 1 ? [s.imdb + ':1:' + ep.abs] : [])];
     const rows = [[button('كل المسلسل', () => scope(s, 0))]];
     const seasons = [...meta.all.keys()].sort((a,b) => a-b);
     for (let i = 0; i < seasons.length; i += 4) {
@@ -238,6 +243,7 @@ const packs = (() => {
 
   async function scope(s, season) {
     s.scope = season;
+    s.format = '';
     s.wanted = s.episodes.filter(ep => !season || season === ep.season);
     s.label = s.title + ' · ' + (season ? 'الموسم ' + season : 'كل المسلسل');
     const preview = s.names ? '\nمعاينة الأسماء (الامتداد حسب التراك):\n' + [...s.names.values()].slice(0,3).join('\n') : '';
@@ -268,6 +274,7 @@ const packs = (() => {
   }
 
   async function storedAiMenu(s) {
+    s.format = '';
     s.stored = await storedAi(s);
     const count = new Set(s.stored.map(it => it.ep.abs)).size;
     await menu(s, s.label + '\nترجمات AI محفوظة لـ ' + count + ' من ' + s.wanted.length + ' حلقة.', [
@@ -276,36 +283,63 @@ const packs = (() => {
     ]);
   }
 
-  async function stored(s) {
+  async function stored(s, episodes = s.wanted, formats = ['srt', 'ass']) {
     const candidates = [];
-    for (const ep of s.wanted) {
-      const ids = new Set([s.imdb + ':' + ep.season + ':' + ep.episode, s.imdb + ':1:' + ep.abs]);
-      for (const ext of ['srt','ass']) {
-        for (let n = 1; n <= 4; n++) {
-          const keys = [...ids].map(id => H.trackKey('ARA-' + ext.toUpperCase(), id, n));
-          candidates.push({ ep, ext, n, keys });
-        }
-      }
+    for (const ep of episodes) for (const ext of formats) for (let n = 1; n <= 4; n++) {
+      for (const id of ep.ids) candidates.push({ ep, ext, n, id, key: H.trackKey('ARA-' + ext.toUpperCase(), id, n) });
     }
-    const found = await db.existingDocKeys('job', candidates.flatMap(x => x.keys));
+    const found = await db.existingDocKeys('job', candidates.map(x => x.key));
     if (!found) throw new Error('Database unavailable');
-    const library = require('../core/core').externalTracks;
-    const tracks = await library.list({series:s.imdb});
-    const privateItems = tracks.flatMap(t => {
-      const ep = s.episodes.find(e => t.target === [s.imdb,e.season,e.episode].join(':')) ||
-        s.episodes.find(e => t.target === [s.imdb,1,e.abs].join(':'));
-      return ep && s.wanted.some(e => e.abs === ep.abs) ? [{ep,ext:t.value.ext,external:t._id}] : [];
-    });
-    return privateItems.concat(candidates.map(x => ({ ...x, key: x.keys.find(k => found.has(k)) })).filter(x => x.key));
+    return candidates.filter(x => found.has(x.key));
   }
 
+  const missingOf = (s, items) => {
+    const covered = new Set(items.map(x => x.ep.abs));
+    return s.wanted.filter(ep => ep.aired && !covered.has(ep.abs));
+  };
+  const distinctTracks = items => [...new Map(items.slice().reverse().map(x => [x.ep.abs + ':' + x.n, x])).values()]
+    .sort((a,b) => a.ep.abs - b.ep.abs || a.n - b.n);
+
   async function corrected(s) {
-    s.stored = await stored(s);
+    const items = await stored(s);
+    const tracks = await require('../core/core').externalTracks.list({ series: s.imdb });
+    const byId = new Map(s.wanted.flatMap(ep => ep.ids.map(id => [id, ep])));
+    const privateItems = tracks.flatMap(t => byId.has(t.target) ? [{ ep: byId.get(t.target), ext: t.value.ext, external: t._id }] : []);
+    const present = ['srt', 'ass'].filter(ext => items.some(x => x.ext === ext));
+    const formats = present.length ? present : ['srt', 'ass'];
+    const rows = formats.map(ext => {
+      const coverage = new Set(items.filter(x => x.ext === ext).map(x => x.ep.abs)).size;
+      return [button(ext.toUpperCase() + ' · ' + coverage + ' / ' + s.wanted.length, () => correctedFormat(s, ext))];
+    });
+    if (privateItems.length) rows.push([button('📥 جهّز ترجماتي الخاصة ZIP', () => {
+      s.stored = privateItems;
+      s.format = '';
+      return prepare(s, true, []);
+    })]);
+    rows.push([button('رجوع', () => scope(s, s.scope))]);
+    const privateCoverage = new Set(privateItems.map(x => x.ep.abs)).size;
+    const privateNote = privateCoverage ? '\nالأرشيف الخاص يغطي ' + privateCoverage + ' حلقة.' : '';
+    await menu(s, s.label + privateNote + '\n' + (present.length ? 'اختَر صيغة المصحّحات المخزّنة:' : 'ما في مصحّحات مخزّنة. اختَر صيغة للتصحيح:'), rows);
+  }
+
+  async function correctedFormat(s, ext) {
+    const storedItems = await stored(s, s.wanted, [ext]);
+    s.stored = distinctTracks(storedItems);
+    s.format = ext;
     const count = new Set(s.stored.map(it => it.ep.abs)).size;
+    const missing = missingOf(s, storedItems);
     const rows = [];
-    if (count) rows.push([button('📥 جهّز المصحّحات ZIP', () => prepare(s, true, []))]);
+    if (count) rows.push([button('📥 جهّز مصحّحات ' + ext.toUpperCase() + ' ZIP', () => prepare(s, true, []))]);
+    if (missing.length) rows.push([button('✨ إكمال تصحيح بقية الحلقات (' + missing.length + ')', async () => {
+      const history = await stored(s, s.episodes, [ext]);
+      const current = s.scope ? history.filter(x => x.ep.season === s.scope) : history;
+      const pending = missingOf(s, current);
+      if (!pending.length) return correctedFormat(s, ext);
+      return H.openCompletionBatch(s.chat, s.title, ext, pending.map(ep => ep.ids), history);
+    })]);
     if (count < s.wanted.length) rows.push([button('📦 ' + (count ? 'كمّل الناقص من حزمة تختارها' : 'ابحث عن حزمة جاهزة'), () => catalog(s, !!count))]);
-    await menu(s, s.label + '\nالمصحّح المخزّن يغطي ' + count + ' من ' + s.wanted.length + ' حلقة (' + s.stored.length + ' تراك).', rows);
+    rows.push([button('رجوع', () => corrected(s))]);
+    await menu(s, s.label + '\n' + ext.toUpperCase() + ' يغطي ' + count + ' من ' + s.wanted.length + ' حلقة.', rows);
   }
 
   async function catalog(s, mixed) {
@@ -452,8 +486,9 @@ const packs = (() => {
           const ep = episodeFor(entry.entryName,p,indexes);
           if (!ep) { unknown++; continue; }
           if ((s.scope && ep.season !== s.scope) || fromDb.has(ep.abs)) continue;
-          matched.add(ep.abs);
           const ext = entry.entryName.split('.').pop().toLowerCase();
+          if (s.format && (ext === 'ssa' ? 'ass' : ext) !== s.format) continue;
+          matched.add(ep.abs);
           await add(ep, p.site + '.pack' + (packIndex+1) + '.' + (++entryIndex) + '.' + ext, shared.boundedZipEntry(entry));
         }
         selectedCoverage.push(p.site + ' · ' + String(p.name).slice(0,70) + ' · ' + matched.size + ' حلقة');
@@ -490,7 +525,7 @@ const packs = (() => {
       const i = s.nextPart;
       const part = s.parts.length > 1 ? '.part' + (i+1) : '';
       const scopeName = s.mode === 'batch' ? '.batch' : s.scope ? '.S' + pad(s.scope) : '.series';
-      await H.sendDoc(s.chat, s.slug + scopeName + part + '.zip', await fs.readFile(s.parts[i]), s.label + part);
+      await H.sendDoc(s.chat, s.slug + scopeName + (s.format ? '.' + s.format : '') + part + '.zip', await fs.readFile(s.parts[i]), s.label + part);
       s.nextPart++;
     }
     await discard(s);

@@ -219,6 +219,19 @@ const database = (() => {
     return out;
   }
 
+  async function existingLineMaps(candidates) {
+    const d = await getPrimaryDb();
+    if (!d) return new Set();
+    const ids = new Map(candidates.map(c => [docId('line', c.key), c]));
+    const rows = await d.collection('maps').find({ _id: { $in: [...ids.keys()] } }, { projection: { ara: 1 } }).toArray();
+    const found = new Set();
+    for (const row of rows) {
+      const c = ids.get(row._id);
+      if (c && (row.ara?.generation || null) === (c.generation || null)) found.add(c.key);
+    }
+    return found;
+  }
+
   async function saveMap(ns, key, entries, ara = null) {
     if (!entries || entries.length === 0) return false;
     const d = await getPrimaryDb();
@@ -334,6 +347,25 @@ const database = (() => {
       console.log(`[MongoDB] فشل فحص وجود المستندات (${ns}): ${e.message}`);
       return null;
     }
+  }
+
+  // The existing corrected documents are the source of truth. Read only
+  // provenance, never subtitle bodies, and preserve the legacy/unknown distinction.
+  async function araCorrectionSources(keys) {
+    if (!keys.length) return new Map();
+    const d = await getTargetDb('job');
+    if (!d) return null;
+    const byId = new Map(keys.map(key => [docId('job', key), key]));
+    const ids = [...byId.keys()];
+    const found = new Map();
+    try {
+      for (let i = 0; i < ids.length; i += 800) {
+        const rows = await d.collection('docs').find({ _id: { $in: ids.slice(i, i + 800) } },
+          { projection: { 'value.ara.source': 1 } }).toArray();
+        for (const row of rows) found.set(byId.get(row._id), row.value?.ara?.source);
+      }
+      return found;
+    } catch { return null; }
   }
 
   async function saveLink(id, value) {
@@ -601,7 +633,7 @@ const database = (() => {
     }
   }
 
-  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, saveMap, deleteDoc, deleteMap, markAraCleared, araClearGeneration, deleteAraCorrections, prepareAraMaps, existingDocKeys, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, existingLineMaps, saveMap, deleteDoc, deleteMap, markAraCleared, araClearGeneration, deleteAraCorrections, prepareAraMaps, existingDocKeys, araCorrectionSources, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
 })();
 
 const externalTracks = (() => {
