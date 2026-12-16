@@ -1951,6 +1951,23 @@ const LATIN_LETTER = /(?=\p{Letter})\p{Script=Latin}/u;
 const FONT_ENCODING = /\{[^{}]*\\fe-?\d*[^{}]*\}/i;
 const EXPLICIT_DIRECTION = /[\u202A-\u202E\u2066-\u2069]/;
 
+function keepThousandsTogether(text) {
+    return text.replace(ASS_GROUPED_NUMBER, match =>
+        match.startsWith('{') ? match : match.replace(/ /g, '\u00A0'));
+}
+
+// In RTL text a normal space can reverse digit groups. Protect only visible
+// SRT dialogue at playback, including tracks saved before this fix.
+function fixSrtNumbers(content) {
+    if (typeof content !== 'string' || !/[0-9] [0-9]{3}/.test(content)) return content;
+    return content.replace(/[^\r\n]+/g, line => {
+        if (line.includes('-->') || !/[0-9] [0-9]{3}/.test(line)) return line;
+        const parts = line.split(/(<[^<>]*>|\{[^{}]*\})/);
+        if (!parts.some((part, i) => !(i % 2) && ARABIC_LETTER.test(part))) return line;
+        return parts.map((part, i) => i % 2 ? part : keepThousandsTogether(part)).join('');
+    });
+}
+
 // libass uses automatic paragraph direction with \fe-1. The right-to-left
 // mark sets that direction even when the first visible character is Latin.
 const RTL_ASS = '{\\fe-1}\u200F';
@@ -1963,8 +1980,7 @@ function fixAssDirection(content) {
             const visible = part.replace(OVERRIDE_TAG, '').replace(/\\h/g, ' ');
             if (!ARABIC_LETTER.test(visible)) return part;
             // Keep space-separated thousands together without changing ASS tags.
-            const grouped = part.replace(ASS_GROUPED_NUMBER, match =>
-                match.startsWith('{') ? match : match.replace(/ /g, '\u00A0'));
+            const grouped = keepThousandsTogether(part);
             if (!LATIN_LETTER.test(visible) || EXPLICIT_DIRECTION.test(visible)) return grouped;
             return RTL_ASS + grouped;
         }).join('');
@@ -2095,6 +2111,7 @@ function addEpisodeBadgeSrt(body, info, trace, plan = BADGE_DEFAULT) {
 }
 
 async function playbackAss(body, target, tmdbKey, srt, req) {
+    if (srt) body = fixSrtNumbers(body);
     const trace = {};
     try {
         const plan = isTvPlayer(req) ? BADGE_TV : BADGE_DEFAULT;

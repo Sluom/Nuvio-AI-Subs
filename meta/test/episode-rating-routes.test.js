@@ -33,7 +33,7 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   const header = shared.ASS_DEFAULT_HEADER.replace('PlayDepth: 0', 'PlayResX: 1920\nPlayResY: 1080');
   const original = header + 'Dialogue: 0,0:01:31.00,0:03:31.00,Default,,0,0,0,,مثال على الحوار\n' +
     'Dialogue: 0,0:23:55.00,0:24:00.00,Default,,0,0,0,,النهاية\n';
-  const srtOriginal = '1\n00:00:05,000 --> 00:00:06,000\nمثال\n\n2\n00:01:31,000 --> 00:01:33,500\nسطر ثان\nبسطرين\n\n3\n00:23:55,000 --> 00:24:00,000\nالنهاية\n';
+  let srtOriginal = '1\n00:00:05,000 --> 00:00:06,000\nمثال\n\n2\n00:01:31,000 --> 00:01:33,500\nسطر ثان\nبسطرين\n\n3\n00:23:55,000 --> 00:24:00,000\nالنهاية\n';
   rawBody = original;
   t.mock.method(externalTracks, 'authorized', async () => true);
   let content = original, target = 'tt0306414:1:1', kind = 'ass';
@@ -95,6 +95,30 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
       assert.equal(copy.content, original, path + ' ' + JSON.stringify(quiet) + ' stays untouched');
     }
   }
+
+  // An existing saved track must benefit at playback without rewriting the cache.
+  const saved = srtOriginal;
+  const sample = '1\r\n00:00:05,000 --> 00:00:06,000\r\nوأريد أيضاً مساحة\r\nالـ162 000 متر مربع القابع عليها.\r\n\r\n' +
+    '2\r\n00:00:07,000 --> 00:00:08,000\r\n{\\pos(123 456)}<font title="123 456">ثمنها 1 234 567</font> أو 2 000.\r\n' +
+    'English 123 456\r\nعام 2024 123 ورقم 12 34 و0 000 و123 4567\r\n';
+  const fixed = sample.replace('162 000', '162\u00a0000').replace('1 234 567', '1\u00a0234\u00a0567').replace('2 000.', '2\u00a0000.');
+  target = 'tt0306414';
+  kind = 'srt';
+  content = sample;
+  assert.equal(await display(), fixed);
+  content = fixed;
+  assert.equal(await display(), fixed);
+  rawBody = srtOriginal = sample;
+  for (const path of ['/stream-ara.srt', '/stream-ai.srt', '/stream-raw.srt']) {
+    for (const flags of [{}, { prefetch: '1' }, { nopf: '1' }]) {
+      const copy = respond();
+      await route(path)(req({ id: target, ...flags }), copy);
+      assert.equal(copy.content, flags.prefetch || flags.nopf ? sample : fixed, path + JSON.stringify(flags));
+    }
+  }
+  target = 'tt0306414:1:1';
+  kind = 'ass'; content = original;
+  srtOriginal = saved;
 
   rawBody = srtOriginal;
   for (const path of ['/stream-ara.srt', '/stream-ai.srt', '/stream-raw.srt']) {
