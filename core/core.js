@@ -11,7 +11,7 @@ const database = (() => {
   const TRACKS_DB = 'nuvio_tracks';
 
   const CACHE_VERSION = 'v1';
-  const TTL_DAYS = 120;
+  const TTL_DAYS = 200;
   const TRACKS_TTL_DAYS = 90;
   const LISTS_TTL_DAYS = 90;
   const LISTS_COLL = 'lists';
