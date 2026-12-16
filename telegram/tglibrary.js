@@ -2,7 +2,7 @@
 const aiJobs = require('../core/core-support').aiJobs;
 const { parseVideoName, packNames, videoStemOf } = require('./telegram-support').videoNames;
 const { trackStyle } = require('./tgnotify');
-const { fixStoredAssPunctuation } = require('../ai/corrector');
+const { renderStoredAra } = require('../ai/corrector');
 
 const packs = (() => {
   const crypto = require('node:crypto');
@@ -111,7 +111,7 @@ const packs = (() => {
         continue;
       }
       const label = 'ARA-' + rep.ext.toUpperCase();
-      s.stored.push({ ep, ext: rep.ext, n, key: H.trackKey(label,id,n),
+      s.stored.push({ ep, ext: rep.ext, n, id, key: H.trackKey(label,id,n),
         legacyKey: rec.url && H.legacyKey(label,id,rec.url), filename: H.fileNameOf(s.slug,rec.id,rec.site,rep.ext) });
     }
     s.episodes = s.wanted;
@@ -464,12 +464,16 @@ const packs = (() => {
     }
     if (includeStored) {
       for (const item of s.stored) {
-        let doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',item.key);
-        if (!doc?.content && item.legacyKey) doc = await db.loadDoc('job',item.legacyKey);
+        let key = item.key;
+        let doc = item.external ? (await require('../core/core').externalTracks.get(item.external))?.value : await db.loadDoc('job',key);
+        if (!doc?.content && item.legacyKey) {
+          key = item.legacyKey;
+          doc = await db.loadDoc('job',key);
+        }
         if (!doc?.content) { failed++; continue; }
         const suffix = item.external ? 'private.' + item.external : item.ai ? 'AI.track' + item.n + (item.variant ? '.' + item.variant : '') : 'corrected.track' + item.n;
-        await add(item.ep, suffix + '.' + item.ext, Buffer.from(!item.ai && !item.external && item.ext === 'ass' ?
-          fixStoredAssPunctuation(doc.content) : doc.content), item.filename);
+        const content = item.ai || item.external ? doc.content : await renderStoredAra(doc.content, item.ext, item.id, doc.ara, key);
+        await add(item.ep, suffix + '.' + item.ext, Buffer.from(content), item.filename);
         fromDb.add(item.ep.abs);
       }
     }
@@ -840,7 +844,7 @@ const downloads = (() => {
     try {
       const doc = await H.withTimeout(db.loadDoc('job', trackKey(label, targetId, track)), STEP_TIMEOUT_MS);
       if (!doc || !doc.content) { await H.answerCb(cq, 'هذا التراك غير محفوظ (انمسح أو ما اكتمل)'); return; }
-      const buf = Buffer.from(ext === 'ass' ? fixStoredAssPunctuation(doc.content) : String(doc.content), 'utf8');
+      const buf = Buffer.from(await renderStoredAra(String(doc.content), ext, targetId, doc.ara, trackKey(label, targetId, track)), 'utf8');
       if (buf.length > MAX_FILE_BYTES) { await H.answerCb(cq, 'الملف كبير جداً'); return; }
       let site = '';
       let rel = '';

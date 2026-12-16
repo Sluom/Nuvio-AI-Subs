@@ -1035,6 +1035,68 @@ function restoreWholeVoice(original, text, book = null, speakerLine = false) {
   return text;
 }
 
+// Only repair a two-level wrapper whose complete name is confirmed. An
+// unlisted child can be part of that exact name, but is never classified by this pass.
+function fixConfirmedVoiceParens(text, book, blocked = new Set(), bare = false) {
+  if (!book?.map?.size || !text.includes('(')) return text;
+  const { masked, tags } = maskTags(text);
+  const visible = masked.replace(PH_RE, '').replace(/[؜‎‏‪-‮⁦-⁩]/gu, '').trim();
+  if (!bare && !/^"[^"]*"[.…!؟?،,؛\s]*$/u.test(visible)) return text;
+  if (/[\[\]“”„«»]/u.test(visible) || /(?:^|\n|\\[Nn])[\t ]*[-–—]/u.test(visible.replace(/^"/, ''))) return text;
+  const phrase = value => value.replace(PH_RE, ' ').replace(/[؜‎‏‪-‮⁦-⁩]/gu, '')
+    .replace(/\\[Nn]/g, ' ').replace(/\s+/g, ' ').trim();
+  const validSpan = (value, requireEntry) => {
+    const clean = phrase(value);
+    if (!/^[ء-ٰٟ-ۓـ]+(?: [ء-ٰٟ-ۓـ]+)*$/u.test(clean)) return false;
+    const key = bookKey(clean), entry = book.map.get(key);
+    if (NO_BARE.has(key) || blocked.has(key) || NEVER.has(key)) return false;
+    if (entry && (!['person', 'entity'].includes(entry.kind) || entry.ambig)) return false;
+    return (!requireEntry || !!entry) && clean.split(' ').length <= (book.wordLimit?.() || MAX_NAME_WORDS);
+  };
+  const stack = [], groups = [];
+  for (let at = 0; at < masked.length; at++) {
+    if (masked[at] === '(') stack.push({ at, children: [] });
+    if (masked[at] !== ')') continue;
+    const group = stack.pop();
+    if (!group) return text;
+    group.end = at;
+    if (stack.length) stack[stack.length - 1].children.push(group);
+    else groups.push(group);
+  }
+  if (stack.length) return text;
+  const edits = [];
+  for (const { at, end, children } of groups) {
+    if (!children.length || children.some(c => c.children.length || !validSpan(masked.slice(c.at + 1, c.end), false))) continue;
+    const marked = masked.slice(at + 1, end);
+    const full = marked.replace(/[()]/g, '');
+    // Distinct words must stay distinct, even across adjacent pairs or tags.
+    if (!validSpan(full, true) || phrase(marked.replace(/[()]/g, ' ')) !== phrase(full)) continue;
+    for (const c of children) edits.push(c.at, c.end);
+  }
+  if (!edits.length) return text;
+  let result = masked;
+  for (const at of edits.sort((a,b) => b-a)) result = result.slice(0, at) + result.slice(at + 1);
+  return unmaskTags(result, tags);
+}
+
+// Carry only established names from the saved work dictionary; no votes or writes.
+function storedVoiceBook(entries, series, targetId, pins) {
+  const map = new Map(Array.isArray(entries) ? entries.filter(x => Array.isArray(x) &&
+    typeof x[0] === 'string' && x[1] && ['person','entity'].includes(x[1].kind)) : []);
+  const info = seriesInfoFromTarget(targetId), memory = memFromWire(series);
+  if (info && memValid(memory)) {
+    const voted = new Map();
+    mergeSeriesMemory(voted, memory, info.epId);
+    for (const [key, entry] of voted) if (!map.has(key)) map.set(key, entry);
+    if (memory.order.includes(info.epId)) for (const [key, record] of Object.entries(memory.names)) {
+      const code = record?.[info.epId];
+      if (!map.has(key) && (code === 1 || code === 2) && !ALWAYS_AMBIG.has(key) && !NEVER.has(key))
+        map.set(key, { kind: code === 1 ? 'person' : 'entity', ambig: false });
+    }
+  }
+  return applyPins(makeBook(map), pins);
+}
+
 // Voice-over envelope that carries nested name marks, e.g.  "وصل "بسام" في الصباح."  or  "رحل (ساسكي)."
 // The historical hint cannot classify these (inner quotes / two-word envelope), so the line was handled as
 // ordinary text. Rebuild the envelope only when every inner mark is a confirmed, non-ambiguous book name.
@@ -1117,17 +1179,57 @@ function restoreNestedVoice(original, text, book, blocked = new Set(), opts = {}
     if (q.length % 2) return text;
     for (let k = 0; k < q.length; k += 2) if (!nameOk(rest.slice(q[k] + 1, q[k + 1]))) return text;
   }
-  // --- rebuild from the corrected text: drop quote characters and name-wrapping parentheses
-  let t = out.masked.replace(/"/g, '');
-  t = t.replace(/\(([^()\n]*)\)/g, (all, c) => (nameOk(c.trim()) && c === c.trim() ? c : all));
+  // --- rebuild from the corrected text: retain an existing compound wrapper instead
+  // of restoring a smaller source mark over the same words.
+  let t = maskTags(fixConfirmedVoiceParens(String(text), book, blocked, true)).masked.replace(/"/g, '');
+  const base = wordsOf(lead).length;
+  const covered = new Set(), keep = new Set();
+  if (t.includes('(')) {
+    const marks = [...t.replace(PH_RE, x => '\u0001'.repeat(x.length)).matchAll(LETTERS)];
+    const stack = [], groups = [];
+    let word = 0, balanced = true;
+    for (let at = 0; at < t.length; at++) {
+      while (word < marks.length && marks[word].index < at) word++;
+      if (t[at] === '(') stack.push({ at, lo: word, children: [] });
+      if (t[at] !== ')') continue;
+      const group = stack.pop();
+      if (!group) { balanced = false; break; }
+      Object.assign(group, { end: at, hi: word - 1 });
+      if (stack.length) stack[stack.length - 1].children.push(group);
+      else groups.push(group);
+    }
+    if (balanced && !stack.length) for (const group of groups) {
+      const { at, end, lo, hi, children } = group;
+      const inside = ranges.map(([a, b], k) => ({ a: base + a, b: base + b, k }))
+        .filter(r => r.a <= hi && r.b >= lo);
+      if (!inside.length || inside.some(r => r.a < lo || r.b > hi ||
+          (r.a === lo && r.b === hi) || inner[spans[r.k][0]] !== '(')) continue;
+      // Never unwrap a note or other nested markup; every child must match a
+      // confirmed source mark exactly and be removable by the existing rule.
+      if (children.some(c => c.children.length ||
+          !inside.some(r => r.a === c.lo && r.b === c.hi) ||
+          !nameOk(t.slice(c.at + 1, c.end)))) continue;
+      const full = t.slice(at + 1, end).replace(/[()]/g, '').replace(/[\r\n]+/g, ' ');
+      if (!/^[ء-ٰٟ-ۓـ]+(?:[ \t]+[ء-ٰٟ-ۓـ]+)+$/u.test(full)) continue;
+      const key = bookKey(full);
+      const confirmed = nameOk(full);
+      if (blocked.has(key) || NO_BARE.has(key) || (!confirmed && (children.length || book.map.has(key)))) continue;
+      // With an incomplete book this only retains punctuation already present
+      // in the corrected text; it never discovers or marks an unknown name.
+      keep.add(at);
+      for (const r of inside) covered.add(r.k);
+    }
+  }
+  t = t.replace(/\(([^()\n]*)\)/g, (all, c, at) =>
+    (!keep.has(at) && nameOk(c.trim()) && c === c.trim() ? c : all));
   if (wordsOf(t).join('\u0000') !== seqOut) return text;
   const blank = t.replace(PH_RE, x => '\u0001'.repeat(x.length));
   const w = [...blank.matchAll(LETTERS)].map(x => [x.index, x.index + x[0].length]);
   if (w.length !== innerWords.length + wordsOf(lead).length + wordsOf(tail).length) return text;
   // rank decides the order of insertions that land on the same offset
   const edits = [];
-  for (const [i, j] of ranges) {
-    const base = wordsOf(lead).length;
+  for (const [k, [i, j]] of ranges.entries()) {
+    if (covered.has(k)) continue;
     if (!w[base + i] || !w[base + j]) return text;
     edits.push([w[base + i][0], '(', 2], [w[base + j][1], ')', 1]);
   }
@@ -1755,7 +1857,7 @@ function isolateNamePrefixes(original, corrected, book, blocked = new Set(), who
 }
 
 module.exports = {
-  isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
+  isolateNamePrefixes, restoreNestedVoice, fixConfirmedVoiceParens, storedVoiceBook, regluePrefixMarks, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,
   applyReplaceRules,

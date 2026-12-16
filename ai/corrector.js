@@ -3,7 +3,7 @@ const {
   normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
   MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
   needsTranslation, loadLineCache, getLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub,
-  extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
+  extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER, subtitleUrl
 } = require('./ai').shared;
 const db = require('../core/core').database;
 const readingTiming = require('./reading-timing');
@@ -14,7 +14,7 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, restoreWholeVoice,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, fixConfirmedVoiceParens, storedVoiceBook, seriesInfoFromTarget, regluePrefixMarks, restoreWholeVoice,
   bookKey
 } = require('./name-book');
 
@@ -1663,6 +1663,112 @@ function fixAssNumericDialogue(line) {
   return lead + '\u2067' + dash + space + '\u202d' + number + '\u202c' + punct + '\u2069' + tail;
 }
 
+const voiceSourceSite = value => {
+  const site = String(value || '').trim().toLowerCase();
+  return ({ 'opensubtitles.org': 'os_legacy', org: 'os_legacy', 'opensubtitles.com': 'oscom', com: 'oscom',
+    os: 'opensubtitles', os_mirror: 'opensubtitles', subs: 'subsource' })[site] || site;
+};
+
+function voiceSourceUrl(source, item) {
+  const site = voiceSourceSite(source?.site), id = String(source?.sourceId || '');
+  if (!/^[a-z0-9_.-]{1,64}$/i.test(id) || site !== voiceSourceSite(item.site)) return null;
+  let parsed;
+  try { parsed = subtitleUrl(item.url); } catch { return null; }
+  const host = parsed.hostname, under = domain => host === domain || host.endsWith('.' + domain);
+  const official = (site === 'subdl' && under('subdl.com')) || (site === 'subsource' && under('subsource.net'));
+  const providerMatches = official ||
+    (site === 'subdl' && ['subdl.strem.top', 'subdl-stremio.vercel.app'].includes(host)) ||
+    (site === 'subsource' && host === 'subsource.strem.top') ||
+    (site === 'os_legacy' && under('opensubtitles.org')) || (site === 'oscom' && under('opensubtitles.com')) ||
+    (site === 'opensubtitles' && /^(?:dl|subs\d*)\.strem\.io$/.test(host)) ||
+    (site === 'wyzie' && under('wyzie.io'));
+  if (!providerMatches) return null;
+  // Old official rows can lack playerSourceId. Use the complete numeric
+  // archive ID from a known provider path, never only the first half of a ZIP ID.
+  const archive = official && /(?:^|\/)(\d+(?:-\d+)?)(?=(?:\.(?:zip|srt|ass|ssa|gz))?\/?(?:download)?$)/i.exec(parsed.pathname)?.[1];
+  if (archive && /^\d+(?:-\d+)?$/.test(id) && archive !== id) return null;
+  if (String(item.id || archive || '') !== id) return null;
+  if (source.uploader && item.uploader && String(source.uploader).trim().toLowerCase() !== String(item.uploader).trim().toLowerCase()) return null;
+  return parsed.href;
+}
+
+async function readStoredVoiceBook(targetId, ara, jobKey, ext) {
+  const generation = ara?.generation;
+  const readRef = (ref, legacy = false) => db.loadAraVoiceBook(ref, targetId, generation, legacy).catch(() => null);
+  const fromUrl = url => readRef(db.araVoiceBookRef(araMapKeys(targetId, url, CORRECTOR_REV).names), true);
+  if (ara?.voiceBook) {
+    const book = await readRef(ara.voiceBook);
+    if (book) return book;
+  }
+  // Only a URL-keyed legacy result identifies its name map without guessing a track slot.
+  const start = 'ARA-' + ext.toUpperCase() + '_' + targetId + '_', end = '_' + CORRECTOR_REV + TRACKS_TAG;
+  if (jobKey?.startsWith(start) && jobKey.endsWith(end)) {
+    const url = jobKey.slice(start.length, -end.length);
+    if (/^https?:\/\//i.test(url)) {
+      const book = await fromUrl(url);
+      if (book) return book;
+    }
+  }
+  if (!ara?.source?.site || !ara.source.sourceId) return null;
+  const matches = items => new Set(items.map(item => voiceSourceUrl(ara.source, item)).filter(Boolean));
+  const pins = await db.loadDoc('job', 'corr_pins_' + targetId + TRACKS_TAG).catch(() => null);
+  const pinUrls = matches(['srt','ass'].flatMap(kind => Array.isArray(pins?.[kind]) ? pins[kind] : [])
+    .filter(Boolean).map(item => ({ site: item._site || item._source, id: item.playerSourceId, url: item.url, uploader: item.uploader })));
+  if (pinUrls.size > 1) return null;
+  for (const url of pinUrls) {
+    const book = await fromUrl(url);
+    if (book) return book;
+  }
+  const list = await db.araVoiceSourceLists(targetId).catch(() => []);
+  const historyUrls = matches(list.flatMap(item => {
+    if (typeof item?.path !== 'string' || !/^\/stream-ara\.(?:srt|ass)\?/.test(item.path)) return [];
+    const params = new URLSearchParams(item.path.slice(item.path.indexOf('?') + 1));
+    if (params.get('id') !== targetId) return [];
+    return [{ url: params.get('url') || '', site: item.source || item.player?.site,
+      id: item.player?.sourceId, uploader: item.player?.uploader }];
+  }));
+  // Multiple different URLs with the same metadata are not evidence of the exact name map.
+  if (historyUrls.size !== 1) return null;
+  const url = historyUrls.values().next().value;
+  return pinUrls.has(url) ? null : fromUrl(url);
+}
+
+// A presentation-only pass; never run correction or mutate a saved subtitle.
+async function renderStoredAra(content, ext, targetId, ara, jobKey) {
+  const standard = ext === 'ass' ? fixStoredAssPunctuation(content) : content;
+  if (!validAraId(targetId) || (ara?.id && ara.id !== targetId) ||
+      !/\([^()]*\([^()]+\)[^()]*\)/u.test(standard) || !standard.includes('"')) return standard;
+  const info = seriesInfoFromTarget(targetId);
+  const sid = info?.seriesId || targetId;
+  const parse = raw => { try { return raw ? JSON.parse(raw) : null; } catch { return null; } };
+  let timer;
+  try {
+    const hit = await Promise.race([
+      Promise.all([db.loadPins(sid),
+        info ? db.loadMap('names', 'ARB2_snames_' + sid) : null,
+        readStoredVoiceBook(targetId, ara, jobKey, ext).catch(() => null)]),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); })
+    ]);
+    // If user exclusions cannot be checked, leave the stored presentation alone.
+    if (!hit || !hit[0]?.ok) return standard;
+    const [pins, memory, names] = hit;
+    const book = storedVoiceBook(parse(names), parse(memory?.get(1)), targetId, pins.value);
+    const blocked = new Set((Array.isArray(pins.value?.blocked) ? pins.value.blocked : []).map(bookKey));
+    if (!book.map.size) return standard;
+    const fix = text => DRAWING_RE.test(text) ? text : fixConfirmedVoiceParens(text, book, blocked);
+    if (ext === 'ass') return standard.replace(/^Dialogue:[^\r\n]*/gim, event => {
+      const m = ASS_DLG_RE.exec(event);
+      return m ? m[1] + fix(m[2]) : event;
+    });
+    if (ext === 'srt') {
+      // Preserve BOM, identifiers, time lines, separators and line endings verbatim.
+      return standard.replace(/(^|\r?\n[^\S\r\n]*\r?\n)(\uFEFF?\d+[^\S\r\n]*\r?\n\d{1,3}:\d{2}:\d{2}[,.]\d{3}[^\r\n]*-->[^\r\n]+\r?\n)([\s\S]*?)(?=\r?\n[^\S\r\n]*\r?\n|$)/g,
+        (_, gap, header, text) => gap + header + fix(text));
+    }
+  } catch { /* No trustworthy evidence; return the saved text as before. */ }
+  finally { clearTimeout(timer); }
+  return standard;
+}
 function fixStoredAssPunctuation(content) {
   return content.replace(/^Dialogue:[^\r\n]*/gim, event => {
     const match = ASS_DLG_RE.exec(event);
@@ -1822,7 +1928,7 @@ async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, ta
   return { content: ASS_DEFAULT_HEADER + assLines.join('\n') + '\n', missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
 module.exports = {
-  fixStoredAssPunctuation,
+  fixStoredAssPunctuation, renderStoredAra,
   handleCorrectionSrt,
   handleCorrectionAss,
   CORRECTOR_REV,

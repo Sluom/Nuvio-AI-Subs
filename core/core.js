@@ -219,6 +219,28 @@ const database = (() => {
     return out;
   }
 
+  const araVoiceBookRef = key => docId('names', key);
+  async function loadAraVoiceBook(ref, id, generation, exactLegacyUrl = false) {
+    const d = await getPrimaryDb();
+    if (!d || !/^[a-f0-9]{40}$/.test(ref || '')) return null;
+    const scope = { 'ara.id': id, 'ara.generation': generation || null };
+    const row = await d.collection('maps').findOne({
+      _id: ref, ns: 'names',
+      ...(exactLegacyUrl && !generation ? { $or: [scope, { ara: { $exists: false } }] } : scope)
+    }, { projection: { 'data.1': 1 }, maxTimeMS: 600 });
+    return row?.data?.[1] || null;
+  }
+
+  async function araVoiceSourceLists(id) {
+    const d = await getTracksDb();
+    if (!d) return [];
+    // Only consult indexed episode lists, not a scan of cached jobs/maps or AI slots.
+    const rows = await d.collection(LISTS_COLL).find({
+      $or: [{ ep: id }, { fin: id }], 'value.v': 1
+    }, { projection: { 'value.subs': 1 }, maxTimeMS: 400 }).limit(33).toArray();
+    return rows.length <= 32 ? rows.flatMap(row => Array.isArray(row.value?.subs) ? row.value.subs : []) : [];
+  }
+
   async function existingLineMaps(candidates) {
     const d = await getPrimaryDb();
     if (!d) return new Set();
@@ -633,7 +655,7 @@ const database = (() => {
     }
   }
 
-  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, existingLineMaps, saveMap, deleteDoc, deleteMap, markAraCleared, araClearGeneration, deleteAraCorrections, prepareAraMaps, existingDocKeys, araCorrectionSources, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
+  return { getPrimaryDb, setNameEdit, writeNameTrack, nameEditedTracks, withSimklState, LISTS_TTL_DAYS, init, loadDoc, saveDoc, loadMap, araVoiceBookRef, loadAraVoiceBook, araVoiceSourceLists, existingLineMaps, saveMap, deleteDoc, deleteMap, markAraCleared, araClearGeneration, deleteAraCorrections, prepareAraMaps, existingDocKeys, araCorrectionSources, aiJobsByEpisode, savedListsForEpisodes, stats, saveLink, loadLink, purgeRange, savePins, loadPins, loadList, saveList, deleteLists, saveSrcPins, loadSrcPins, listSrcPins, deleteSrcPins };
 })();
 
 const externalTracks = (() => {

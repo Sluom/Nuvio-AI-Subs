@@ -9,7 +9,7 @@ const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi')
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
 const { setWyzieKey } = require('./sources/wyzie');
-const { fixStoredAssPunctuation, handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
+const { renderStoredAra, handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
 const {
     cancelNextEpisodePrefetch,
     alternateEpisodeListId,
@@ -525,7 +525,10 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                     return;
                 }
                 const complete = r.missing === 0 && r.namesComplete !== false;
-                translationCache[cacheKey] = { status: 'done', content: r.content, complete, ...araState };
+                const voiceBook = isAra && araClear.validId(targetId)
+                    ? db.araVoiceBookRef(araClear.mapKeys(targetId, curUrl, CORRECTOR_REV).names) : null;
+                const displayAra = voiceBook ? { id: targetId, generation: curExtra.araGeneration || null, voiceBook } : undefined;
+                translationCache[cacheKey] = { status: 'done', content: r.content, complete, ...araState, ...(displayAra ? { displayAra } : {}) };
                 if (requestedKey !== cacheKey) translationCache[requestedKey] = translationCache[cacheKey];
                 activatePendingNextEpTimer(targetId, label, trackNum);
                 if (complete) {
@@ -534,7 +537,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         aiLive.set(cacheKey, aiDoc);
                         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
                     }
-                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null, source: await sourceWork.actual } } : {}) });
+                    const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null, source: await sourceWork.actual, ...(voiceBook ? { voiceBook } : {}) } } : {}) });
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
@@ -2275,6 +2278,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 batchEpisode = await tgbot.holdBatchEpisode([label, targetId, trackNum].join('|'));
                 if (!batchEpisode) return wait(); // a previous server still owns this exact episode/track
             }
+            let storedKey = primaryCacheKey;
             let stored = await db.loadDoc('job', primaryCacheKey);
             if (araGeneration && stored?.ara?.generation !== araGeneration) stored = null;
             if (!araBlocked() && araGeneration && primaryCacheKey !== legacyUrlCacheKey && !stored?.content) {
@@ -2284,6 +2288,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 if (deleted < 0) console.log('[ARA clear] could not remove a legacy result | ' + targetId);
             }
             if ((!stored || !stored.content) && isPinnedCorrector && !araGeneration) {
+                storedKey = legacyUrlCacheKey;
                 stored = await db.loadDoc('job', legacyUrlCacheKey);
             }
             if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) {
@@ -2292,7 +2297,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
             if (araBlocked()) return wait();
             if (!translationCache[primaryCacheKey]) {
                 if (stored && stored.content) {
-                    translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true, ...(araGeneration ? { araGeneration } : {}) };
+                    translationCache[primaryCacheKey] = { status: 'done', content: stored.content, complete: true, ...(isCorrector ? { displayAra: stored.ara, storedKey } : {}), ...(araGeneration ? { araGeneration } : {}) };
                     console.log('[MongoDB] ' + label + ' Track ' + trackNum + ': جاهز من mongo');
                 } else {
                     if (targetId) {
@@ -2372,7 +2377,8 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         });
     }
     if (isReady) {
-        const content = label === 'ARA-ASS' ? fixStoredAssPunctuation(cached.content) : cached.content;
+        const content = isCorrector ? await renderStoredAra(cached.content, ext, targetId, cached.displayAra, cached.storedKey || primaryCacheKey) : cached.content;
+        if (araBlocked()) return wait();
         const display = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display);
     }
