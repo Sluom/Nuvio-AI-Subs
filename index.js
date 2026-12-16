@@ -469,7 +469,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 }
                 if (healKind) console.log(`[Corrector round] ${step.phase} ${step.round} | ${activeModel}`);
                 if (sourceWork) sourceWork.actual = sourceWork.requested;
-                const roundExtra = { ...curExtra, round, namesModel: step.namesModel, araSourceWork: sourceWork };
+                const roundExtra = { ...curExtra, subdlKey: isPrefetch || curExtra.skipSubdlAccount ? '' : curExtra.subdlKey, round, namesModel: step.namesModel, araSourceWork: sourceWork };
                 let r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, roundExtra);
                 if (r.failed && healKind && round === 1) {
                     healTried = true;
@@ -2161,7 +2161,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     try {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
-        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, { targetId, trackNum, format: ext, stage: 'ready' });
+        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, { targetId, trackNum, format: ext, stage: 'ready', subdlKey: req.query.prefetch || req.method !== 'GET' ? '' : cfg.subdlKey });
         const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
         return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
     } catch (e) {
@@ -2333,7 +2333,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                     const queued = startTranslationJob({
                         cacheKey: primaryCacheKey, handler, targetUrl,
                         userKeys: cfg.keys, userModel: isCorrector ? batchDispatch?.model || selectCorrectorModel(cfg.model, settings.get('corrector_model'), cfg.batchCorrectorModel) : selection.model, userTmdbKey: cfg.tmdbKey,
-                        extraKeys: { subdlKey: cfg.subdlKey, subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial, ...(araGeneration ? { araGeneration } : {}) },
+                        extraKeys: { subdlKey: cfg.subdlKey, skipSubdlAccount: req.method !== 'GET', subsourceKey: cfg.subsourceKey, trackNum, srcLang, aiSlotKey: slotKey, managedAi, aiTask, resumeAi: resumeFromPartial, ...(araGeneration ? { araGeneration } : {}) },
                         trackNum, label, targetId, kitsuId, isPrefetch, batchEpisode
                     });
                     if (queued && batchEpisode) {

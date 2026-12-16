@@ -6,6 +6,7 @@ const PREFIX = '[SubDL 429 Diagnostic]';
 const LIMIT = 8192;
 const entries = new WeakMap();
 const diagnosed = new WeakSet();
+const daily = new WeakMap();
 const hosts = new Set(['subdl.strem.top', 'subdl-stremio.vercel.app', 'dl.subdl.com', 'subdl.com', 'www.subdl.com', 'api.subdl.com',
   'dl.strem.io', 'subs.strem.io', 'opensubtitles-v3.strem.io', 'opensubtitles.org', 'opensubtitles.com', 'subsource.net', 'wyzie.io']);
 const isSubDL = host => /(?:^|\.)subdl\.com$/.test(host) || host === 'subdl.strem.top' || host === 'subdl-stremio.vercel.app';
@@ -62,7 +63,7 @@ function snippets(text) {
   }
   return [...found];
 }
-function bodyReport(response, contentType) {
+function bodyReport(response, contentType, onJson) {
   let raw = response.data;
   if (!(Buffer.isBuffer(raw) || raw instanceof Uint8Array || typeof raw === 'string')) {
     return { state: raw == null ? 'empty' : 'unsupported_body_type' };
@@ -88,6 +89,7 @@ function bodyReport(response, contentType) {
   if (body.type === 'json') {
     let parsed;
     try { parsed = JSON.parse(text); } catch { return { ...body, state: 'invalid_or_truncated_json' }; }
+    onJson(parsed);
     const visit = (node, depth, field) => {
       if (depth > 4 || matches.length >= 12) return;
       if (Array.isArray(node)) { node.slice(0, 8).forEach(item => visit(item, depth + 1, field)); return; }
@@ -146,7 +148,18 @@ function fresh(initial, final, error, context, entry) {
       || /^\/subtitle\/(\d{1,10}\/\d{1,10})$/i.exec(initial.pathname)?.[1];
     const ids = { requestId, source: 'subdl', status: 429, initialHost: safeHost(initial.hostname), finalHost: safeHost(final.hostname), archiveId };
     const headers = reportHeaders(response.headers);
-    const body = bodyReport(response, headers['content-type']);
+    const body = bodyReport(response, headers['content-type'], data => {
+      // Only the provider's explicit anonymous daily denial. Never infer
+      // exhaustion from HTTP status, an excerpt or Cloudflare markup.
+      if (initial.origin !== 'https://dl.subdl.com' || final.href !== initial.href ||
+          initial.search || initial.hash || !/^\/subtitle\/\d+-\d+\.zip$/.test(initial.pathname) ||
+          response.status !== 429 || headers['x-ratelimit-remaining'] !== '0' ||
+          headers['x-ratelimit-limit'] !== '300' ||
+          (data?.error?.code ?? data?.error ?? data?.code) !== 'download_limit_exceeded') return;
+      const retry = headers['retry-after'];
+      const ms = safeInt(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+      daily.set(error, Number.isFinite(ms) ? Math.min(86400000, Math.max(1000, ms)) : 30000);
+    });
     const primary = contextFields(context);
     const joined = (entry && entries.get(entry)?.waiters || []).filter(x => JSON.stringify(x) !== JSON.stringify(primary));
     if (entry) entries.set(entry, { ids, seenCache: false });
@@ -163,4 +176,4 @@ function cached(entry, context) {
   } catch { /* Diagnostics must never affect cache reuse. */ }
 }
 
-module.exports = { isSubDL, fresh, cached, observe, diagnosed: error => diagnosed.has(error) };
+module.exports = { dailyDelay: error => daily.get(error), isSubDL, fresh, cached, observe, diagnosed: error => diagnosed.has(error) };
