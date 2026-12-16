@@ -1,5 +1,4 @@
 const axios = require('axios');
-const { settings } = require('../core/core');
 const SUBDL_API = 'https://api.subdl.com/api/v1/subtitles';
 const SUBDL_DL = 'https://dl.subdl.com';
 const SUBDL_STREM = 'https://subdl.strem.top';
@@ -143,11 +142,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
-const allowedLanguages = wanted => settings.get('show_ai_always') ? wanted : wanted.filter(code => code === 'AR');
-
 async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
-  wanted = allowedLanguages(wanted);
-  if (!wanted.length) return [];
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -300,8 +295,8 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
     return [];
   }
   const isSeries = season != null && episode != null;
-  const wanted = allowedLanguages((languages && languages.length ? languages : FOREIGN_LANGS)
-    .map(c => String(c).toUpperCase()).filter(c => SUBDL_LANGS[c]));
+  const wanted = (languages && languages.length ? languages : FOREIGN_LANGS)
+    .map(c => String(c).toUpperCase()).filter(c => SUBDL_LANGS[c]);
   if (!wanted.length) return [];
   const wantedSet = new Set(wanted);
   const proxyLang = wanted.includes('EN') ? 'EN' : wanted[0];

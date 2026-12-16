@@ -1,5 +1,4 @@
 const axios = require('axios');
-const { settings } = require('../core/core');
 const SUBSOURCE_BASE = 'https://api.subsource.net/api/v1';
 const SUBSOURCE_STREM = 'https://subsource.strem.top';
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -91,10 +90,7 @@ async function getAllSubtitles(movieId, headers, language, coverage) {
   }
   return all;
 }
-const canSearchLanguage = language => language === 'arabic' || !!settings.get('show_ai_always');
-
 async function fetchApi({ key, imdbId, season, episode, isSeries, language, coverage, packSearch, packCache }) {
-  if (!canSearchLanguage(language)) return [];
   const headers = { 'X-API-Key': key, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' };
   const loadSearch = () => axios.get(`${SUBSOURCE_BASE}/movies/search`, {
     params: { imdb: imdbId, searchType: 'imdb' }, headers, timeout: 8000
@@ -172,7 +168,6 @@ async function fetchStrem({ key, imdbId, season, episode, isSeries, language }) 
   return out;
 }
 async function getSubSource({ imdbId, season, episode, apiKey, language = 'arabic' }) {
-  if (!canSearchLanguage(language)) return [];
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[Subsource] لا يوجد مفتاح Subsource في إعدادات الإضافة - تم التخطي.');
