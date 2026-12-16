@@ -143,8 +143,11 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
+const allowedLanguages = wanted => settings.get('show_ai_always') ? wanted : wanted.filter(code => code === 'AR');
+
 async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
-  if (!settings.get('show_ai_always')) return [];
+  wanted = allowedLanguages(wanted);
+  if (!wanted.length) return [];
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -287,7 +290,6 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
 async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack }) {
-  if (!settings.get('show_ai_always')) return [];
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');
@@ -298,8 +300,8 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
     return [];
   }
   const isSeries = season != null && episode != null;
-  const wanted = (languages && languages.length ? languages : FOREIGN_LANGS)
-    .map(c => String(c).toUpperCase()).filter(c => SUBDL_LANGS[c]);
+  const wanted = allowedLanguages((languages && languages.length ? languages : FOREIGN_LANGS)
+    .map(c => String(c).toUpperCase()).filter(c => SUBDL_LANGS[c]));
   if (!wanted.length) return [];
   const wantedSet = new Set(wanted);
   const proxyLang = wanted.includes('EN') ? 'EN' : wanted[0];
