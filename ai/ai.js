@@ -764,8 +764,14 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
     const started = Date.now();
     let response;
     try {
+      const outgoingHeaders = sdKey && url.origin === 'https://dl.subdl.com' ? { ...requestHeaders, 'x-api-key': sdKey } : requestHeaders;
+      if (url.hostname === 'dl.subdl.com') {
+        const queryKeys = [...new Set(url.searchParams.keys())];
+        const headerKeys = Object.keys(outgoingHeaders).map(k => k.toLowerCase());
+        console.log('[SubDL Auth download]', JSON.stringify({ hop, queryKeys: queryKeys.map(k => /^(api_key|apikey|key|token|download_token|signature|sig|expires|expiry|id)$/i.test(k) ? k : '[other]'), apiKeyInUrl: queryKeys.some(k => /^(api_key|apikey)$/i.test(k)), apiKeyInHeader: headerKeys.some(k => /^(x-api-key|api-key|apikey|api_key)$/i.test(k)), authorizationHeader: headerKeys.includes('authorization'), cookieHeader: headerKeys.includes('cookie') }));
+      }
       response = await axios.get(url.href, {
-        headers: sdKey && url.origin === 'https://dl.subdl.com' ? { ...requestHeaders, 'x-api-key': sdKey } : requestHeaders,
+        headers: outgoingHeaders,
         timeout, responseType: 'arraybuffer', decompress: false,
         proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
         httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,

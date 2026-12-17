@@ -245,6 +245,7 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     const langCode = detectLang(s.language) || detectLang(s.lang);
     if (!langCode || !wantedSet.has(langCode)) { obs.rowEvent(s, 'provider_filter', { reason: 'language_not_requested_or_unknown' }); continue; }
     const path = cleanPath(s.url);
+    console.log('[SubDL Auth source]', JSON.stringify({ selected: s.full_url ? 'full_url' : 'url' }));
     const item = makeSub({
       url: absUrl(s.full_url || s.url),
       name: s.release_name || s.name,
