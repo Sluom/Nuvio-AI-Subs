@@ -1,5 +1,63 @@
 'use strict';
 
+/*
+ * CENTRAL SUBTITLE FIXES — PERMANENT MAINTENANCE POLICY
+ *
+ * 1. This file is the primary entry point for future subtitle
+ *    correction and presentation fixes.
+ *
+ * 2. Always investigate whether a requested fix can be
+ *    implemented here before modifying other files.
+ *
+ * 3. Reuse existing functions from name-book.js, corrector.js,
+ *    index.js and other modules through safe imports or
+ *    injected dependencies. Never duplicate existing logic
+ *    or introduce circular dependencies.
+ *
+ * 4. Prefer modifying this file alone whenever possible.
+ *    Modify other files only when technically necessary.
+ *
+ * 5. Preserve existing correction rules, execution order,
+ *    features, exclusions and approved behavior.
+ *
+ * 6. Every new rule must explicitly respect its applicable
+ *    format, track kind, mode and processing stage.
+ *
+ * 7. Safe presentation fixes must work retroactively on
+ *    existing and newly generated subtitles when requested,
+ *    without requiring correction or translation again.
+ *
+ * 8. Never invalidate caches, change revision identifiers,
+ *    rewrite stored subtitles or consume AI quota merely
+ *    to apply a presentation fix.
+ *
+ * 9. Preserve valid text, names, timestamps, formatting,
+ *    ASS tags, styles and line breaks unless explicitly
+ *    targeted by the approved fix.
+ *
+ * 10. Keep fixes surgical, deterministic and idempotent.
+ *     Leave unaffected content unchanged.
+ *
+ * 11. Preserve source selection, pinned tracks, downloads,
+ *     background processing and all unrelated features.
+ *
+ * 12. Verify direct and indirect calls and perform
+ *     non-regression tests against the latest main.
+ *
+ * 13. Do not reopen previously resolved issues unless
+ *     a real regression is demonstrated.
+ *
+ * 14. Do not commit, push or deploy without explicit
+ *     user approval.
+ *
+ * CORE PRINCIPLES:
+ * - Centralized maintenance.
+ * - Non-regression.
+ * - Retroactive fixes.
+ * - Reuse existing functions.
+ * - Minimum necessary file changes.
+ */
+
 // Final subtitle corrections. Keep stage boundaries: output-only rules must
 // never rewrite stored content, apply to originals, or run in the AI pipeline.
 // Name evidence is supplied by the existing corrector; no reverse import of it.
