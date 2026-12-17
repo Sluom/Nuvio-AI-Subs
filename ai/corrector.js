@@ -8,7 +8,7 @@ const {
 const db = require('../core/core').database;
 const readingTiming = require('./reading-timing');
 const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-support').araClear;
-const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
+const { resolveEpInfoForUrl, getRawArabicSubContent, subdlArabic } = require('../sources/araFetch');
 
 const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
@@ -1570,28 +1570,64 @@ const epInfoOf = id => {
   const p = String(id || '').split(':');
   return (p.length >= 3 && /^\d+$/.test(p[2])) ? { season: p[1], episode: p[2] } : null;
 };
-function loadArabicSub(url, subsourceKey, targetId) {
+function loadArabicSub(url, subsourceKey, targetId, kind, isSubdlSource = false) {
+  if (subdlArabic && (isSubdlSource || subdlArabic.isSubdl(url)))
+    return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId), kind, true);
   if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId));
   return fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)));
 }
+// The slot number is presentation only. Hash the complete normalized URL
+// (including a relay's query, when present), never just its archive number.
+function rawSourceRef(url) {
+  try { return createHash('sha256').update(subtitleUrl(url).href).digest('hex'); }
+  catch { return null; }
+}
 async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork) {
+  const requested = await sourceWork?.requested;
+  const requestedSubdl = subdlArabic && (requested?.site === 'subdl' || subdlArabic.isSubdl(url));
+  const fetchOriginal = () => loadArabicSub(url, subsourceKey, targetId, 'srt', requestedSubdl);
   if (targetId && trackNum) {
     const saved = await db.loadDoc('rawsrt', targetId + '_track' + trackNum + TRACKS_TAG);
-    if (saved && saved.text) {
-      // Legacy raw text may belong to an earlier occupant of this slot.
-      if (sourceWork) sourceWork.actual = saved.source || null;
+    if (saved?.text) {
+      const related = subdlArabic && (requestedSubdl || saved.source?.site === 'subdl' || !!saved.rawUrlRef);
+      if (related && (!saved.rawUrlRef || saved.rawUrlRef !== rawSourceRef(url))) {
+        if (sourceWork) {
+          sourceWork.actual = requested || null;
+          sourceWork.rawObservation = saved.rawUrlRef ? 'stored_raw_source_mismatch' : 'stored_raw_source_unconfirmed';
+        }
+        try { return await fetchOriginal(); }
+        catch (error) {
+          if (error?.subdlFailure && sourceWork?.rawObservation) error.subdlFailure.previousOrigin = sourceWork.rawObservation;
+          throw error; // A mismatch does not establish failure of the requested archive.
+        }
+      }
+      if (requestedSubdl) {
+        const verified = subdlArabic.checkText(saved.text, 'srt', true);
+        if (verified.state !== 'VERIFIED' || verified.format !== 'srt') {
+          if (sourceWork) {
+            sourceWork.actual = requested || null;
+            sourceWork.rawObservation = 'stored_raw_invalid';
+          }
+          try { return await fetchOriginal(); }
+          catch (error) {
+            if (error?.subdlFailure) error.subdlFailure.previousOrigin = 'stored_raw_invalid';
+            throw error;
+          }
+        }
+      }
+      if (sourceWork) sourceWork.actual = saved.source || (related ? requested : null) || null;
       console.log(`\u200F[مصحح] Track ${trackNum}: المصدر من التخزين الدائم`);
       return saved.text;
     }
   }
-  return loadArabicSub(url, subsourceKey, targetId);
+  return fetchOriginal();
 }
 async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
   try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork); }
   catch (e) {
-    console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : `${e.message} <- ${subUrl}`}`);
-    return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true };
+    console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.subdlFailure ? 'SubDL original failed' : e?.response?.status === 429 ? 'HTTP 429' : `${e.message} <- ${subUrl}`}`);
+    return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true, ...(e.subdlFailure ? { subdlFailure: e.subdlFailure } : {}) };
   }
   const cues = extractCuesUniversal(originalText, true);
   if (!cues.length) return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n", missing: 0, total: 0, failed: true };
@@ -1819,10 +1855,10 @@ function rebuildAss(parsed, texts, localCues) {
 }
 async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
-  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId); }
+  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId, 'ass', (await extraKeys.araSourceWork?.requested)?.site === 'subdl'); }
   catch (e) {
     console.log(`[مصحح Nuvio ASS] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : e.message}`);
-    return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف العربي.`, missing: 0, total: 0, failed: true };
+    return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف العربي.`, missing: 0, total: 0, failed: true, ...(e.subdlFailure ? { subdlFailure: e.subdlFailure } : {}) };
   }
   const parsed = parseAssKeepingStructure(originalText);
   const isRealAss = parsed.cues.length > 0;
@@ -1846,6 +1882,7 @@ module.exports = {
   fixStoredAssPunctuation, renderStoredAra,
   handleCorrectionSrt,
   handleCorrectionAss,
+  rawSourceRef,
   CORRECTOR_REV,
   TRACKS_TAG,
   analyzeEllipsis,

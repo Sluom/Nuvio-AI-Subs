@@ -6,10 +6,10 @@ const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
 const { getSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
-const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
+const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub, subdlArabic } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
 const { setWyzieKey } = require('./sources/wyzie');
-const { renderStoredAra, handleCorrectionSrt, handleCorrectionAss, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
+const { renderStoredAra, handleCorrectionSrt, handleCorrectionAss, rawSourceRef, CORRECTOR_REV, TRACKS_TAG, correctorRoundPlan, isMistralModel, geminiModelFor, MISTRAL_MODEL, mistralAvailable, CORRECTOR_MODEL_CHOICES, selectCorrectorModel } = require('./ai/corrector');
 const {
     cancelNextEpisodePrefetch,
     alternateEpisodeListId,
@@ -50,7 +50,9 @@ function makePinEntry(item) {
     name: nameOf(item),
     playerSourceId: readyIdOf(item),
     uploader: sourceUploader(item) || undefined,
-    ...(item._pinRetry ? { _pinRetry: true } : {})
+    ...(item._pinRetry ? { _pinRetry: true } : {}),
+    ...(item._subdlVerified ? { _subdlVerified: item._subdlVerified } : {}),
+    ...(item._subdlRoute ? { _subdlRoute: item._subdlRoute } : {})
   };
 }
 
@@ -233,7 +235,9 @@ async function araRequestedSource(targetId, kind, url) {
     const matches = (Array.isArray(doc?.[kind]) ? doc[kind] : []).filter(item => {
         try { return subtitleUrl(item.url).href === url; } catch { return false; }
     });
-    return araSourceIdentity(url, matches.length === 1 ? matches[0] : null);
+    const source = araSourceIdentity(url, matches.length === 1 ? matches[0] : null);
+    return source && matches.length === 1 && matches[0]._subdlRoute
+        ? { ...source, subdlRoute: matches[0]._subdlRoute } : source;
 }
 
 async function repinFailedSlot(targetId, kind, slot, item) {
@@ -249,7 +253,7 @@ async function repinFailedSlot(targetId, kind, slot, item) {
     return true;
 }
 
-async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extraKeys }) {
+async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extraKeys, originalSource }) {
     const slot = parseInt(trackNum, 10);
     const parts = String(targetId || '').split(':');
     const startedAt = Date.now();
@@ -275,50 +279,76 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
 
     const { doc } = await loadPinsDoc(targetId);
     const pinned = (doc && Array.isArray(doc[kind])) ? doc[kind] : [];
-    const skip = new Set([urlKey(failedUrl)]);
-    pinned.forEach((p, i) => { if (i !== slot - 1 && p && p.url) skip.add(urlKey(p.url)); });
+    const requestedPath = urlKey(failedUrl);
+    const occupied = new Set();
+    pinned.forEach((p, i) => { if (i !== slot - 1 && p && p.url) occupied.add(urlKey(p.url)); });
     const siteOfItem = it => String((it && (it._site || it._source)) || '').toLowerCase();
     const failedPin = pinned[slot - 1];
     const failedSite = failedPin ? siteOfItem(failedPin) : '';
+    const log = (item, step, reason, failure, selected = false) => subdlArabic?.logAlternative?.({
+        targetId, trackNum, kind, originalUrl: failedUrl, originalSite: originalSource?.site || failedSite,
+        item, step, reason, failure, selected
+    });
 
     const raw = kind === 'ass' ? (pool.ass || []) : [...(pool.correctorSrt || []), ...(pool.srt || [])];
     const seen = new Set();
     const cands = [];
     for (const it of raw) {
-        if (!it || !it.url || it._bad) continue;
+        if (!it || !it.url) { log(it, 'skipped', 'missing_url'); continue; }
+        if (it._bad) { log(it, 'skipped', 'candidate_marked_bad'); continue; }
         const k = urlKey(it.url);
-        if (skip.has(k) || seen.has(k)) continue;
+        if (k === requestedPath) { log(it, 'skipped', 'same_lookup_path_as_failed_candidate'); continue; }
+        if (occupied.has(k)) { log(it, 'skipped', 'lookup_path_in_other_slot'); continue; }
+        if (seen.has(k)) { log(it, 'skipped', 'duplicate_lookup_path'); continue; }
         seen.add(k);
         cands.push(it);
     }
     const rank = it => (it._badSpelling ? 8 : 0) + ((it.hearingImpaired || it._isSdh) ? 4 : 0) + (it._verified ? 0 : 2) + ((failedSite && siteOfItem(it) === failedSite) ? 1 : 0);
     cands.sort((a, b) => rank(a) - rank(b));
     const list = cands.slice(0, ALT_MAX_CANDIDATES);
+    cands.slice(ALT_MAX_CANDIDATES).forEach(it => log(it, 'skipped', 'candidate_limit'));
 
     let tried = 0;
     for (let i = 0; i < list.length && left() > 300; i += ALT_BATCH_SIZE) {
         const batch = list.slice(i, i + ALT_BATCH_SIZE);
         tried += batch.length;
         const results = await Promise.all(batch.map(async it => {
+            const candidate = { ...it };
+            let failure, timedOut = false;
+            const audit = { finish(_candidate, result) { failure = result; }, timeout() { timedOut = true; } };
             try {
                 const ms = Math.min(ALT_ITEM_TIMEOUT_MS, left());
-                if (ms < 300) return null;
-                const v = await verifyArabicSub({ ...it }, subsourceKey, epInfo, ms);
-                if (!v || v.format !== kind) return null;
-                const text = await raceMs(getRawArabicSubContent(it.url, subsourceKey, epInfo), Math.max(300, left()));
-                if (text === ALT_TIMEOUT || !text || !String(text).trim()) return null;
-                return { item: it, text: String(text) };
-            } catch {
+                if (ms < 300) { log(it, 'skipped', 'search_deadline'); return null; }
+                const v = await verifyArabicSub(candidate, subsourceKey, epInfo, ms, audit);
+                if (!v) {
+                    log(it, 'rejected', timedOut ? 'verification_timeout' : failure?.reason ||
+                        (candidate._bad ? 'candidate_failed_content_check' : 'verification_returned_no_candidate'), failure);
+                    return null;
+                }
+                if (v.format !== kind) { log(it, 'rejected', 'detected_format_mismatch', failure); return null; }
+                const text = await raceMs(getRawArabicSubContent(it.url, subsourceKey, epInfo, kind, subdlArabic?.isSubdl(it)), Math.max(300, left()));
+                if (text === ALT_TIMEOUT) { log(it, 'rejected', 'candidate_read_deadline', failure); return null; }
+                if (!text || !String(text).trim()) { log(it, 'rejected', 'candidate_read_empty', failure); return null; }
+                return { item: subdlArabic?.isSubdl(it) ? v : it, text: String(text) };
+            } catch (e) {
+                log(it, 'rejected', e?.subdlFailure?.reason || 'candidate_read_failed', e?.subdlFailure || failure);
                 return null;
             }
         }));
-        const hit = results.find(Boolean);
-        if (hit) return { ...hit, tried, ms: Date.now() - startedAt };
+        const selected = results.findIndex(Boolean);
+        results.forEach((result, j) => {
+            if (result) log(batch[j], 'usable', j === selected ? 'selected' : 'usable_but_earlier_match_won', null, j === selected);
+        });
+        if (selected >= 0) {
+            list.slice(i + batch.length).forEach(it => log(it, 'skipped', 'earlier_match_won'));
+            return { ...results[selected], tried, ms: Date.now() - startedAt };
+        }
     }
+    list.slice(tried).forEach(it => log(it, 'skipped', 'search_deadline'));
     return { item: null, tried, ms: Date.now() - startedAt, reason: 'none' };
 }
 
-async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, extraKeys, cacheKey }) {
+async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, extraKeys, cacheKey, originalSource }) {
     if (!canHealTrack(targetId, trackNum)) return null;
     const slot = parseInt(trackNum, 10);
     const tag = '[إصلاح تراك] ' + label + ' Track ' + trackNum;
@@ -326,7 +356,7 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     console.log(tag + ': الأصلي فشل ⟵ أبحث عن بديل (' + Math.round(ALT_SEARCH_MS / 1000) + ' ث)');
     let found = null;
     try {
-        found = await findAlternativeSource({ kind, targetId, trackNum, failedUrl, extraKeys });
+        found = await findAlternativeSource({ kind, targetId, trackNum, failedUrl, extraKeys, originalSource });
     } catch (e) {
         console.log(tag + ': خطأ أثناء البحث عن بديل: ' + e.message);
     }
@@ -339,7 +369,8 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     const pinned = await repinFailedSlot(targetId, kind, slot, found.item).catch(() => false);
     const rawKey = (kind === 'ass' ? 'ass_' : '') + targetId + '_track' + slot + TRACKS_TAG;
     const source = araSourceIdentity(found.item.url, found.item);
-    try { await db.saveDoc('rawsrt', rawKey, { text: found.text, source }); } catch { }
+    const rawUrlRef = subdlArabic && (source?.site === 'subdl' || originalSource?.site === 'subdl' || subdlArabic.isSubdl(failedUrl)) && rawSourceRef(found.item.url);
+    try { await db.saveDoc('rawsrt', rawKey, { text: found.text, source, ...(rawUrlRef ? { rawUrlRef } : {}) }); } catch { }
     console.log(tag + ': لقيت بديل ✅ (' + secs + ' ث، جرّبت ' + found.tried + ') ⟵ ' + getSourceLabel(found.item._site || found.item._source) + ' | ' + nameOf(found.item) + (pinned ? ' | ثبّتُه' : ' | ما قدرت أثبّته'));
     return { url: found.item.url, text: found.text, source };
 }
@@ -474,7 +505,10 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 let r = await handler(curUrl, userKeys, activeModel, userTmdbKey, targetId, kitsuId, roundExtra);
                 if (r.failed && healKind && round === 1) {
                     healTried = true;
-                    const alt = await healFailedTrack({ label, kind: healKind, targetId, trackNum, failedUrl: curUrl, extraKeys: curExtra, cacheKey });
+                    const originalSource = await sourceWork.requested;
+                    const alt = await healFailedTrack({ label, kind: healKind, targetId, trackNum, failedUrl: curUrl, extraKeys: curExtra, cacheKey, originalSource });
+                    subdlArabic?.logReplacement({ targetId, trackNum, kind: healKind, url: curUrl,
+                        source: originalSource, failure: r.subdlFailure, rawObservation: sourceWork.rawObservation, alternative: alt?.source });
                     if (alt) {
                         healed = true;
                         curUrl = alt.url;
@@ -585,6 +619,35 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     return queued;
 }
 
+async function storedSubdlTrack(targetId, kind, slot, url, proof, corrected) {
+    if (!subdlArabic) return 'OK';
+    const recent = subdlArabic.status(url, parseEpInfoFromTargetId(targetId), kind);
+    if (proof === kind && !recent) return 'OK';
+    if (recent?.state === 'VERIFIED' && recent.format === kind) return 'VERIFIED';
+    if (corrected && slot && targetId) {
+        const label = 'ARA-' + kind.toUpperCase();
+        const keys = streamCacheKeys(label, targetId, url, slot, '');
+        const generation = await Promise.resolve(db.araClearGeneration?.(targetId)).catch(() => null);
+        const live = translationCache[keys.primaryCacheKey];
+        if (live?.status === 'done' && live.complete !== false && (!generation || live.araGeneration === generation)) return 'OK';
+        const lookup = async key => {
+            const doc = await db.loadDoc('job', key);
+            return doc?.content && (!generation || doc.ara?.generation === generation);
+        };
+        try {
+            if (await lookup(keys.primaryCacheKey) || (!generation && await lookup(keys.legacyUrlCacheKey))) return 'OK';
+            const raw = await db.loadDoc('rawsrt', (kind === 'ass' ? 'ass_' : '') + targetId + '_track' + slot + TRACKS_TAG);
+            const rawUrlRef = rawSourceRef(url);
+            if (rawUrlRef && raw?.rawUrlRef === rawUrlRef && raw.text) {
+                const check = subdlArabic.checkText(raw.text, kind, true);
+                if (check.state === 'VERIFIED' && check.format === kind) return 'VERIFIED';
+                return 'INVALID';
+            }
+        } catch { /* Missing local evidence is not evidence of a bad archive. */ }
+    }
+    return recent?.state === 'INVALID' || recent?.state === 'VERIFIED' && recent.format !== kind ? 'INVALID' : 'PENDING';
+}
+
 async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList, isPrefetch = false) {
     const freshSrt = (freshSrtList || []).slice(0, 4);
     const freshAss = (freshAssList || []).slice(0, 4);
@@ -608,40 +671,58 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
     const savedSrt = (!isPrefetch && saved && Array.isArray(saved.srt)) ? saved.srt : [];
     const savedAss = (!isPrefetch && saved && Array.isArray(saved.ass)) ? saved.ass : [];
 
-    const usedSrtUrls = new Set();
-    for (let i = 0; i < 4; i++) {
-        if (savedSrt[i] && savedSrt[i].url) {
-            finalSrt.push(savedSrt[i]);
-            usedSrtUrls.add(savedSrt[i].url);
-        }
-    }
-    for (const item of freshSrt) {
-        if (finalSrt.length >= 4) break;
-        if (item && item.url && !usedSrtUrls.has(item.url)) {
-            finalSrt.push(makePinEntry(item));
-            usedSrtUrls.add(item.url);
+    const mustKeepSlots = subdlArabic && [saved?.srt, saved?.ass, freshSrt, freshAss]
+        .some(list => list?.some(item => item && subdlArabic.isSubdl(item)));
+    const fills = async (kind, savedList, freshList, out) => {
+        const savedItems = mustKeepSlots && isPrefetch ? (saved?.[kind] || []) : savedList;
+        const used = new Set();
+        const firstFour = savedItems.slice(0, 4);
+        const proof = await Promise.all(firstFour.map(async (item, i) => {
+            if (!item?.url || !subdlArabic?.isSubdl(item)) return 'OK';
+            const match = freshList.find(f => f.url === item.url && f._subdlVerified === kind);
+            if (match) return { match };
+            const local = await raceMs(storedSubdlTrack(targetId, kind, i + 1, item.url, item._subdlVerified, true),
+                LIST_READ_MS).catch(() => null);
+            return typeof local === 'string' ? local : 'PENDING';
+        }));
+        // Preserve numbered slots, even when a legacy original cannot be shown
+        // yet. Only a proven invalid original frees its slot.
+        firstFour.forEach((item, i) => {
+            if (!item?.url) return;
+            const info = proof[i];
+            if (info === 'INVALID') { changed = true; return; }
+            if (subdlArabic?.isSubdl(item)) {
+                if (info === 'PENDING') out[i] = { ...item, _subdlPending: true };
+                else if (info === 'VERIFIED' || info.match) {
+                    const match = info.match;
+                    out[i] = makePinEntry({ ...item, ...(match || {}), _subdlVerified: kind,
+                        _subdlRoute: match?._subdlRoute || item._subdlRoute });
+                    changed ||= item._subdlVerified !== kind;
+                } else out[i] = item;
+            } else if (mustKeepSlots) out[i] = item;
+            else out.push(item);
+            used.add(item.url);
+        });
+        for (const item of freshList) {
+            // freshList is already restricted by buildFinalArabicLists; only
+            // saved items need the independent legacy admission gate above.
+            if (!item?.url || used.has(item.url)) continue;
+            const i = Array.from({ length: 4 }, (_, n) => n).find(n => !out[n]);
+            if (i == null) break;
+            out[i] = makePinEntry(item);
+            if (mustKeepSlots) used.add(item.url);
             changed = true;
         }
-    }
-
-    const usedAssUrls = new Set();
-    for (let i = 0; i < 4; i++) {
-        if (savedAss[i] && savedAss[i].url) {
-            finalAss.push(savedAss[i]);
-            usedAssUrls.add(savedAss[i].url);
-        }
-    }
-    for (const item of freshAss) {
-        if (finalAss.length >= 4) break;
-        if (item && item.url && !usedAssUrls.has(item.url)) {
-            finalAss.push(makePinEntry(item));
-            usedAssUrls.add(item.url);
-            changed = true;
-        }
-    }
+    };
+    await Promise.all([fills('srt', savedSrt, freshSrt, finalSrt), fills('ass', savedAss, freshAss, finalAss)]);
 
     if ((!saved || changed || isPrefetch) && (finalSrt.length > 0 || finalAss.length > 0)) {
-        const docToSave = { srt: finalSrt, ass: finalAss };
+        const clean = list => Array.from(list, item => {
+            if (!item) return null;
+            const { _subdlPending, ...pin } = item;
+            return pin;
+        });
+        const docToSave = { srt: clean(finalSrt), ass: clean(finalAss) };
         pinnedCorrectorMemCache.set(pinKey, docToSave);
         db.saveDoc('job', pinKey, docToSave).catch(() => {});
     }
@@ -1272,8 +1353,8 @@ function logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, a
     const siteOf = s => s._site || s._source;
     (arabicSubs.srt || []).forEach(s => add(ready, siteOf(s), false));
     (arabicSubs.ass || []).slice(0, READY_ASS_MAX).forEach(s => add(ready, siteOf(s), true));
-    (corrSrtList || []).slice(0, 4).forEach(s => add(corr, siteOf(s), false));
-    (corrAssList || arabicSubs.ass || []).slice(0, 4).forEach(s => add(corr, siteOf(s), true));
+    (corrSrtList || []).slice(0, 4).forEach(s => { if (s && !s._subdlPending) add(corr, siteOf(s), false); });
+    (corrAssList || arabicSubs.ass || []).slice(0, 4).forEach(s => { if (s && !s._subdlPending) add(corr, siteOf(s), true); });
     add(foreign, 'opensubtitles', false, osClean.length + osHi.length);
     assOnly.forEach(s => add(foreign, s._source === 'os_legacy' ? 'os_legacy' : 'opensubtitles', true));
     subdlSubs.forEach(s => add(foreign, 'subdl', isAssSub(s)));
@@ -1311,7 +1392,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
         for (let i = 0; i < Math.min(4, list.length); i++) {
             const n = i + 1;
             const item = list[i];
-            if (!item || !item.url) continue;
+            if (!item || !item.url || item._subdlPending) continue;
             const rawKey = (isAss ? 'ass_' : '') + targetId + '_track' + n + TRACKS_TAG;
             const jobKey = (isAss ? 'ARA-ASS_' : 'ARA-SRT_') + targetId + '_track' + n + '_' + CORRECTOR_REV + TRACKS_TAG;
             try {
@@ -1319,13 +1400,15 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
                 if (done && done.content) continue;
                 const had = await db.loadDoc('rawsrt', rawKey);
                 if (had && had.text) continue;
-                const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo);
+                const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo, kind, subdlArabic?.isSubdl(item));
                 if (!text || !String(text).trim()) continue;
                 if (isAss && !/Dialogue:/i.test(String(text))) {
                     console.log(tag + ' Track ' + n + ' ما انحفظ: الملف ما هو ASS (' + getSourceLabel(item._site || item._source) + ')');
                     continue;
                 }
-                const ok = await db.saveDoc('rawsrt', rawKey, { text: String(text), source: araSourceIdentity(item.url, item) });
+                const source = araSourceIdentity(item.url, item);
+                const rawUrlRef = subdlArabic?.isSubdl(item) && rawSourceRef(item.url);
+                const ok = await db.saveDoc('rawsrt', rawKey, { text: String(text), source, ...(rawUrlRef ? { rawUrlRef } : {}) });
             } catch (e) {
                 console.log(tag + ' Track ' + n + ' ما انحفظ: ' + e.message);
             }
@@ -1373,7 +1456,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
         const araGenerations = new Map();
-        body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
+        body.subtitles = await Promise.all(body.subtitles.map(async ({ player, subdlVerified, subdlRoute, ...track }) => {
             if (!fromBot) {
                 delete track.rel;
                 delete track.source;
@@ -1465,6 +1548,30 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             return saved && saved.v === 1 && (!aiAlways || saved.aiAlways === true) &&
                 Array.isArray(saved.subs) && saved.subs.length && saved.subs.every(s => s && typeof s.path === 'string' && s.path.startsWith('/stream-')) ? saved : null;
         };
+        const legacyVisibility = new WeakMap();
+        const savedArabicState = async saved => {
+            if (!saved || !subdlArabic) return { pending: false };
+            const target = saved.finalTargetId || targetId;
+            const evidence = [];
+            const decisions = await Promise.all(saved.subs.map(async s => {
+                const match = /^\/stream-(ara|raw)\.(srt|ass)\?/.exec(s.path);
+                if (!match) return null; // Foreign AI is intentionally unchanged.
+                const params = new URLSearchParams(s.path.slice(s.path.indexOf('?') + 1));
+                const url = params.get('url');
+                if (!subdlArabic.isSubdl({ url, _site: s.source }) && s.player?.site !== 'subdl') return null;
+                const result = await raceMs(storedSubdlTrack(target, match[2], params.get('track'), url, s.subdlVerified, match[1] === 'ara'),
+                    LIST_READ_MS).catch(() => null);
+                const state = typeof result === 'string' ? result : 'PENDING';
+                legacyVisibility.set(s, { hide: state !== 'OK' && state !== 'VERIFIED' });
+                const archive = srcpins.packOf(url);
+                evidence.push({ route: ['official', 'strem.top'].includes(s.subdlRoute) ? s.subdlRoute : null,
+                    archive: /^\d{1,16}(?:-\d{1,16})?$/.test(archive) ? archive : null,
+                    format: match[2], track: Number(params.get('track')) || null, state });
+                return state;
+            }));
+            subdlArabic.logSaved(target, isPrefetch ? 'background' : fromBot ? 'telegram' : 'foreground', evidence);
+            return { pending: decisions.includes('PENDING'), invalid: decisions.includes('INVALID') };
+        };
         const readEpisodeList = async id => {
             const saved = await readSaved(id);
             if (saved || !canReuseList || wantsFresh) return saved;
@@ -1479,7 +1586,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const matchedPreferred = new Set();
             const counts = new Map();
             const completionSlots = req.query.complete === '1' && fromBatch ? (await loadPinsDoc(finalTargetId)).doc : null;
-            const subtitles = saved.subs.map(s => {
+            const subtitles = saved.subs.filter(s => !legacyVisibility.get(s)?.hide).map(s => {
                 let path = s.path;
                 if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
                     path += '&ratingId=' + encodeURIComponent(targetId);
@@ -1523,7 +1630,11 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         };
         const savedAtEntry = await readEpisodeList(targetId);
         const validSaved = async saved => {
-            if (!saved || !aiAlways) return saved;
+            if (!saved) return saved;
+            const states = await savedArabicState(saved);
+            if ((states.pending || states.invalid) && (bgQuality || saved.subs.every(s => legacyVisibility.get(s)?.hide)))
+                return false; // Existing rebuilding path; do not return an entirely hidden catalogue.
+            if (!aiAlways) return saved;
             const id = saved.finalTargetId || targetId;
             if (!saved.aiPinMeta || await aiPins.changedSince(id, saved.savedAt)) return false;
             const pins = aiPins.firstSlots(await aiPins.forSeries(id));
@@ -1605,7 +1716,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const arabicPromise = getArabicSubsForCorrection({
             imdbId: assImdbId, season: assSeason, episode: assEpisode, type: finalType,
             subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey,
-            isPrefetch: bgQuality, preview, priorityPins, noCache: wantsFresh
+            isPrefetch: bgQuality, preview, priorityPins, noCache: wantsFresh,
+            lookupMode: isPrefetch ? 'background' : fromBot ? 'telegram' : 'foreground'
         }).catch(err => {
             console.error('[لوغ الفحص] خطأ أثناء جلب الترجمات العربية:', err.message);
             return { srt: [], ass: [], correctorSrt: [], partial: true };
@@ -1696,6 +1808,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 transSubs.push({
                     id: readyName,
                     player: playerLabel(sub, 'raw', 'ass', siteIdx, srcLabel),
+                    subdlVerified: sub._subdlVerified, subdlRoute: sub._subdlRoute,
                     url: baseUrl + streamRawAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,
@@ -1714,6 +1827,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 transSubs.push({
                     id: readyName,
                     player: playerLabel(sub, 'raw', 'srt', siteIdx, srcLabel),
+                    subdlVerified: sub._subdlVerified, subdlRoute: sub._subdlRoute,
                     url: baseUrl + streamRawSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: readyName,
@@ -1737,10 +1851,12 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         if (corrSrtList.length > 0) {
             const maxAraSrt = Math.min(4, corrSrtList.length);
             for (let i = 0; i < maxAraSrt; i++) {
+                if (!corrSrtList[i] || corrSrtList[i]._subdlPending) continue;
                 const corrName = 'trans-' + getSourceLabel(corrSrtList[i]._site || corrSrtList[i]._source) + '-ara-srt-' + (i + 1);
                 transSubs.push({
                     id: corrName,
                     player: playerLabel(corrSrtList[i], 'ar', 'srt', i + 1),
+                    subdlVerified: corrSrtList[i]._subdlVerified, subdlRoute: corrSrtList[i]._subdlRoute,
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
@@ -1754,10 +1870,12 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         if (corrAssList.length > 0) {
             const maxAraAss = Math.min(4, corrAssList.length);
             for (let i = 0; i < maxAraAss; i++) {
+                if (!corrAssList[i] || corrAssList[i]._subdlPending) continue;
                 const corrName = 'trans-' + getSourceLabel(corrAssList[i]._site || corrAssList[i]._source) + '-ara-ass-' + (i + 1);
                 transSubs.push({
                     id: corrName,
                     player: playerLabel(corrAssList[i], 'ar', 'ass', i + 1),
+                    subdlVerified: corrAssList[i]._subdlVerified, subdlRoute: corrAssList[i]._subdlRoute,
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
@@ -1768,7 +1886,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 });
             }
         }
-        const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
+        const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.some(x => x && !x._subdlPending) || corrAssList.some(x => x && !x._subdlPending));
         const pools = { ass: [...english.ass, ...otherOsAss], srt: [...hebrewSubs, ...english.srt, ...otherSrt, ...hindiSubs] };
         const unavailable = { ass: new Set(), srt: new Set() };
         const makeChecks = (ext, deadline, retry) => ({ unavailable: unavailable[ext], checked: new Map(), deadline, retry });
@@ -1916,16 +2034,20 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 });
             }
         }
+        subdlArabic?.logDelivered(arabicSubs, {
+            ass: readyAssList, srt: arabicSubs.srt || [], correctorSrt: corrSrtList.filter(x => x && !x._subdlPending),
+            correctorAss: corrAssList.filter(x => x && !x._subdlPending)
+        }, isPrefetch ? 'background' : fromBot ? 'telegram' : preview ? 'preview' : 'foreground');
         logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi,
             assOnly: pools.ass.filter(s => !['subdl', 'subsource'].includes(aiSourceSite(s))), subdlSubs, subsourceSubs });
         const liveOpen = !isPrefetch && !fromBot;
         const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
         const savesList = canReuseList && !pinGap && !(foreignLookupFailed && !hasArabic) && !aiMissing.length && (!aiAlways || transSubs.some(s => /^nuvio-ai-/.test(s.id)));
-        if (savesList && !arabicSubs.partial && transSubs.length > 0) {
+        if (savesList && !corrSrtList.some(x => x?._subdlPending) && !corrAssList.some(x => x?._subdlPending) && !arabicSubs.partial && transSubs.length > 0) {
             const stored = [];
             for (const s of transSubs) {
                 if (!s || typeof s.url !== 'string' || !s.url.startsWith(urlPrefix + '/stream-')) { stored.length = 0; break; }
-                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, path: s.url.slice(urlPrefix.length) });
+                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, ...(s.subdlVerified ? { subdlVerified: s.subdlVerified, subdlRoute: s.subdlRoute } : {}), path: s.url.slice(urlPrefix.length) });
             }
             if (stored.length) {
                 db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, aiAlways, pinMeta: true, aiPinMeta: true, subs: stored })
@@ -2148,7 +2270,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     try {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
-        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo);
+        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, ext);
         const live = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf;
         const context = { kind: 'raw', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
         const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;

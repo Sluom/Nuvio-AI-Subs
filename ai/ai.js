@@ -752,35 +752,75 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
+const subdlResponseInfo = new WeakMap();
+const safeContentType = value => /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(value) ? value.slice(0, 100) : undefined;
+const responseTypeOf = headers => safeContentType(String(headers?.['content-type'] || '').split(';')[0].trim());
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, trace, strictSubdl = false) {
   let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
-    const response = await axios.get(url.href, {
+    let response;
+    try { response = await axios.get(url.href, {
       headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
       proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
       httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
       validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
-    });
+    }); } catch (error) {
+      trace?.(transportEvent(hop, error.response, subdlDownloadFailure(error)));
+      throw error;
+    }
+    if (strictSubdl && response.status !== 200 && ![301, 302, 303, 307, 308].includes(response.status)) {
+      trace?.(transportEvent(hop, response, 'http_error'));
+      throw Object.assign(new Error('Unexpected download status'), { response });
+    }
+    trace?.(transportEvent(hop, response, response.status === 200 ? 'response' : 'redirect'));
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
+      const declaredLength = response.headers?.['content-length'];
+      if (strictSubdl && /^\d+$/.test(String(declaredLength)) && Number(declaredLength) !== bytes.length) {
+        throw Object.assign(new Error('Incomplete download payload'), {
+          subdlFailure: 'content_length_mismatch', subdlBytes: bytes.length, subdlContentType: responseTypeOf(response.headers)
+        });
+      }
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
       const encoding = String(response.headers?.['content-encoding'] || 'identity').trim().toLowerCase();
       const options = { maxOutputLength: external ? maxBytes : Math.max(maxBytes, MAX_SUBTITLE_BYTES) };
-      if (encoding === 'identity') return bytes;
-      if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.gunzipSync(bytes, options);
-      if (encoding === 'deflate') return zlib.inflateSync(bytes, options);
-      if (encoding === 'br') return zlib.brotliDecompressSync(bytes, options);
-      throw new Error('ترميز تنزيل غير مدعوم');
+      let body;
+      if (encoding === 'identity') body = bytes;
+      else if (encoding === 'gzip' || encoding === 'x-gzip') body = zlib.gunzipSync(bytes, options);
+      else if (encoding === 'deflate') body = zlib.inflateSync(bytes, options);
+      else if (encoding === 'br') body = zlib.brotliDecompressSync(bytes, options);
+      else throw new Error('ترميز تنزيل غير مدعوم');
+      if (/^https?:\/\/(?:[a-z0-9-]+\.)?subdl\.com\/|^https?:\/\/(?:subdl\.strem\.top|subdl-stremio\.vercel\.app)\//i.test(rawUrl))
+        subdlResponseInfo.set(body, { contentType: responseTypeOf(response.headers), responseBytes: bytes.length });
+      return body;
     }
-    const next = subtitleUrl(response.headers?.location, url, external);
-    if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('تحويل تنزيل غير آمن');
+    if (strictSubdl && !response.headers?.location)
+      throw Object.assign(new Error('Missing download redirect target'), { subdlFailure: 'redirect_missing_location' });
+    let next;
+    try { next = subtitleUrl(response.headers?.location, url, external); }
+    catch (error) {
+      if (strictSubdl) error.subdlFailure = 'redirect_disallowed_target';
+      throw error;
+    }
+    if (url.protocol === 'https:' && next.protocol !== 'https:') {
+      const error = new Error('تحويل تنزيل غير آمن');
+      if (strictSubdl) error.subdlFailure = 'redirect_insecure_target';
+      throw error;
+    }
     if (next.origin !== url.origin) {
       requestHeaders = { 'User-Agent': headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
     }
     url = next;
   }
   throw new Error('عدد تحويلات التنزيل تجاوز الحد');
+}
+
+function transportEvent(hop, response, reason) {
+  const bytes = Buffer.isBuffer(response?.data) ? response.data.length : undefined;
+  const status = response?.status;
+  return { hop, reason, ...(Number.isInteger(status) ? { status } : {}),
+    ...(bytes != null ? { bytes } : {}), contentType: responseTypeOf(response?.headers) };
 }
 
 function boundedZipEntry(entry) {
@@ -876,7 +916,7 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
+async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, detailed = false) {
   const ssKey = String(subsourceKey || '').trim();
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
@@ -885,6 +925,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
   const download = async () => {
     let res = null;
     let lastErr = null;
+    const attempts = [];
     for (let i = 0; i < agents.length; i++) {
       const ua = agents[i];
       const headers = isOsOrg
@@ -893,18 +934,37 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
       if (isSubdl) headers['Referer'] = 'https://subdl.com/';
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
-        res = await downloadSubtitleFile(decodedUrl, headers);
+        res = await downloadSubtitleFile(decodedUrl, headers, undefined, undefined, false,
+          detailed ? event => attempts.push({ attempt: i + 1, ...event }) : undefined, detailed);
         lastErr = null;
         break;
       } catch (e) {
         lastErr = e;
+        if (detailed && !e.response?.status) {
+          const reason = subdlDownloadFailure(e);
+          const last = attempts.at(-1);
+          if (last?.attempt === i + 1 && ['response', 'redirect'].includes(last.reason)) last.reason = reason;
+          else if (last?.attempt !== i + 1) attempts.push({ attempt: i + 1, hop: 0, reason });
+        }
         const st = e.response?.status || e.code || 'ERR';
-        console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
+        if (!detailed) console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
-    if (!res) throw lastErr;
+    if (!res) {
+      if (detailed && lastErr) lastErr.subdlAttempts = attempts;
+      throw lastErr;
+    }
+    if (detailed) subdlResponseInfo.set(res, { ...subdlResponseInfo.get(res), attempts });
     // An HTTP 200 error page must not occupy the success cache.
+    if (detailed) {
+      const failure = subdlPayloadFailure(res);
+      if (failure) {
+        if (attempts.length) attempts.at(-1).reason = failure;
+        throw Object.assign(new Error('Invalid SubDL response'), { subdlFailure: failure, subdlBytes: res.length,
+          subdlContentType: subdlResponseInfo.get(res)?.contentType, subdlAttempts: attempts });
+      }
+    }
     if (isSubdl && (!res.length || /^\s*(?:<!doctype\s+html|<html\b|\{\s*"(?:error|status|message)")/i.test(res.subarray(0, 512).toString('utf8')))) {
       throw new Error('Invalid SubDL response');
     }
@@ -922,7 +982,9 @@ async function subtitleArchiveMember(url, key, name) {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
+async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, extractionOptions) {
+  if (extractionOptions?.subdlArabic) return fetchAndExtractSubDetailed(subUrl, subsourceKey, epInfo, srcLang, fresh,
+    extractionOptions.format, extractionOptions.acceptText);
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
@@ -937,6 +999,203 @@ async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcL
   subTextCache.set(memKey, { time: Date.now(), text });
   if (subTextCache.size > SUB_CACHE_MAX) subTextCache.delete(subTextCache.keys().next().value);
   return text;
+}
+// Bounded metadata for a caller that has already identified this item as SubDL.
+function subdlPayloadFailure(bytes) {
+  if (!bytes.length) return 'empty_body';
+  // Whitespace/BOM-only bodies are transport failures, not evidence against a
+  // specific release. Check the whole sample only if it is short enough.
+  if (bytes.length <= 8192 && !fixArabicEncoding(bytes).toString('utf8').replace(/^\uFEFF/, '').trim())
+    return 'empty_body';
+  const start = bytes.subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (/^<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(start)) return 'html_body';
+  if (/^<\?xml\b|^<(?:Error|AccessDenied)(?:\s|>)/i.test(start)) return 'xml_body';
+  if (/^(?:\{\s*["}]|\[\s*(?:[{"\]0-9-]|true\b|false\b|null\b))/u.test(start)) return 'json_body';
+  return null;
+}
+function subdlDownloadFailure(error) {
+  if (error?.subdlFailure) return error.subdlFailure;
+  const status = error?.response?.status;
+  if (status) return 'http_error';
+  if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') return 'timeout';
+  if (['ENOTFOUND', 'EAI_AGAIN'].includes(error?.code)) return 'dns_error';
+  if (error?.code === 'ECONNRESET') return 'connection_reset';
+  if (error?.code === 'ECONNREFUSED') return 'connection_refused';
+  if (/^(?:ERR_(?:TLS|SSL)_|CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED)/.test(error?.code || '')) return 'tls_error';
+  const msg = String(error?.message || '');
+  if (/ترميز تنزيل غير مدعوم/.test(msg)) return 'unsupported_content_encoding';
+  if (['Z_DATA_ERROR','Z_BUF_ERROR'].includes(error?.code)) return 'invalid_content_encoding';
+  if (/تحويل|redirect/i.test(msg)) return 'redirect_error';
+  if (/الحد|maxContentLength|ERR_BUFFER_TOO_LARGE/i.test(msg + ' ' + (error?.code || ''))) return 'too_large';
+  return 'download_error';
+}
+function subdlExtractionFailure(error, payload) {
+  if (error?.subdlReason) return error.subdlReason;
+  const msg = String(error?.message || '');
+  if (/لا يحتوي على أي ملف ترجمة/.test(msg)) return 'no_subtitle_member';
+  if (/ولا يوجد ملف للحلقة|ليس للحلقة/.test(msg)) return 'episode_member_missing';
+  if (/أكبر من الحد|أطول من الحد|تداخل مجلدات|ERR_BUFFER_TOO_LARGE/i.test(msg + ' ' + (error?.code || ''))) return 'archive_limit';
+  if (payload?.[0] === 0x50 && payload?.[1] === 0x4b) return 'invalid_zip';
+  if (payload?.[0] === 0x1f && payload?.[1] === 0x8b) return 'invalid_gzip';
+  return 'decode_error';
+}
+const safeArchiveMember = value => {
+  const name = String(value || '').split(/[\\/]/).pop();
+  // Report only a filename, never a URL/query/token-shaped suffix.
+  return name.length <= 160 && /^[\p{L}\p{N} ._()\[\]+,&-]+\.(?:srt|ass|ssa)$/iu.test(name) && !/[A-Za-z0-9_-]{36,}/.test(name)
+    ? name : undefined;
+};
+function unpackSubdlDetailed(payload, epInfo, expectedFormat, extraction, inspect) {
+  let bytes = payload;
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    bytes = zlib.gunzipSync(bytes, { maxOutputLength: MAX_SUBTITLE_BYTES });
+    extraction.innerFormat = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'zip' : 'plain';
+  }
+  if (bytes.subarray(0, 6).equals(Buffer.from('377abcaf271c','hex')) ||
+      bytes.subarray(0, 6).equals(Buffer.from('526172211a07','hex'))) {
+    throw Object.assign(new Error('Unsupported subtitle archive'), { subdlReason: 'unsupported_archive' });
+  }
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return bytes;
+  const all = subtitleZipEntries(bytes);
+  extraction.members = all.slice(0, 8).map(x => safeArchiveMember(x.entryName)).filter(Boolean);
+  extraction.memberCount = all.length;
+  if (!all.length) throw Object.assign(new Error('No subtitle members'), { subdlReason: 'no_subtitle_member' });
+  extraction.memberChecks = [];
+  const check = (entry, status, reason) => extraction.memberChecks.push({ member: safeArchiveMember(entry.entryName), status, reason });
+  const explicit = name => /(?:^|[\W_])(?:s(\d{1,2})[ ._-]*e(\d{1,4})|(\d{1,2})x(\d{1,4}))(?:v\d+)?(?=[\W_]|$)/i.exec(String(name));
+  const normalizeEpisodeDigits = x => x.replace(/[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f]/g, digit =>
+    String(digit.charCodeAt(0) - (digit >= '\u0966' ? 0x0966 : digit >= '\u06F0' ? 0x06f0 : 0x0660)));
+  const matches = new Map(all.map(entry => {
+    const parts = normalizeEpisodeDigits(String(entry.entryName)).split(/[\\/]/u);
+    const base = parts.pop();
+    const folderPair = [...parts].reverse().map(explicit).find(Boolean);
+    const basePair = explicit(base);
+    const paired = basePair || folderPair;
+    const seasonFolder = [...parts].reverse().map(x => /^(?:s|season[ ._-]*)0*(\d{1,2})$/i.exec(x)).find(Boolean);
+    const season = paired ? Number(paired[1] || paired[3]) : seasonFolder ? Number(seasonFolder[1]) : null;
+    const episode = paired ? Number(paired[2] || paired[4]) : zipEpisodeOf(base);
+    const baseEpisode = basePair ? episode : zipEpisodeOf(base);
+    const conflicts = (seasonFolder && paired && Number(seasonFolder[1]) !== season) ||
+      (folderPair && (Number(folderPair[1] || folderPair[3]) !== season || baseEpisode != null &&
+         Number(folderPair[2] || folderPair[4]) !== baseEpisode));
+    const multiEpisode = /(?:^|[\W_])s\d{1,2}[ ._-]*e\d{1,4}[ ._-]*(?:e\d{1,4}|[-~]\s*e?\d{1,3}(?=[ ._]|$))/i.test(base);
+    return [entry, { season, episode, conflicts, multiEpisode }];
+  }));
+  let eligible = all;
+  if (epInfo?.episode != null) {
+    const requestedSeason = epInfo.season != null && /^\d+$/.test(String(epInfo.season)) ? Number(epInfo.season) : null;
+    eligible = all.filter(entry => {
+      const { season, episode, conflicts, multiEpisode } = matches.get(entry);
+      if (conflicts || multiEpisode) {
+        check(entry, 'excluded', conflicts ? 'conflicting_episode_identity' : 'multi_episode_member');
+        return false;
+      }
+      if ((requestedSeason != null && season != null && season !== requestedSeason) ||
+          (episode != null && episode !== Number(epInfo.episode))) {
+        check(entry, 'excluded', 'episode_member_mismatch');
+        return false;
+      }
+      if (episode != null || all.length === 1) return true;
+      check(entry, 'excluded', 'episode_member_unidentified');
+      return false;
+    });
+    if (requestedSeason != null && eligible.some(x => matches.get(x).season === requestedSeason && matches.get(x).episode != null)) {
+      eligible = eligible.filter(entry => {
+        if (matches.get(entry).season === requestedSeason && matches.get(entry).episode != null) return true;
+        check(entry, 'excluded', 'weaker_episode_identity');
+        return false;
+      });
+    }
+  }
+  if (!eligible.length) throw Object.assign(new Error('No matching episode member'), { subdlReason: 'episode_member_missing' });
+  const preferred = expectedFormat ? eligible.filter(x => expectedFormat === 'ass' ? /\.(?:ass|ssa)$/i.test(x.entryName) : /\.srt$/i.test(x.entryName)) : [];
+  const entries = preferred.length ? [...preferred, ...eligible.filter(x => !preferred.includes(x))] : eligible;
+  let last, fallback, budget = MAX_SUBTITLE_BYTES;
+  for (const [index, entry] of entries.entries()) {
+    extraction.member = safeArchiveMember(entry.entryName);
+    if (entry.header.size > budget) { check(entry, 'invalid', 'archive_limit'); last ||= Object.assign(new Error('Member limit'), { subdlReason: 'archive_limit' }); continue; }
+    budget -= entry.header.size;
+    try {
+      const result = boundedZipEntry(entry);
+      if (result.toString('utf8').trim()) {
+        const verdict = inspect ? inspect(result) : { accepted: true };
+        if (verdict?.accepted) {
+          check(entry, 'selected');
+          for (const unused of entries.slice(index + 1)) check(unused, 'excluded', 'earlier_member_selected');
+          return result;
+        }
+        check(entry, 'rejected', /^[a-z][a-z0-9_]{0,63}$/.test(verdict?.reason || '') ?
+          verdict.reason : 'subtitle_verification_failed');
+        fallback ||= { result, member: extraction.member };
+        continue;
+      }
+      check(entry, 'invalid', 'empty_member');
+      last = Object.assign(new Error('Empty member'), { subdlReason: 'empty_member' });
+    } catch (error) {
+      const { flags, method, size } = entry.header;
+      const reason = flags & 1 ? 'encrypted_member' : ![0, 8].includes(method) ? 'unsupported_member_compression' :
+        size > MAX_SUBTITLE_BYTES ? 'archive_limit' : 'zip_member_extract_failed';
+      check(entry, 'invalid', reason);
+      last = Object.assign(error, { subdlReason: reason });
+    }
+  }
+  if (fallback) {
+    extraction.member = fallback.member;
+    return fallback.result;
+  }
+  throw last;
+}
+async function fetchAndExtractSubDetailed(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, expectedFormat = '', acceptText) {
+  let decodedUrl;
+  try { decodedUrl = subtitleUrl(subUrl).href; }
+  catch { return { text: null, download: { kind: 'invalid', reason: 'invalid_url' }, extraction: { kind: 'not_started' } }; }
+  const memKey = JSON.stringify(['subdl-arabic', decodedUrl, epInfo?.season, epInfo?.episode, expectedFormat]);
+  const hit = subTextCache.get(memKey);
+  if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) {
+    const reason = subdlPayloadFailure(Buffer.from(hit.text.slice(0, 512)));
+    if (!reason && hit.text.trim()) return {
+      text: hit.text, download: { ...hit.download, cached: true }, extraction: hit.extraction
+    };
+  }
+  const rawHit = dlCache.get(decodedUrl);
+  const cached = Boolean(!fresh && rawHit && Date.now() - rawHit.time < (rawHit.failed ? DL_FAIL_TTL : DL_OK_TTL));
+  let payload;
+  try { payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, true); }
+  catch (error) {
+    const status = error?.response?.status;
+    const reason = subdlDownloadFailure(error);
+    return { text: null, download: { kind: reason === 'too_large' ? 'invalid' : 'failed', reason, cached,
+      ...(Number.isInteger(status) ? { status } : {}),
+      ...(Number.isInteger(error?.subdlBytes) ? { bytes: error.subdlBytes } : {}),
+      contentType: responseTypeOf(error?.response?.headers) || error?.subdlContentType, attempts: error?.subdlAttempts || [] },
+      extraction: { kind: 'not_started' } };
+  }
+  const bad = subdlPayloadFailure(payload);
+  if (bad) return { text: null, download: { kind: 'failed', reason: bad, cached, bytes: payload.length,
+    ...subdlResponseInfo.get(payload) }, extraction: { kind: 'not_started' } };
+  const download = { kind: 'ok', status: 200, bytes: payload.length, cached, ...subdlResponseInfo.get(payload) };
+  const format = payload[0] === 0x50 && payload[1] === 0x4b ? 'zip' : payload[0] === 0x1f && payload[1] === 0x8b ? 'gzip' : 'plain';
+  const extraction = { format };
+  try {
+    const decode = bytes => (srcLang === 'he' ? fixHebrewEncoding(bytes) : fixArabicEncoding(bytes)).toString('utf-8');
+    let selectedText;
+    const bytes = unpackSubdlDetailed(payload, epInfo, expectedFormat, extraction, acceptText ? raw => {
+      const text = decode(raw);
+      const verdict = acceptText(text);
+      const normalized = verdict && typeof verdict === 'object' ? verdict : { accepted: Boolean(verdict) };
+      if (normalized.accepted) selectedText = text;
+      return normalized;
+    } : null);
+    const text = selectedText ?? decode(bytes);
+    const reason = !text.trim() ? 'empty_text' : subdlPayloadFailure(Buffer.from(text.slice(0, 512)));
+    if (reason) return { text: null, download, extraction: { ...extraction, kind: 'invalid', reason } };
+    extraction.kind = 'ok';
+    subTextCache.set(memKey, { time: Date.now(), text, download, extraction });
+    if (subTextCache.size > SUB_CACHE_MAX) subTextCache.delete(subTextCache.keys().next().value);
+    return { text, download, extraction };
+  } catch (e) {
+    return { text: null, download, extraction: { ...extraction, kind: 'invalid', reason: subdlExtractionFailure(e, payload) } };
+  }
 }
 function prepCueText(t) {
   if (/[A-Z]/.test(t) && t === t.toUpperCase() && !t.includes('[')) return `[${t}]`;
@@ -1435,7 +1694,7 @@ module.exports = {
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-    needsTranslation, getLineCache, loadLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
+    needsTranslation, getLineCache, loadLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, fetchAndExtractSubDetailed, subtitleEntryNames, subtitleArchiveMember,
     hasSubtitleText, extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };
