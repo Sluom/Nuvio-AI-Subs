@@ -764,6 +764,10 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
     const started = Date.now();
     let response;
     try {
+      // Use the official anonymous download route; keep every non-key query parameter intact.
+      if (url.origin === 'https://dl.subdl.com' && url.searchParams.has('api_key')) {
+        url.search = url.search.slice(1).split('&').filter(part => !new URLSearchParams(part).has('api_key')).join('&');
+      }
       const outgoingHeaders = sdKey && url.origin === 'https://dl.subdl.com' ? { ...requestHeaders, 'x-api-key': sdKey } : requestHeaders;
       if (url.hostname === 'dl.subdl.com') {
         const queryKeys = [...new Set(url.searchParams.keys())];
@@ -935,7 +939,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
         lastErr = e;
         obs.ioError(decodedUrl, e, 'download_attempt_failed');
         const st = e.response?.status || e.code || 'ERR';
-        console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
+        console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${isSubdl ? decodedUrl.split('?')[0] : decodedUrl}`);
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
