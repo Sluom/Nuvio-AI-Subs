@@ -758,7 +758,7 @@ const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSub
 async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, subdlKey = '') {
   let url = subtitleUrl(rawUrl, undefined, external);
   // Only a direct official SubDL download may use the caller's key. Never put it in a URL.
-  const sdKey = url.origin === 'https://dl.subdl.com' ? String(subdlKey || '').trim() : '';
+  const sdKey = ''; // Temporary SubDL anonymous-download test.
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
     const started = Date.now();
