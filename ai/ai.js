@@ -1,4 +1,5 @@
 'use strict';
+const obs = require('../sources/subdl-observe');
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
 const { createKeyPool } = require('./gemini-work');
@@ -153,34 +154,35 @@ function fixArabicEncoding(buffer) {
   if (!buffer || !Buffer.isBuffer(buffer)) return buffer;
   if (buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b) return buffer;
   if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
-    try { return Buffer.from(iconv.decode(buffer, 'utf16-le'), 'utf-8'); } catch (e) {}
+    try { const output = Buffer.from(iconv.decode(buffer, 'utf16-le'), 'utf-8'); obs.io(null, 'text_encoding', { chosen: 'utf16-le' }); return output; } catch (e) {}
   }
   if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
-    try { return Buffer.from(iconv.decode(buffer, 'utf16-be'), 'utf-8'); } catch (e) {}
+    try { const output = Buffer.from(iconv.decode(buffer, 'utf16-be'), 'utf-8'); obs.io(null, 'text_encoding', { chosen: 'utf16-be' }); return output; } catch (e) {}
   }
   const utf8Text = buffer.toString('utf-8');
   const badCount = (utf8Text.match(/\uFFFD/g) || []).length;
-  if (badCount === 0) return buffer;
+  if (badCount === 0) { obs.io(null, 'text_encoding', { chosen: 'utf8_existing_decode', replacementCharacters: badCount }); return buffer; }
   const arCount = (utf8Text.match(/[\u0600-\u06FF]/g) || []).length;
-  if (arCount > badCount * 3) return buffer;
+  if (arCount > badCount * 3) { obs.io(null, 'text_encoding', { chosen: 'utf8_existing_decode', replacementCharacters: badCount }); return buffer; }
   try {
     const decodedWin = iconv.decode(buffer, 'windows-1256');
     const winAr = (decodedWin.match(/[\u0600-\u06FF]/g) || []).length;
-    if (winAr > arCount) return Buffer.from(decodedWin, 'utf-8');
+    if (winAr > arCount) { obs.io(null, 'text_encoding', { chosen: 'windows-1256' }); return Buffer.from(decodedWin, 'utf-8'); }
   } catch (e) {}
   try {
     const decodedIso = iconv.decode(buffer, 'iso-8859-6');
-    if (/[\u0600-\u06FF]/.test(decodedIso)) return Buffer.from(decodedIso, 'utf-8');
+    if (/[\u0600-\u06FF]/.test(decodedIso)) { obs.io(null, 'text_encoding', { chosen: 'iso-8859-6' }); return Buffer.from(decodedIso, 'utf-8'); }
   } catch (e) {}
+  obs.io(null, 'text_encoding', { chosen: 'utf8_existing_fallback', replacementCharacters: badCount });
   return buffer;
 }
 function fixHebrewEncoding(buffer) {
   if (!buffer || !Buffer.isBuffer(buffer)) return buffer;
   if (buffer.length >= 2 && ((buffer[0] === 0xff && buffer[1] === 0xfe) || (buffer[0] === 0xfe && buffer[1] === 0xff))) return fixArabicEncoding(buffer);
-  if (!buffer.toString('utf-8').includes('\uFFFD')) return buffer;
+  if (!buffer.toString('utf-8').includes('\uFFFD')) { obs.io(null, 'text_encoding', { chosen: 'utf8_existing_decode' }); return buffer; }
   try {
     const dec = iconv.decode(buffer, 'windows-1255');
-    if (/[\u05D0-\u05EA]/.test(dec)) return Buffer.from(dec, 'utf-8');
+    if (/[\u05D0-\u05EA]/.test(dec)) { obs.io(null, 'text_encoding', { chosen: 'windows-1255' }); return Buffer.from(dec, 'utf-8'); }
   } catch (e) {}
   return buffer;
 }
@@ -756,12 +758,20 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
   let url = subtitleUrl(rawUrl, undefined, external);
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
-    const response = await axios.get(url.href, {
-      headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
-      proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
-      httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
-      validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
-    });
+    const started = Date.now();
+    let response;
+    try {
+      response = await axios.get(url.href, {
+        headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
+        proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
+        httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
+        validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
+      });
+    } catch (e) {
+      obs.http(url.href, null, e, { hop, started, ms: Date.now() - started, attempt: obs.current()?.attempt ?? null });
+      throw e;
+    }
+    obs.http(url.href, response, null, { hop, started, ms: Date.now() - started, attempt: obs.current()?.attempt ?? null });
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
@@ -774,6 +784,7 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       throw new Error('ترميز تنزيل غير مدعوم');
     }
     const next = subtitleUrl(response.headers?.location, url, external);
+    obs.io(url.href, 'download_redirect', () => ({ hop, nextHost: obs.hostOf(next.href), nextRef: obs.link(next.href) }));
     if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('تحويل تنزيل غير آمن');
     if (next.origin !== url.origin) {
       requestHeaders = { 'User-Agent': headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
@@ -830,7 +841,7 @@ const DL_OK_TTL = 10 * 60 * 1000;
 const DL_FAIL_TTL = 30 * 1000;
 function downloadShared(url, run) {
   const hit = dlCache.get(url);
-  if (hit && Date.now() - hit.time < (hit.failed ? DL_FAIL_TTL : DL_OK_TTL)) return hit.promise;
+  if (hit && Date.now() - hit.time < (hit.failed ? DL_FAIL_TTL : DL_OK_TTL)) { obs.io(url, 'download_cache_reuse', { cached429: hit.failed, ageMs: Date.now() - hit.time }); return hit.promise; }
   const entry = { time: Date.now(), failed: false };
   entry.promise = run().then(r => { entry.time = Date.now(); return r; }, e => {
     if (e?.response?.status === 429) {
@@ -854,9 +865,12 @@ function subtitleZipEntries(buffer) {
     }
   } });
   if (zip.getEntryCount() > MAX_ARCHIVE_ENTRIES) throw new Error('عدد ملفات ZIP أكبر من الحد');
-  return zip.getEntries().filter(e => !e.isDirectory && /\.(srt|ass|ssa)$/i.test(e.entryName));
+  const entries = zip.getEntries();
+  obs.members(entries);
+  return entries.filter(e => !e.isDirectory && /\.(srt|ass|ssa)$/i.test(e.entryName));
 }
 function unpackSubtitle(buffer, epInfo) {
+  obs.kind(buffer);
   if (buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b) buffer = zlib.gunzipSync(buffer, { maxOutputLength: MAX_SUBTITLE_BYTES });
   if (buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
     const cands = subtitleZipEntries(buffer);
@@ -866,13 +880,21 @@ function unpackSubtitle(buffer, epInfo) {
     let entry = cands[0];
     if (epInfo && epInfo.episode != null) {
       if (cands.length > 1) {
-        entry = cands.find(e => zipNameHasEpisode(e.entryName, epInfo.episode));
+        entry = cands.find((e, candidateIndex) => {
+          const matches = zipNameHasEpisode(e.entryName, epInfo.episode);
+          const memberName = e.entryName;
+          obs.io(null, 'archive_episode_test', () => ({ memberRef: obs.scalarRef(memberName), candidateIndex: candidateIndex + 1, episode: obs.count(epInfo.episode), match: matches, season: 'not_checked' }));
+          return matches;
+        });
         if (!entry) throw new Error(`الـ ZIP فيه ${cands.length} ملف ولا يوجد ملف للحلقة ${epInfo.episode}`);
       } else if (entry && zipEpisodeOf(entry.entryName) != null && !zipNameHasEpisode(entry.entryName, epInfo.episode)) {
         throw new Error(`ملف الـ ZIP (${entry.entryName}) ليس للحلقة ${epInfo.episode}`);
       }
     }
+    const memberName = entry.entryName;
+    obs.io(null, 'archive_selection', () => ({ memberRef: obs.scalarRef(memberName), candidates: cands.length, reason: !epInfo || epInfo.episode == null ? 'first_candidate_without_episode' : cands.length > 1 ? 'first_episode_match' : 'single_candidate_without_conflicting_episode', season: 'not_checked' }));
     buffer = boundedZipEntry(entry);
+    obs.io(null, 'archive_member_extracted', { bytes: buffer.length, crc: 'passed' });
   }
   return buffer;
 }
@@ -893,21 +915,25 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
       if (isSubdl) headers['Referer'] = 'https://subdl.com/';
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
-        res = await downloadSubtitleFile(decodedUrl, headers);
+        res = await obs.run(decodedUrl, () => downloadSubtitleFile(decodedUrl, headers), { attempt: i + 1 });
         lastErr = null;
         break;
       } catch (e) {
         lastErr = e;
+        obs.ioError(decodedUrl, e, 'download_attempt_failed');
         const st = e.response?.status || e.code || 'ERR';
         console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
-    if (!res) throw lastErr;
+    if (!res) { obs.transferDone(decodedUrl, false); throw lastErr; }
     // An HTTP 200 error page must not occupy the success cache.
     if (isSubdl && (!res.length || /^\s*(?:<!doctype\s+html|<html\b|\{\s*"(?:error|status|message)")/i.test(res.subarray(0, 512).toString('utf8')))) {
+      obs.rejectedBody(decodedUrl, res);
+      obs.transferDone(decodedUrl, false);
       throw new Error('Invalid SubDL response');
     }
+    obs.transferDone(decodedUrl, true);
     return res;
   };
   return fresh ? download() : downloadShared(decodedUrl, download);
@@ -922,18 +948,27 @@ async function subtitleArchiveMember(url, key, name) {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
+function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
+  return obs.run(subUrl, () => fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh));
+}
+async function fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh) {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
-  if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) return hit.text;
+  if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) { obs.io(decodedUrl, 'decoded_text_cache_hit', { ageMs: Date.now() - hit.time, bytes: Buffer.byteLength(hit.text) }); return hit.text; }
   const decode = payload => {
     const buffer = unpackSubtitle(payload, epInfo);
     return (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   };
   const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh);
-  const text = decode(payload);
-  if (decodedUrl.startsWith('https://dl.subdl.com/') && !text.trim()) throw new Error('Empty SubDL subtitle');
+  let text;
+  try { text = decode(payload); }
+  catch (e) { obs.ioError(decodedUrl, e, 'unpack_or_decode_failed'); throw e; }
+  obs.io(decodedUrl, 'decoded_text', { bytes: Buffer.byteLength(text), contentValidation: 'not_done_here' });
+  if (decodedUrl.startsWith('https://dl.subdl.com/') && !text.trim()) {
+    obs.io(decodedUrl, 'existing_response_rejection', { reason: 'empty_decoded_text' });
+    throw new Error('Empty SubDL subtitle');
+  }
   subTextCache.set(memKey, { time: Date.now(), text });
   if (subTextCache.size > SUB_CACHE_MAX) subTextCache.delete(subTextCache.keys().next().value);
   return text;

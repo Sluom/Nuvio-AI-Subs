@@ -9,6 +9,7 @@ const db = require('../core/core').database;
 const readingTiming = require('./reading-timing');
 const { validId: validAraId, mapKeys: araMapKeys } = require('../core/core-support').araClear;
 const { resolveEpInfoForUrl, getRawArabicSubContent } = require('../sources/araFetch');
+const obs = require('../sources/subdl-observe');
 
 const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
@@ -1572,7 +1573,7 @@ const epInfoOf = id => {
 };
 function loadArabicSub(url, subsourceKey, targetId) {
   if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId));
-  return fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)));
+  return obs.run(url, () => fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId))), { target: obs.target(targetId) });
 }
 async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork) {
   if (targetId && trackNum) {
@@ -1580,6 +1581,7 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWor
     if (saved && saved.text) {
       // Legacy raw text may belong to an earlier occupant of this slot.
       if (sourceWork) sourceWork.actual = saved.source || null;
+      obs.io({ url, _site: saved.source?.site }, 'correction_raw_mongo_hit', { target: obs.target(targetId), track: obs.count(trackNum), actualSite: obs.siteOf(saved.source?.site), actualSourceId: obs.scalarRef(saved.source?.sourceId), originMatch: 'not_checked_by_existing_loader' });
       console.log(`\u200F[مصحح] Track ${trackNum}: المصدر من التخزين الدائم`);
       return saved.text;
     }
@@ -1588,12 +1590,15 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWor
 }
 async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
+  obs.io(subUrl, 'correction_source_start', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'srt', preloaded: !!extraKeys.preloadedText });
   try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork); }
   catch (e) {
+    obs.io(subUrl, 'correction_source_failed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'srt', stage: 'load', status: obs.status(e?.response?.status), code: obs.safe(e?.code), error: obs.safe(e?.message) });
     console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : `${e.message} <- ${subUrl}`}`);
     return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة العربية الأصلي.\n\n", missing: 0, total: 0, failed: true };
   }
   const cues = extractCuesUniversal(originalText, true);
+  obs.io(subUrl, 'correction_source_parsed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'srt', cues: cues.length });
   if (!cues.length) return { content: "1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل استخراج النصوص.\n\n", missing: 0, total: 0, failed: true };
   let reading;
   const work = extraKeys.readingWork;
@@ -1819,14 +1824,17 @@ function rebuildAss(parsed, texts, localCues) {
 }
 async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
+  obs.io(subUrl, 'correction_source_start', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'ass', preloaded: !!extraKeys.preloadedText });
   try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId); }
   catch (e) {
+    obs.io(subUrl, 'correction_source_failed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'ass', stage: 'load', status: obs.status(e?.response?.status), code: obs.safe(e?.code), error: obs.safe(e?.message) });
     console.log(`[مصحح Nuvio ASS] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : e.message}`);
     return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف العربي.`, missing: 0, total: 0, failed: true };
   }
   const parsed = parseAssKeepingStructure(originalText);
   const isRealAss = parsed.cues.length > 0;
   const cues = isRealAss ? parsed.cues : extractCuesUniversal(originalText);
+  obs.io(subUrl, 'correction_source_parsed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'ass', rendererUsed: isRealAss ? 'ass_structure' : 'universal_fallback', cues: cues.length });
   if (!cues.length) return { content: ASS_DEFAULT_HEADER + `Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل الاستخراج.`, missing: 0, total: 0, failed: true };
   console.log(startLineOf('ASS', extraKeys, cues, keysArray, modelName) + (isRealAss ? '' : ' | المصدر SRT (حوّلته لـ ASS)'));
   const { texts, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, correctionKeyWork: extraKeys.correctionKeyWork, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-ASS', trackNum: extraKeys.trackNum, targetId } });
