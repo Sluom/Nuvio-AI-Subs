@@ -7,7 +7,6 @@ const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').prog
 const { validateArabicTranslation, isSourceCredit, decodeSubtitleEntities } = require('./translation-engine').quality;
 const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/core-support').aiJobs;
 const axios = require('axios');
-const subdl429 = require('./subdl-429-diagnostic');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
 const zlib = require('zlib');
@@ -753,26 +752,16 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, onSubdl429) {
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
   let url = subtitleUrl(rawUrl, undefined, external);
-  const initial = url;
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
-    let response;
-    try {
-      response = await axios.get(url.href, {
-        headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
-        proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
-        httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
-        validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
-      });
-    } catch (e) {
-      if (e?.response?.status === 429) {
-        if (onSubdl429) onSubdl429(initial, url, e);
-        else if (!external && subdl429.isSubDL(initial.hostname)) subdl429.fresh(initial, url, e);
-      }
-      throw e;
-    }
+    const response = await axios.get(url.href, {
+      headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
+      proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
+      httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
+      validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
+    });
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
@@ -839,21 +828,14 @@ const epInfoOf = id => {
 const dlCache = new Map();
 const DL_OK_TTL = 10 * 60 * 1000;
 const DL_FAIL_TTL = 30 * 1000;
-function downloadShared(url, run, diagnostic, context) {
+function downloadShared(url, run) {
   const hit = dlCache.get(url);
-  if (hit && Date.now() - hit.time < (hit.failed ? hit.retryMs || DL_FAIL_TTL : DL_OK_TTL)) {
-    if (diagnostic) {
-      if (hit.failed) subdl429.cached(hit, context);
-      else subdl429.observe(hit, context);
-    }
-    return hit.promise;
-  }
+  if (hit && Date.now() - hit.time < (hit.failed ? DL_FAIL_TTL : DL_OK_TTL)) return hit.promise;
   const entry = { time: Date.now(), failed: false };
-  entry.promise = run(entry).then(r => { entry.time = Date.now(); return r; }, e => {
+  entry.promise = run().then(r => { entry.time = Date.now(); return r; }, e => {
     if (e?.response?.status === 429) {
       entry.failed = true;
       entry.time = Date.now();
-      entry.retryMs = subdl429.dailyDelay(e);
     } else dlCache.delete(url);
     throw e;
   });
@@ -894,14 +876,13 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context) {
+async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
   const ssKey = String(subsourceKey || '').trim();
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
-  const diagnostic = subdl429.isSubDL(new URL(decodedUrl).hostname);
   const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
-  const download = async entry => {
+  const download = async () => {
     let res = null;
     let lastErr = null;
     for (let i = 0; i < agents.length; i++) {
@@ -912,14 +893,13 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context)
       if (isSubdl) headers['Referer'] = 'https://subdl.com/';
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
-        res = await downloadSubtitleFile(decodedUrl, headers, undefined, undefined, false, diagnostic
-          ? (initial, final, error) => subdl429.fresh(initial, final, error, context, entry) : undefined);
+        res = await downloadSubtitleFile(decodedUrl, headers);
         lastErr = null;
         break;
       } catch (e) {
         lastErr = e;
         const st = e.response?.status || e.code || 'ERR';
-        if (!(diagnostic && st === 429)) console.log(`[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
+        console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${decodedUrl}`);
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
@@ -930,7 +910,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, context)
     }
     return res;
   };
-  return fresh ? download() : downloadShared(decodedUrl, download, diagnostic, context);
+  return fresh ? download() : downloadShared(decodedUrl, download);
 }
 async function subtitleEntryNames(url, key) {
   const bytes = await subtitlePayload(subtitleUrl(url).href, key);
@@ -942,7 +922,7 @@ async function subtitleArchiveMember(url, key, name) {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, context) {
+async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
@@ -951,7 +931,7 @@ async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcL
     const buffer = unpackSubtitle(payload, epInfo);
     return (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   };
-  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, { season: epInfo?.season, episode: epInfo?.episode, ...context });
+  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh);
   const text = decode(payload);
   if (decodedUrl.startsWith('https://dl.subdl.com/') && !text.trim()) throw new Error('Empty SubDL subtitle');
   subTextCache.set(memKey, { time: Date.now(), text });
@@ -1357,7 +1337,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, { targetId, trackNum: extraKeys.trackNum, stage: 'translation', format: 'srt' }); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
@@ -1399,7 +1379,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, { targetId, trackNum: extraKeys.trackNum, stage: 'translation', format: 'ass' }); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف.', missing: 0, total: 0, failed: true };

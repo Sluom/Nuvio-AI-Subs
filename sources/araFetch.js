@@ -244,11 +244,11 @@ function resolveEpInfoForUrl(url, defaultEpInfo) {
     return urlEpOverrideMap.get(cleanPath(url)) || defaultEpInfo;
 }
 
-async function loadSubText(url, subsourceKey, epInfo, context) {
+async function loadSubText(url, subsourceKey, epInfo) {
     const osComId = isOsComUrl(url);
     if (osComId) return downloadOsComText(osComId);
     const { fetchAndExtractSub } = require('../ai/ai').shared;
-    return fetchAndExtractSub(url, subsourceKey, epInfo, '', false, context);
+    return fetchAndExtractSub(url, subsourceKey, epInfo);
 }
 
 async function getAbsoluteEpisodeNumber(imdbId, season, episode) {
@@ -614,7 +614,7 @@ function detectAssContent(text, item) {
     return /^\s*Dialogue:/im.test(text) || /\[Events\]/i.test(text) || /\[Script Info\]/i.test(text);
 }
 
-async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, context) {
+async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS) {
     let timer;
     try {
         const { extractCuesUniversal } = require('../ai/ai').shared;
@@ -624,7 +624,7 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
         let text = getRawCache(primaryRawKey) || getRawCache(effectiveRawKey);
         if (!text) {
             text = await Promise.race([
-                loadSubText(s.url, subsourceKey, effectiveEpInfo, { format: s.format, stage: 'verify', ...context }),
+                loadSubText(s.url, subsourceKey, effectiveEpInfo),
                 new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), verifyTimeoutMs); })
             ]);
         }
@@ -669,13 +669,13 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
     }
 }
 
-async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, context) {
+async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null) {
     const effectiveEpInfo = resolveEpInfoForUrl(targetUrl, epInfo);
     const primaryKey = makeRawKey(targetUrl, epInfo);
     const effectiveKey = makeRawKey(targetUrl, effectiveEpInfo);
     const cached = getRawCache(primaryKey) || getRawCache(effectiveKey);
     if (cached) return cached;
-    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo, context);
+    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo);
     if (!text || !String(text).trim()) {
         throw new Error('ملف الترجمة فارغ');
     }
@@ -684,7 +684,7 @@ async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, co
     return text;
 }
 
-function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS, targetId, diagnosticPins) {
+function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS) {
     const verified = [];
     let done = false, timer, resolveWindow;
     const windowPromise = new Promise(r => { resolveWindow = r; });
@@ -706,9 +706,7 @@ function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perIte
             const item = candidates[idx++];
             if (!item) continue;
             try {
-                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs, {
-                    targetId, trackNum: diagnosticPins?.get(item)?.track
-                });
+                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs);
                 if (res) verified.push(res);
             } catch {
             }
@@ -1161,10 +1159,8 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     }
 
     const allPre = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
-    const diagnosticPins = new Map();
     const priorityCandidates = pins.map(pin => {
         const item = allPre.flatMap(pre => pre[pin.kind + 'List']).find(item => srcpins.matches(pin, item));
-        if (item && !diagnosticPins.has(item)) diagnosticPins.set(item, pin);
         return item;
     }).filter(Boolean);
     const candidates = [...new Set([...priorityCandidates, ...zipCandidates])];
@@ -1172,8 +1168,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     const windowMs = isPrefetch ? BG_VERIFY_WINDOW_MS : FAST_VERIFY_WINDOW_MS;
     const itemTimeoutMs = isPrefetch ? BG_VERIFY_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
 
-    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs,
-        epInfo ? [imdbId, season, episode].join(':') : imdbId, diagnosticPins);
+    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
     await job.windowPromise;
 
     const snapshot = preview
