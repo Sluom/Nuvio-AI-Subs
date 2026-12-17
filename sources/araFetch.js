@@ -14,7 +14,7 @@ function forgetResults(imdbId, season, episode) {
     for (const key of [...resultCache.keys()]) if (key.startsWith(prefix)) resultCache.delete(key);
 }
 
-module.exports = { isHearingImpairedMeta, detectSdhInLines, forgetResults, fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, subdlArabic: { isSubdl, checkText: checkedSubdlText, status: subdlVerificationStatus, verifyOriginal: verifySubdlOriginal, logReplacement: logSubdlReplacement, logAlternative: logSubdlAlternative, logDelivered: logSubdlDelivery, logSaved: logSavedSubdl }, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
+module.exports = { isHearingImpairedMeta, detectSdhInLines, forgetResults, fetchOsLegacyArabic, fetchOsMirrorArabic, getArabicSubsForCorrection, getRawArabicSubContent, resolveEpInfoForUrl, verifyArabicSub, _t: { buildFinalArabicLists, applyAssSlots, applySiteSlots, parseAssSlots, markRetryRecovered } };
 
 const cleanPath = p => String(p || '').split('?')[0];
 
@@ -35,9 +35,6 @@ const OSCOM_VERIFY_EACH = 2;
 const CORRECTOR_MAX = 4;
 const READY_SRT_PER_SITE = 4;
 const RESULT_TTL = 30 * 60 * 1000;
-// Partial verification must not freeze an unfinished list for the full result
-// TTL. Use the existing failed-download cache interval; durable lists keep 90 days.
-const DL_PENDING_GRACE_MS = 30 * 1000;
 const MAX_RESULT_CACHE = 100;
 const VERIFY_LEGACY = false;
 
@@ -233,16 +230,8 @@ function setResultCache(key, value, isComplete = false) {
     resultCache.set(key, { time: Date.now(), value, isComplete });
 }
 
-const subdlEpisodeOverrides = new Map();
-function rememberUrlEpOverride(url, epOverride, subdlTarget) {
+function rememberUrlEpOverride(url, epOverride) {
     if (!url || !epOverride) return;
-    if (subdlTarget) {
-        const key = makeRawKey(url, subdlTarget);
-        if (subdlEpisodeOverrides.size >= 500 && !subdlEpisodeOverrides.has(key))
-            subdlEpisodeOverrides.delete(subdlEpisodeOverrides.keys().next().value);
-        subdlEpisodeOverrides.set(key, epOverride);
-        return;
-    }
     if (urlEpOverrideMap.size >= 500) {
         const first = urlEpOverrideMap.keys().next().value;
         if (first) urlEpOverrideMap.delete(first);
@@ -252,8 +241,7 @@ function rememberUrlEpOverride(url, epOverride, subdlTarget) {
 
 function resolveEpInfoForUrl(url, defaultEpInfo) {
     if (!url) return defaultEpInfo;
-    return subdlEpisodeOverrides.get(makeRawKey(url, defaultEpInfo)) ||
-        (!isSubdl(url) && urlEpOverrideMap.get(cleanPath(url))) || defaultEpInfo;
+    return urlEpOverrideMap.get(cleanPath(url)) || defaultEpInfo;
 }
 
 async function loadSubText(url, subsourceKey, epInfo) {
@@ -626,247 +614,8 @@ function detectAssContent(text, item) {
     return /^\s*Dialogue:/im.test(text) || /\[Events\]/i.test(text) || /\[Script Info\]/i.test(text);
 }
 
-// Positive verification is separate from transport errors and from content deduplication.
-const SUBDL_VERIFICATION_DIAG = true; // Temporary Render evidence; disabling this changes no decisions.
-const subdlChecks = new Map();
-const subdlInflight = new Map();
-let subdlSearchId = 0;
-const subdlDeliveryAudits = new WeakMap();
-const subdlSearchGenerations = new Map();
-const subdlResultGeneration = new WeakMap();
-function logSubdlDelivery(value, final, mode) {
-    if (SUBDL_VERIFICATION_DIAG) subdlDeliveryAudits.get(value)?.log(final, 'delivered_' + mode);
-}
-function logSavedSubdl(target, mode, entries) {
-    if (SUBDL_VERIFICATION_DIAG && entries.length)
-        console.log('[SubDL verification saved-list] ' + JSON.stringify({ target, mode, entries }));
-}
-function isSubdl(item) {
-    if (item && typeof item === 'object') {
-        const source = item._site || item._source || item.site;
-        if (source) return source === 'subdl';
-    }
-    try {
-        const host = new URL(typeof item === 'string' ? item : item?.url).hostname;
-        return host === 'subdl.com' || host.endsWith('.subdl.com') ||
-            host === 'subdl.strem.top' || host === 'subdl-stremio.vercel.app';
-    } catch { return false; }
-}
-const subdlAllowed = item => !isSubdl(item) || item._verified === true && !item._bad;
-const stremSubdl = x => String(x.url || '').includes('strem.top');
-const arabicLetter = /(?=\p{L})\p{Script=Arabic}/u;
-const cueTime = s => {
-    const m = /^(\d+):([0-5]\d):([0-5]\d)[.,](\d{2,3})$/.exec(s || '');
-    return m ? ((Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000 + Number(m[4].padEnd(3, '0')) : NaN;
-};
-function checkedSubdlText(text, declared) {
-    const invalid = (reason, format) => ({ state: 'INVALID', stage: 'content', reason, format });
-    if (typeof text !== 'string' || !text.trim()) return invalid('empty_text');
-    if (/^\s*</.test(text) && /^\s*<(?:!doctype|html|head|body|\?xml)/i.test(text)) return invalid('html_body');
-    if (/^\s*[\[{]/.test(text)) {
-        try { if (typeof JSON.parse(text) === 'object') return invalid('json_body'); } catch {}
-    }
-    const { extractCuesUniversal } = require('../ai/ai').shared;
-    const cues = extractCuesUniversal(text, true);
-    const format = cues.length ? cues[0].srtTiming ? 'srt' : 'ass' : detectAssContent(text) ? 'ass' : 'srt';
-    const validCues = cues.filter(c => {
-        const [a, b] = c.srtTiming || [c.start, c.end];
-        return cueTime(b) > cueTime(a);
-    });
-    if (!validCues.length) return invalid('no_valid_timing', format);
-    // The consumer cannot safely correct a file which only passed because the
-    // probe silently discarded some of its structurally bad events.
-    if (validCues.length !== cues.length) return invalid('invalid_event_timing', format);
-    const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
-    const cleanVisible = value => value.replace(/\{[^}]*\}|<[^>]*>|\\[nNh]/g, ' ').replace(/[\p{Cf}\s]/gu, ' ').trim();
-    const cueText = validCues.map(x => cleanVisible(x.text || ''));
-    let timedAss;
-    if (format === 'ass') {
-        timedAss = lines.filter(line => /^\s*Dialogue:/i.test(line));
-        if (timedAss.length !== cues.length) return invalid('unparseable_dialogue', format);
-        // The current renderer accepts the historical standard ASS/SSA event
-        // layout. Declared reordered time columns are not playable here.
-        let section = '';
-        for (const line of lines) {
-            const header = /^\s*\[([^\]]+)\]/.exec(line);
-            if (header) section = header[1].toLowerCase();
-            const rule = section === 'events' && /^\s*Format:\s*(.+)$/i.exec(line);
-            if (rule) {
-                const fields = rule[1].toLowerCase().split(',').map(x => x.trim());
-                if (fields[1] !== 'start' || fields[2] !== 'end' || fields[9] !== 'text')
-                    return invalid('unsupported_ass_event_layout', format);
-            }
-        }
-    } else {
-        // A subtitle timing line is structural only at the start of a cue, not
-        // if someone says or types an arrow inside displayed dialogue.
-        const blocks = text.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n\s*\n+/);
-        let timingBlocks = 0;
-        for (const block of blocks) {
-            const rows = block.split('\n').map(x => x.trim()).filter(Boolean);
-            if (!rows.length) continue;
-            const index = /^\d+$/.test(rows[0]) ? 1 : 0;
-            if (rows[index]?.includes('-->')) timingBlocks++;
-            else if (index === 1 || /^\d{1,3}:\d{1,2}:/.test(rows[0]))
-                return invalid('unparseable_cue', format);
-        }
-        if (timingBlocks !== cues.length) return invalid('unparseable_or_empty_cue', format);
-    }
-    if (cueText.some(x => !x)) return invalid('empty_visible_cue', format);
-    const plain = cueText.join(' ');
-    // Drawings are valid mixed ASS accompaniment, never dialogue evidence.
-    const spoken = (format === 'ass' ? cueText.filter((_, i) => !/\\p0*[1-9]/i.test(cues[i].text)) : cueText).join(' ');
-    const letters = spoken.match(/\p{L}/gu) || [];
-    const arabic = letters.filter(x => arabicLetter.test(x)).length;
-    if (!arabic) return invalid('non_arabic', format);
-    if (arabic <= letters.length / 2) return invalid('dominant_non_arabic_dialogue', format);
-    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(plain))
-        return invalid('invalid_encoding', format);
-
-    let check;
-    if (format === 'ass') check = isCleanArabicAssText(timedAss.join('\n'));
-    else {
-        check = isCleanArabicSrtText(text, validCues);
-        if (check.ok) {
-            check.sig = crypto.createHash('md5').update(check.cuesText.replace(/[^\p{L}\p{N}]+/gu, '')).digest('hex');
-            check.marks = markProfile(validCues.map(c => c.text));
-        }
-    }
-    // A small, completely parseable Arabic caption track is not an empty or
-    // truncated archive. Transport completeness and timing are checked above.
-    if (!check.ok && /^(?:(?:cues|dialogues)=|arabic=)/.test(check.reason)) {
-        check = { ok: true, sig: crypto.createHash('md5').update(plain.replace(/[^\p{L}\p{N}]+/gu, '')).digest('hex'),
-            marks: markProfile(validCues.map(x => x.text)),
-            isSdhContent: detectSdhInLines(validCues.map(x => x.text)), isBadSpelling: hasEgyptianSpelling(spoken, 7) };
-    }
-    if (!check.ok) return invalid(/^(?:cues|dialogues)=/.test(check.reason) ? 'insufficient_valid_cues'
-        : /^arabic=/.test(check.reason) ? 'insufficient_arabic' : 'invalid_encoding', format);
-    return { state: 'VERIFIED', stage: 'content', reason: declared && declared !== format ? 'format_corrected' : 'valid',
-        format, sig: check.sig, punct: check.marks.preference, isSdhContent: check.isSdhContent, badSpelling: check.isBadSpelling };
-}
-const subdlKeyOf = (url, epInfo, format = '') => makeRawKey(url, resolveEpInfoForUrl(url, epInfo)) + '|subdl|' + format;
-function subdlVerificationStatus(url, epInfo, format) {
-    const hit = subdlChecks.get(subdlKeyOf(url, epInfo, format));
-    return hit && Date.now() - hit.time < (hit.result.state === 'TEMP_FAILED' ? DL_PENDING_GRACE_MS : RESULT_TTL) ? hit.result : null;
-}
-function verifySubdlOriginal(url, subsourceKey, epInfo, format = '') {
-    const key = subdlKeyOf(url, epInfo, format);
-    const running = subdlInflight.get(key);
-    if (running) return running.then(result => ({ ...result, origin: 'in-flight-shared' }));
-    const work = (async () => {
-        const raw = getRawCache(key);
-        let acceptedSample, acceptedProof;
-        const settled = raw || await require('../ai/ai').shared.fetchAndExtractSub(
-            url, subsourceKey, resolveEpInfoForUrl(url, epInfo), '', false, {
-                subdlArabic: true, format, acceptText: sample => {
-                    const proof = checkedSubdlText(sample, format);
-                    if (proof.state !== 'VERIFIED') return { accepted: false, reason: proof.reason };
-                    if (format && proof.format !== format) return { accepted: false, reason: 'format_mismatch' };
-                    acceptedSample = sample;
-                    acceptedProof = proof;
-                    return { accepted: true, reason: proof.reason };
-                }
-            });
-        // The same loader also supports ordinary decoded-string adapters.
-        const { text, download, extraction } = typeof settled === 'string'
-            ? { text: settled, download: { kind: 'ok', cached: !!raw } } : settled ?? {};
-        const origin = raw ? 'raw-cache' : download?.cached ? 'download-cache' : 'download';
-        const remembered = raw && subdlVerificationStatus(url, epInfo, format);
-        const result = text != null ? remembered?.state === 'VERIFIED' ? remembered
-            : acceptedProof && acceptedSample === text ? acceptedProof : checkedSubdlText(text, format)
-            : { state: download?.kind === 'invalid' || extraction?.kind === 'invalid' ? 'INVALID' : 'TEMP_FAILED',
-                stage: download?.kind === 'ok' ? 'extraction' : 'download',
-                reason: (download?.kind === 'ok' ? extraction?.reason : download?.reason) || 'no_loader_result' };
-        if (!subdlChecks.has(key) && subdlChecks.size >= MAX_RAW_CACHE) subdlChecks.delete(subdlChecks.keys().next().value);
-        subdlChecks.set(key, { time: Date.now(), result: { ...result, origin } });
-        if (result.state === 'VERIFIED' && !raw) {
-            setRawCache(key, text);
-            if (result.format !== format) {
-                setRawCache(subdlKeyOf(url, epInfo, result.format), text);
-                subdlChecks.set(subdlKeyOf(url, epInfo, result.format), { time: Date.now(), result: { ...result, origin } });
-            }
-        }
-        return { ...result, origin, download, extraction, text: result.state === 'VERIFIED' ? text : null };
-    })().finally(() => subdlInflight.delete(key));
-    subdlInflight.set(key, work);
-    return work;
-}
-// Keep each physical record independently parseable rather than relying on
-// Render accepting an arbitrarily long summary. No raw URL or upstream text.
-function logSubdlChunks(label, header, rows) {
-    if (!SUBDL_VERIFICATION_DIAG || !Array.isArray(rows) || !rows.length) return;
-    let chunk = [], offset = 0;
-    const emit = () => {
-        console.log(label + ' ' + JSON.stringify({ ...header, offset, total: rows.length, rows: chunk }));
-        offset += chunk.length;
-        chunk = [];
-    };
-    for (let row of rows) {
-        const candidate = JSON.stringify({ ...header, offset, total: rows.length, rows: [...chunk, row] });
-        if (chunk.length && Buffer.byteLength(candidate) > 1750) emit();
-        if (Buffer.byteLength(JSON.stringify({ ...header, offset, total: rows.length, rows: [row] })) > 1750)
-            row = { rowId: row.rowId, disposition: row.disposition, diagnostic: 'detail_exceeded_line_budget' };
-        chunk.push(row);
-    }
-    if (chunk.length) emit();
-}
-function subdlFileRef(url) {
-    try {
-        const parsed = new URL(url);
-        return {
-            fileRef: crypto.createHash('sha256').update(parsed.origin + parsed.pathname).digest('hex').slice(0, 16),
-            archive: parsed.pathname.match(/(?:^|\/)(\d{1,16}(?:-\d{1,16})?)(?=\.zip$|\/download$|$)/i)?.[1]
-        };
-    } catch { return {}; }
-}
-function logSubdlAlternative({ targetId, trackNum, kind, originalUrl, originalSite, item, step, reason, selected, failure }) {
-    if (!SUBDL_VERIFICATION_DIAG || !(originalSite === 'subdl' || isSubdl(originalUrl) || isSubdl(item))) return;
-    const header = { targetId, track: trackNum, format: kind, ...subdlFileRef(item?.url),
-        route: item?._subdlRoute || item?._route || null, site: item?._site || item?._source || null, step, reason, selected: !!selected };
-    console.log('[SubDL verification alternative] ' + JSON.stringify(header));
-    logSubdlChunks('[SubDL verification download attempts]', header, failure?.download?.attempts);
-    logSubdlChunks('[SubDL verification archive checks]', header, failure?.extraction?.memberChecks);
-}
-function logSubdlReplacement({ targetId, trackNum, kind, url, source, failure, alternative, rawObservation }) {
-    if (!SUBDL_VERIFICATION_DIAG || !(source?.site === 'subdl' || isSubdl(url))) return;
-    const { fileRef, archive } = subdlFileRef(url);
-    const safeFile = failure?.extraction?.member || failure?.extraction?.fileName;
-    const route = source?.subdlRoute || (String(url).includes('strem.top') ? 'strem.top' : null);
-    const event = {
-        targetId, track: trackNum, format: kind, fileRef, archive: /^\d{1,16}(?:-\d{1,16})?$/.test(source?.sourceId || '') ? source.sourceId : archive || null, route,
-        stage: failure?.stage || 'correction', reason: failure?.reason || 'not_proven_source_failure',
-        origin: failure?.origin, previousOrigin: failure?.previousOrigin, status: failure?.download?.status, bytes: failure?.download?.bytes,
-        file: safeFile, type: failure?.download?.contentType, rawObservation, alternative: alternative?.site || null
-    };
-    console.log('[SubDL verification replacement] ' + JSON.stringify(event));
-    logSubdlChunks('[SubDL verification download attempts]', { targetId, track: trackNum, fileRef, route }, failure?.download?.attempts);
-    logSubdlChunks('[SubDL verification archive checks]', { targetId, track: trackNum, fileRef, route }, failure?.extraction?.memberChecks);
-}
-
-async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, audit) {
+async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS) {
     let timer;
-    if (isSubdl(s)) {
-        const check = verifySubdlOriginal(s.url, subsourceKey, s._epOverride || epInfo, s.format).then(result => {
-            const actual = result.format;
-            const decision = result.state === 'VERIFIED' && actual !== s.format
-                ? { ...result, reason: 'format_corrected' } : result;
-            const metaSdh = isHearingImpairedMeta(s);
-            const finalSdh = metaSdh || result.isSdhContent;
-            const item = result.state !== 'VERIFIED' ? null : { ...s, format: actual, _subdlVerified: actual, _sig: result.sig,
-                _punct: result.punct, _sdhMeta: metaSdh, _verified: true, _isSdh: finalSdh, hearingImpaired: finalSdh, _badSpelling: result.badSpelling };
-            audit?.finish(s, decision, item);
-            return item;
-        }).catch(() => {
-            audit?.finish(s, { state: 'TEMP_FAILED', stage: 'verification', reason: 'verification_exception' }, null);
-            return null;
-        });
-        audit?.start?.(s, check);
-        try {
-            return await Promise.race([check, new Promise(resolve => {
-                timer = setTimeout(() => { audit?.timeout?.(s); resolve(null); }, verifyTimeoutMs);
-            })]);
-        } finally { clearTimeout(timer); }
-    }
     try {
         const { extractCuesUniversal } = require('../ai/ai').shared;
         const effectiveEpInfo = s._epOverride || resolveEpInfoForUrl(s.url, epInfo);
@@ -920,15 +669,7 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
     }
 }
 
-async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, format = '', isSubdlSource) {
-    if (isSubdlSource ?? (!!format && isSubdl(targetUrl))) {
-        const result = await verifySubdlOriginal(targetUrl, subsourceKey, epInfo, format);
-        if (result.state === 'VERIFIED' && (!format || result.format === format)) return result.text;
-        throw Object.assign(new Error('SubDL: ' + (result.state === 'VERIFIED' ? 'format_mismatch' : result.reason)), {
-            subdlFailure: result.state === 'VERIFIED' ? { ...result, reason: 'format_mismatch' } : result,
-            ...(result.download?.status ? { response: { status: result.download.status } } : {})
-        });
-    }
+async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null) {
     const effectiveEpInfo = resolveEpInfoForUrl(targetUrl, epInfo);
     const primaryKey = makeRawKey(targetUrl, epInfo);
     const effectiveKey = makeRawKey(targetUrl, effectiveEpInfo);
@@ -943,7 +684,7 @@ async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, fo
     return text;
 }
 
-function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS, audit) {
+function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS) {
     const verified = [];
     let done = false, timer, resolveWindow;
     const windowPromise = new Promise(r => { resolveWindow = r; });
@@ -964,30 +705,18 @@ function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perIte
         while (idx < candidates.length) {
             const item = candidates[idx++];
             if (!item) continue;
-            if (audit?.stremReserve?.has(item)) {
-                // Earlier candidates already reached their worker position. Do not
-                // wait on them here or let the reserve increase the shared budget.
-                const unique = new Set(verified.filter(x => x.format === 'srt' && !stremSubdl(x) &&
-                    !x._isSdh && !x._badSpelling && ['subdl', 'subsource'].includes(x._site)).map(x => x._sig));
-                if (unique.size >= READY_SRT_PER_SITE) {
-                    audit.finish(item, { state: 'PENDING', stage: 'selection', reason: 'higher_priority_tracks_sufficient' }, null);
-                    continue;
-                }
-            }
             try {
-                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs, isSubdl(item) ? audit : null);
-                if (res && !isSubdl(item)) verified.push(res);
+                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs);
+                if (res) verified.push(res);
             } catch {
             }
         }
     });
-    if (audit) audit.verified = verified;
-    const workersDone = Promise.all(workers).then(finish);
-    const allPromise = audit ? workersDone.then(() => Promise.all(audit.inflight)) : workersDone;
+    const allPromise = Promise.all(workers).then(finish);
     return { verified, windowPromise, allPromise };
 }
 
-function lightweightPreFilter(list, siteKey, pins = [], audit) {
+function lightweightPreFilter(list, siteKey, pins = []) {
     const assList = [];
     const srtList = [];
     const seenUrls = new Set();
@@ -1002,42 +731,35 @@ function lightweightPreFilter(list, siteKey, pins = [], audit) {
     for (const raw of ordered) {
         if (!raw || !raw.url) continue;
         const urlStr = String(raw.url);
-        if (rarFileRe.test(urlStr)) { audit?.discard(raw, 'unsupported_rar'); continue; }
+        if (rarFileRe.test(urlStr)) continue;
         const isHi = isHearingImpairedMeta(raw);
         const item = {
             ...raw,
             hearingImpaired: isHi,
             _isSdh: isHi,
             _source: raw._source || siteKey,
-            _site: siteKey,
-            ...(siteKey === 'subdl' && ['official', 'official-range', 'strem.top'].includes(raw._route)
-                ? { _subdlRoute: raw._route === 'official-range' ? 'official' : raw._route } : {})
+            _site: siteKey
         };
-        audit?.map(raw, item);
         const isAss = item.format === 'ass' || assFormatRe.test(item.subFormat || '') || assFileRe.test(item.fileName || item.title || urlStr);
         if (isAss) {
-            item.format = 'ass';
-            assList.push(item);
+            assList.push({ ...item, format: 'ass' });
             continue;
         }
         const cleanU = cleanPath(urlStr);
-        if (seenUrls.has(cleanU)) { audit?.discard(item, 'duplicate_url'); continue; }
+        if (seenUrls.has(cleanU)) continue;
         if (item._osFileId) {
-            if (seenFileIds.has(item._osFileId)) { audit?.discard(item, 'duplicate_provider_id'); continue; }
+            if (seenFileIds.has(item._osFileId)) continue;
             seenFileIds.add(item._osFileId);
         }
         seenUrls.add(cleanU);
         const nameKey = normalizeNameSig(item.fileName || item.title || '');
         if (nameKey && nameKey.length > 6 && seenNames.has(nameKey) && srtList.length >= MAX_SRT_PER_SITE
             && !pins.some(pin => pin.kind === 'srt' && srcpins.matches(pin, item))) {
-            audit?.discard(item, 'duplicate_release_after_site_cap');
             continue;
         }
         if (nameKey) seenNames.add(nameKey);
         const uniqueSig = item._sig || item._osFileId || cleanU;
-        item.format = 'srt';
-        item._sig = uniqueSig;
-        srtList.push(item);
+        srtList.push({ ...item, format: 'srt', _sig: uniqueSig });
     }
     return {
         assList: sortByConsistentTemplate(assList),
@@ -1045,8 +767,7 @@ function lightweightPreFilter(list, siteKey, pins = [], audit) {
     };
 }
 
-function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false, selectionAudit }) {
-    const mark = (item, stage, reason) => selectionAudit?.select(item, stage, reason);
+function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false }) {
     const verifiedUrls = new Set();
     for (const v of verifiedZipItems) {
         if (v && v.url) verifiedUrls.add(cleanPath(v.url));
@@ -1067,9 +788,9 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const pinnedCandidates = (kind, requests) => {
         if (!priorityPins || !requests.length) return [];
         const lists = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
-        const verified = verifiedZipItems.filter(x => x && !x._bad && x.format === kind && subdlAllowed(x));
+        const verified = verifiedZipItems.filter(x => x && !x._bad && x.format === kind);
         const remaining = lists.flatMap(pre => pre[kind + 'List'])
-            .filter(x => x && !x._bad && !verifiedUrls.has(cleanPath(x.url)) && !isSubdl(x));
+            .filter(x => x && !x._bad && !verifiedUrls.has(cleanPath(x.url)));
         return requests.map(pin => verified.find(x => srcpins.matches(pin, x)) ||
             remaining.find(x => srcpins.matches(pin, x))).filter(Boolean);
     };
@@ -1085,19 +806,14 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const unverifiedOut = [];
         const seenUrls = new Set();
         const siteVerifiedAss = sortByConsistentTemplate(
-            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'ass' && !v._bad && subdlAllowed(v))
+            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'ass' && !v._bad)
         );
 
         const preferredCopies = preferMeasuredMarks(siteVerifiedAss, item => item._sig &&
             JSON.stringify([item._sig, !!item._isSdh, !!item._badSpelling]));
-        if (selectionAudit && siteKey === 'subdl') {
-            const kept = new Set(preferredCopies);
-            for (const item of siteVerifiedAss) if (!kept.has(item)) mark(item, 'ass_site', 'duplicate_content');
-        }
         for (const v of preferredCopies) {
             const u = cleanPath(v.url);
-            if (seenUrls.has(u)) { mark(v, 'ass_site', 'duplicate_url_after_verification'); continue; }
-            mark(v, 'ass_site', 'selected');
+            if (seenUrls.has(u)) continue;
             seenUrls.add(u);
             if (v._sig) globalAssCount++;
             verifiedOut.push(v);
@@ -1105,7 +821,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
 
         const sortedPreAss = sortByConsistentTemplate(preAssList);
         for (const a of sortedPreAss) {
-            if (a._bad || isSubdl(a)) continue;
+            if (a._bad) continue;
             const u = cleanPath(a.url);
             if (seenUrls.has(u) || verifiedUrls.has(u)) continue;
             if (strictDedupe && globalAssCount >= CORRECTOR_MAX && !assSlotSites.has(siteKey)) continue;
@@ -1126,7 +842,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const srtGroupKey = item => srtSlots.length ? item._site + '|' + item._sig : item._sig;
     for (const siteKey of ['subdl', 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
         const arr = sortByConsistentTemplate(
-            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad && subdlAllowed(v))
+            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad)
         );
         for (const v of arr) {
             if (!v._sig) continue;
@@ -1144,30 +860,17 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const seenOsIds = new Set();
 
         const siteVerifiedSrt = sortByConsistentTemplate(
-            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad && subdlAllowed(v))
+            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad)
         );
 
         for (const v0 of siteVerifiedSrt) {
-            if (verifiedOut.length >= MAX_SRT_PER_SITE) {
-                if (!selectionAudit) break;
-                mark(v0, 'srt_site', 'site_verified_cap');
-                continue;
-            }
+            if (verifiedOut.length >= MAX_SRT_PER_SITE) break;
             const v = (v0._sig && bestBySig.get(srtGroupKey(v0))) || v0;
-            if (v0 !== v) mark(v0, 'srt_site', 'duplicate_content');
             const uKey = cleanPath(v.url);
             const sKey = v._sig || uKey;
             const osId = v._osFileId || '';
-            if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || (osId && seenOsIds.has(osId))) {
-                if (v0 === v && !verifiedOut.includes(v))
-                    mark(v, 'srt_site', seenSigs.has(sKey) ? 'duplicate_content' : 'duplicate_url_or_id');
-                continue;
-            }
-            if (!srtSlots.length && v._sig && globalSeenSrtSigs.has(v._sig)) {
-                mark(v, 'srt_site', 'duplicate_content_across_sites');
-                continue;
-            }
-            mark(v, 'srt_site', 'selected');
+            if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || (osId && seenOsIds.has(osId))) continue;
+            if (!srtSlots.length && v._sig && globalSeenSrtSigs.has(v._sig)) continue;
             seenCleanUrls.add(uKey);
             seenSigs.add(sKey);
             if (!srtSlots.length && v._sig) globalSeenSrtSigs.add(v._sig);
@@ -1178,7 +881,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const sortedPreSrt = sortByConsistentTemplate(preSrtList);
         for (const p of sortedPreSrt) {
             if (verifiedOut.length + unverifiedOut.length >= MAX_SRT_PER_SITE) break;
-            if (p._bad || isSubdl(p)) continue;
+            if (p._bad) continue;
             const uKey = cleanPath(p.url);
             if (verifiedUrls.has(uKey)) continue;
             const sKey = p._sig || uKey;
@@ -1226,10 +929,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const legacySrt = collectSiteSrt('os_legacy', legacyPre.srtList);
     const oscomSrt = collectSiteSrt('oscom', oscomPre.srtList);
     const wyzieSrt = collectSiteSrt('wyzie', wyziePre.srtList || []);
-    const readyCap = l => {
-        if (selectionAudit) l.forEach((item, i) => mark(item, 'raw_srt', i < READY_SRT_PER_SITE ? 'selected' : 'site_display_cap'));
-        return l.slice(0, READY_SRT_PER_SITE);
-    };
+    const readyCap = l => l.slice(0, READY_SRT_PER_SITE);
     let readySrt = [...readyCap(subdlSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
     if (srtSlots.length) {
         const rank = site => {
@@ -1239,7 +939,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const seen = new Set();
         readySrt = readySrt.sort((a, b) => rank(a._site) - rank(b._site)).filter(item => {
             const sig = srtSignature(item);
-            if (seen.has(sig)) { mark(item, 'raw_srt', 'duplicate_content_across_sites'); return false; }
+            if (seen.has(sig)) return false;
             seen.add(sig);
             return true;
         });
@@ -1255,7 +955,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             for (const allowBad of [false, true]) {
                 for (const pass of [true, false]) {
                     for (const c of pool) {
-                        if (correctorSrt.length >= poolLimit && !selectionAudit) break;
+                        if (correctorSrt.length >= poolLimit) break;
                         const isSdh = isHearingImpairedMeta(c);
                         if (isSdh !== allowSdh) continue;
                         const isBad = !!c._badSpelling;
@@ -1265,17 +965,9 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
                         const sig = scope + (c._sig || u);
                         const nameSig = normalizeNameSig(c.fileName || c.title || '');
                         const nameKey = scope + nameSig;
-                        if (!!c._verified !== pass) continue;
-                        if (c._bad || seenCorr.has(u) || seenCorrSigs.has(sig)) {
-                            mark(c, 'ara_pool', c._bad ? 'invalid' : 'duplicate_content_or_url');
-                            continue;
-                        }
+                        if (c._bad || seenCorr.has(u) || seenCorrSigs.has(sig)) continue;
                         if (!c._verified && nameSig && nameSig.length > 8 && seenCorrNames.has(nameKey)) continue;
-                        if (correctorSrt.length >= poolLimit) {
-                            mark(c, 'ara_pool', 'higher_ranked_candidates_filled_slots');
-                            continue;
-                        }
-                        mark(c, 'ara_pool', 'selected');
+                        if (!!c._verified !== pass) continue;
                         seenCorr.add(u);
                         seenCorrSigs.add(sig);
                         if (nameSig && nameSig.length > 8) seenCorrNames.add(nameKey);
@@ -1295,8 +987,6 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
                 pinnedCandidates('srt', [pin])[0]).filter(Boolean);
             const reserved = new Set(pinned.map(srtSignature));
             // Keep copies from different sites until the configured slots choose a representative.
-            if (selectionAudit) for (const item of picked)
-                if (!pinned.includes(item) && reserved.has(srtSignature(item))) mark(item, 'ara_slots', 'matching_copy_reserved_by_pin');
             picked = applySiteSlots(picked.filter(item => !reserved.has(srtSignature(item))), srtSlots, 'SRT', srtSignature);
             const seen = new Set();
             picked = [...pinned, ...picked].filter(item => {
@@ -1312,8 +1002,6 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             pinMissing.push(...res.missing);
             if (!quietPins) logPinResult('SRT', res, quietMissing);
         }
-        if (selectionAudit) for (const [i, item] of picked.entries()) mark(item, 'ara_slots',
-            i < CORRECTOR_MAX ? 'selected' : 'slot_cap_after_pins_and_site_order');
         picked = picked.slice(0, CORRECTOR_MAX);
         correctorSrt.length = 0;
         correctorSrt.push(...picked);
@@ -1342,163 +1030,13 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     };
 }
 
-// Lifecycle remains active without the optional observation layer below.
-function makeSubdlVerification(observer) {
-    const scheduled = new Set();
-    let temporary = false;
-    return {
-        observer, verified: [], inflight: [],
-        plan(items, candidates) {
-            for (const item of items) if (candidates.has(item)) scheduled.add(item);
-            observer?.plan(items, candidates);
-        },
-        start(item, promise) { this.inflight.push(promise); observer?.start(item); },
-        timeout(item) { observer?.timeout(item); },
-        finish(item, outcome, verified) {
-            scheduled.delete(item);
-            if (outcome.state === 'TEMP_FAILED') temporary = true;
-            if (verified) this.verified.push(verified);
-            observer?.finish(item, outcome, verified);
-        },
-        pending: () => scheduled.size > 0,
-        temporary: () => temporary
-    };
-}
-function makeSubdlAudit(target, mode) {
-    const ledger = [], mapped = new WeakMap(), records = new Map(), selection = new Map();
-    let activeSearch, snapshotSeq = 0;
-    const scope = ++subdlSearchId;
-    const audit = {
-        begin() {
-            const lookup = { report: null, records: new Map() };
-            ledger.push(lookup);
-            activeSearch = lookup;
-            return report => { lookup.report = report; if (lookup.late) audit.log(null, 'search_completed_after_deadline'); };
-        },
-        bind(raw) {
-            if (activeSearch?.report) {
-                for (const item of raw) if (item._subdlSearch) {
-                    const id = { ...item._subdlSearch, search: activeSearch };
-                    mapped.set(item, id);
-                    activeSearch.records.set(id.rowId, id);
-                }
-            } else if (activeSearch) activeSearch.late = true;
-        },
-        map(raw, item) {
-            const id = mapped.get(raw);
-            if (id) {
-                mapped.set(item, id);
-            }
-        },
-        discard(item, why) {
-            const id = mapped.get(item);
-            if (id) records.set(id, { state: why.startsWith('duplicate') ? 'DUPLICATE' : 'INVALID', reason: why, prefiltered: true });
-        },
-        plan(items, candidates) {
-            for (const item of items) {
-                const id = mapped.get(item);
-                if (id) records.set(id, { state: 'PENDING', reason: candidates.has(item) ? 'worker_queue' : 'verification_limit',
-                    candidate: candidates.has(item) });
-            }
-        },
-        start(item) {
-            const rec = records.get(mapped.get(item));
-            if (rec) Object.assign(rec, { started: true, reason: 'in_flight' });
-        },
-        timeout(item) {
-            const rec = records.get(mapped.get(item));
-            if (rec && !rec.completed) rec.reason = 'verification_deadline_in_flight';
-        },
-        finish(item, result, verified) {
-            const id = mapped.get(item), rec = records.get(id);
-            if (rec) Object.assign(rec, { state: result.state, reason: result.reason, completed: !!rec.started,
-                stage: result.stage, origin: result.origin, actualFormat: result.format,
-                status: result.download?.status, bytes: result.download?.bytes, type: result.download?.contentType,
-                member: result.extraction?.member, memberCount: result.extraction?.memberCount, sig: result.sig, verifiedItem: verified,
-                attempts: result.download?.attempts, memberChecks: result.extraction?.memberChecks });
-        },
-        select(item, stage, reason) {
-            if (!isSubdl(item)) return;
-            const token = item.url + '\0' + item.format;
-            if (!selection.has(token)) selection.set(token, {});
-            selection.get(token)[stage] = reason;
-        },
-        freeze() {
-            return { ledger: ledger.map(lookup => ({ ...lookup, records: new Map(lookup.records) })),
-                records: new Map([...records].map(([id, rec]) => [id, { ...rec }])),
-                selection: new Map([...selection].map(([id, rules]) => [id, { ...rules }])) };
-        },
-        log(value, phase, snapshot) {
-            if (!SUBDL_VERIFICATION_DIAG) return;
-            const current = snapshot || { ledger, records, selection };
-            const snapshotId = ++snapshotSeq;
-            const routes = current.ledger.map(x => x.report?.routes || null);
-            const groups = {};
-            for (let i = 0; i < current.ledger.length; i++) {
-                const search = current.ledger[i];
-                for (const row of search.report?.rows || []) {
-                    const id = search.records.get(row.rowId);
-                    const rec = current.records.get(id);
-                    const { sig, verifiedItem, attempts, memberChecks, ...fields } = rec ||
-                        (search.late && row.status === 'selected' ? { state: 'PENDING', reason: 'source_deadline', candidate: false } : {});
-                    const outputs = verifiedItem && value ? ['ass', 'srt', 'correctorSrt', 'correctorAss']
-                        .filter(k => value[k]?.some(x => x && x.url === verifiedItem.url)) : [];
-                    const same = sig && verifiedItem && value && ['ass', 'srt', 'correctorSrt', 'correctorAss'].some(k => value[k]?.some(x =>
-                        x && x.url !== verifiedItem.url && x._verified && x.format === verifiedItem.format && x._sig === sig));
-                    const rules = verifiedItem ? { ...current.selection.get(verifiedItem.url + '\0' + verifiedItem.format) } : null;
-                    if (rules && current.pool && phase.startsWith('delivered_')) {
-                        if (verifiedItem.format === 'ass' && current.pool.ass.some(x => x.url === verifiedItem.url)) {
-                            if (!outputs.includes('ass')) rules.delivered_raw_ass = 'ass_display_cap';
-                            if (!outputs.includes('correctorAss')) rules.delivered_ara_ass = 'ass_slot_cap_or_numbered_pin';
-                        }
-                        if (verifiedItem.format === 'srt' && current.pool.correctorSrt.some(x => x.url === verifiedItem.url) && !outputs.includes('correctorSrt'))
-                            rules.delivered_ara_srt = 'existing_numbered_slots_preferred';
-                    }
-                    const excludedBy = rules && Object.values(rules).reverse().find(x => x !== 'selected');
-                    const verified = fields.state === 'VERIFIED';
-                    const disposition = outputs.length ? 'selected' : verified
-                        ? value ? same ? 'duplicate_content' : excludedBy || (phase.startsWith('delivered_') ? 'not_in_delivered_slots' : 'verified_not_in_pool') : 'verified_not_listed'
-                        : fields.reason || row.reason || (search.late ? 'source_deadline' : 'filtered_before_verification');
-                    const key = row.route + '/' + (row.declaredFormat || row.format || 'unknown');
-                    const group = groups[key] ||= { rows: [], counts: Object.fromEntries([
-                        'received', 'duplicatesInitial', 'candidates', 'notCheckedLimit', 'started', 'completed',
-                        'verified', 'duplicateContent', 'invalid', 'temporary', 'pending', 'selected', 'fromCache', 'sharedInFlight', 'newDownload'
-                    ].map(key => [key, 0])) };
-                    const c = group.counts;
-                    for (const entry of ['received', ...[
-                        ['duplicatesInitial', (fields.prefiltered || !rec) && disposition.startsWith('duplicate_')],
-                        ['candidates', fields.candidate], ['notCheckedLimit', disposition === 'verification_limit'],
-                        ['started', fields.started], ['completed', fields.completed], ['verified', verified],
-                        ['duplicateContent', disposition.startsWith('duplicate_content')], ['invalid', fields.state === 'INVALID'],
-                        ['temporary', fields.state === 'TEMP_FAILED'], ['pending', fields.state === 'PENDING'],
-                        ['selected', outputs.length], ['fromCache', fields.origin === 'raw-cache' || fields.origin === 'download-cache'],
-                        ['sharedInFlight', fields.origin === 'in-flight-shared'], ['newDownload', fields.origin === 'download' && fields.reason !== 'invalid_url']
-                    ].filter(x => x[1]).map(x => x[0])]) c[entry] = (c[entry] || 0) + 1;
-                    group.rows.push({ lookup: i + 1, ...row, ...fields, disposition, outputs, selection: rules || undefined });
-                    const detailKeys = { scope, snapshot: snapshotId, target, mode, phase, lookup: i + 1, rowId: row.rowId, route: row.route, origin: fields.origin };
-                    logSubdlChunks('[SubDL verification download attempts]', detailKeys, attempts);
-                    logSubdlChunks('[SubDL verification archive checks]', detailKeys, memberChecks);
-                }
-            }
-            // Counts and rows are separate structured lines; each row key is unique within a snapshot.
-            console.log('[SubDL verification summary] ' + JSON.stringify({ scope, snapshot: snapshotId, target, mode, phase, routes,
-                counts: Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, v.counts])) }));
-            for (const [i, search] of current.ledger.entries())
-                logSubdlChunks('[SubDL verification search attempts]', { scope, snapshot: snapshotId, target, mode, phase, lookup: i + 1 }, search.report?.attempts);
-            for (const [group, data] of Object.entries(groups))
-                logSubdlChunks('[SubDL verification rows]', { scope, snapshot: snapshotId, target, mode, phase, group }, data.rows);
-        }
-    };
-    return audit;
-}
-async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, pins = [], subdlAudit }) {
+async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, pins = [] }) {
     const timeouts = isPrefetch ? BG_SOURCE_TIMEOUTS : SOURCE_TIMEOUTS;
     const sourceDefs = [
         { key: 'os_legacy', name: 'opensubtitles.org', run: () => fetchOsLegacyArabic(imdbId, season, episode, isPrefetch) },
         { key: 'os_mirror', name: 'opensubtitles', run: () => fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch) },
         { key: 'subdl', name: 'SubDL', run: () => getSubDL({ imdbId, season, episode, apiKey: subdlKey, languages: ['AR'], includePacks: true,
-            keepPack: pins.length ? item => pins.some(pin => srcpins.matches(pin, item)) : undefined,
-            onSubdlSearch: subdlAudit }) },
+            keepPack: pins.length ? item => pins.some(pin => srcpins.matches(pin, item)) : undefined }) },
         { key: 'subsource', name: 'Subsource', run: () => getSubSource({ imdbId, season, episode, apiKey: subsourceKey, language: 'arabic' }) },
         { key: 'oscom', name: 'opensubtitles.com', run: () => getOsCom({ imdbId, season, episode }) },
         { key: 'wyzie', name: 'Wyzie', run: () => getWyzieAss({ imdbId, season, episode, type, isPrefetch }) }
@@ -1545,29 +1083,14 @@ function logPinDiag(missing, preLists) {
     }
 }
 
-async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false, lookupMode }) {
+async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false }) {
     const cacheKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins });
-    const target = [imdbId, season, episode].filter(x => x != null).join(':');
-    const mode = preview ? 'preview' : lookupMode || (isPrefetch ? 'background' : 'foreground');
     const hit = resultCache.get(cacheKey);
 
     if (!preview && !noCache && hit && Date.now() - hit.time < RESULT_TTL) {
-        if (hit.isComplete || !isPrefetch && (!hit.value.subdlPending || Date.now() - hit.time < DL_PENDING_GRACE_MS)) {
-            if (SUBDL_VERIFICATION_DIAG && subdlKey) console.log('[SubDL verification summary] ' + JSON.stringify({
-                target, mode, phase: 'result_cache', selected: [...new Set([...hit.value.ass, ...hit.value.srt, ...hit.value.correctorSrt].filter(isSubdl))]
-                    .map(x => ({ format: x.format, route: x._subdlRoute || null, archive: /^\d{1,16}(?:-\d{1,16})?$/.test(srcpins.packOf(x.url)) ? srcpins.packOf(x.url) : null }))
-            }));
-            return hit.value;
-        }
+        if (!isPrefetch || hit.isComplete) return hit.value;
     }
 
-    const generation = !preview && subdlKey ? {} : null;
-    if (generation) {
-        if (subdlSearchGenerations.size >= MAX_RESULT_CACHE && !subdlSearchGenerations.has(cacheKey))
-            subdlSearchGenerations.delete(subdlSearchGenerations.keys().next().value);
-        subdlSearchGenerations.set(cacheKey, generation);
-    }
-    const stillCurrent = () => !generation || subdlSearchGenerations.get(cacheKey) === generation;
     let seriesPins = [];
     if (!preview && (type === 'series' || (season != null && episode != null))) {
         try { seriesPins = await srcpins.forSeries(imdbId); } catch (_) {}
@@ -1575,13 +1098,9 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     if (priorityPins) seriesPins = srcpins.firstSlots(seriesPins);
     const pins = priorityPins ? seriesPins : [];
 
-    const audit = SUBDL_VERIFICATION_DIAG && subdlKey ? makeSubdlAudit(target, mode) : null;
-    const verification = makeSubdlVerification(audit);
     let { osLegacyList, osMirrorList, subdlRawList, subsourceRawList, oscomRawList, wyzieRawList, timedOut } = await fetchAllSourcesOnce({
-        imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch, pins,
-        subdlAudit: audit?.begin()
+        imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch, pins
     });
-    audit?.bind(subdlRawList);
 
     let absUsedEp = null;
     const totalInitial = osLegacyList.length + osMirrorList.length + subdlRawList.length + subsourceRawList.length;
@@ -1592,16 +1111,12 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
             const absOverride = { season: '1', episode: String(absEp) };
             absUsedEp = absEp;
             const absRes = await fetchAllSourcesOnce({
-                imdbId, season: 1, episode: absEp, type, subdlKey, subsourceKey, isPrefetch, pins,
-                subdlAudit: audit?.begin()
+                imdbId, season: 1, episode: absEp, type, subdlKey, subsourceKey, isPrefetch, pins
             });
-            audit?.bind(absRes.subdlRawList);
             if (absRes.timedOut) timedOut = true;
             const tagAbs = list => list.map(item => {
-                if (item && item.url) rememberUrlEpOverride(item.url, absOverride, isSubdl(item) ? { season, episode } : null);
-                const tagged = { ...item, _epOverride: absOverride };
-                audit?.map(item, tagged);
-                return tagged;
+                if (item && item.url) rememberUrlEpOverride(item.url, absOverride);
+                return { ...item, _epOverride: absOverride };
             });
             osLegacyList = [...osLegacyList, ...tagAbs(absRes.osLegacyList)];
             osMirrorList = [...osMirrorList, ...tagAbs(absRes.osMirrorList)];
@@ -1614,7 +1129,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     const legacyPre = lightweightPreFilter(osLegacyList, 'os_legacy', pins);
     const osPre = lightweightPreFilter(osMirrorList, 'opensubtitles', pins);
-    const subdlPre = lightweightPreFilter(subdlRawList, 'subdl', pins, audit);
+    const subdlPre = lightweightPreFilter(subdlRawList, 'subdl', pins);
     const subsourcePre = lightweightPreFilter(subsourceRawList, 'subsource', pins);
     const oscomPre = lightweightPreFilter(oscomRawList, 'oscom', pins);
     const wyziePre = lightweightPreFilter(wyzieRawList, 'wyzie', pins);
@@ -1628,14 +1143,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     const maxPerSite = isPrefetch ? BG_MAX_ZIPS_PER_SITE : 20;
     const zipCandidates = [];
-    const subdlPrimary = [...subdlPre.assList, ...subdlPre.srtList.filter(x => !stremSubdl(x))];
-    const subdlZips = subdlPrimary.slice(0, maxPerSite);
-    // strem.top SRT used to bypass verification. Use only spare positions in the
-    // existing SubDL budget; at most the existing ready per-site quota.
-    const stremFallback = subdlPre.srtList.filter(stremSubdl);
-    if (subdlPre.srtList.length && subdlPrimary.length < maxPerSite) {
-        subdlZips.push(...stremFallback.slice(0, Math.min(READY_SRT_PER_SITE, maxPerSite - subdlZips.length)));
-    }
+    const subdlZips = [...subdlPre.assList, ...subdlPre.srtList.filter(x => !String(x.url).includes('strem.top'))].slice(0, maxPerSite);
     const subsourceZips = [...subsourcePre.assList, ...subsourcePre.srtList].slice(0, maxPerSite);
     const osZips = [...osPre.assList, ...osPre.srtList].slice(0, maxPerSite);
     const legacyZips = VERIFY_LEGACY ? [...legacyPre.assList, ...legacyPre.srtList].slice(0, maxPerSite) : [];
@@ -1660,9 +1168,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
     const windowMs = isPrefetch ? BG_VERIFY_WINDOW_MS : FAST_VERIFY_WINDOW_MS;
     const itemTimeoutMs = isPrefetch ? BG_VERIFY_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
 
-    verification.stremReserve = new Set(subdlZips.filter(x => stremFallback.includes(x) && !priorityCandidates.includes(x)));
-    verification.plan([...subdlPre.assList, ...subdlPre.srtList], new Set(candidates));
-    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, verification);
+    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
     await job.windowPromise;
 
     const snapshot = preview
@@ -1674,22 +1180,9 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         strictDedupe: isPrefetch,
         pins: seriesPins,
         priorityPins,
-        quietMissing: retryPending, selectionAudit: audit
+        quietMissing: retryPending
     });
-    if (verification.pending() || verification.temporary()) value.subdlPending = true;
-    const deferredWithinBackground = !isPrefetch && (subdlPrimary.length > maxPerSite ||
-        subdlPrimary.length >= maxPerSite && subdlPrimary.length < BG_MAX_ZIPS_PER_SITE && stremFallback.length > 0);
-    const deferForBackground = v => deferredWithinBackground && (
-        subdlPre.srtList.length > 0 && v.srt.filter(isSubdl).length < READY_SRT_PER_SITE ||
-        subdlPre.assList.length > 0 && v.ass.filter(isSubdl).length < CORRECTOR_MAX);
-    if (generation) subdlResultGeneration.set(value, generation);
-    if (deferForBackground(value)) value.subdlPending = true;
-    if (timedOut || value.subdlPending) value.partial = true;
-    if (audit) {
-        audit.log(value, 'list_snapshot');
-        const captured = { ...audit.freeze(), pool: value };
-        subdlDeliveryAudits.set(value, { log: (final, phase) => audit.log(final, phase, captured) });
-    }
+    if (timedOut) value.partial = true;
     if (value.pinMissing && value.pinMissing.length) {
         try { logPinDiag(value.pinMissing, [legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre]); } catch (_) {}
     }
@@ -1708,35 +1201,27 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         console.log('[subsource] جلب ' + subsourceRawList.length + ' → بعد التصفية ' + (subsourcePre.assList.length + subsourcePre.srtList.length) + ' | جاهز (' + ssReady + ')' + (isPrefetch ? ' [تحميل مسبق]' : ''));
     } catch (_) {}
 
-    if (!preview && stillCurrent() && (value.ass.length > 0 || value.srt.length > 0)) {
-        setResultCache(cacheKey, value, isPrefetch && !value.partial);
+    if (!preview && (value.ass.length > 0 || value.srt.length > 0)) {
+        setResultCache(cacheKey, value, isPrefetch);
     }
 
-    if (candidates.some(isSubdl) || !preview && !isPrefetch) {
-        const startingEntry = resultCache.get(cacheKey);
+    if (!preview && !isPrefetch) {
         job.allPromise.then(() => {
-            if (job.verified.length <= snapshot.length && !verification.temporary() && !value.partial) return;
-            const updated = buildFinalArabicLists({
-                legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre,
-                verifiedZipItems: preview ? job.verified.map(item => ({ ...item, _sig: cleanPath(item.url) })) : job.verified,
-                strictDedupe: true, pins: seriesPins, priorityPins, quietPins: true, selectionAudit: audit
-            });
-            if (generation) subdlResultGeneration.set(updated, generation);
-            if (verification.temporary() || deferForBackground(updated)) updated.subdlPending = true;
-            if (timedOut || updated.subdlPending) updated.partial = true;
-            if (audit) {
-                audit.log(updated, 'verification_settled');
-                const captured = { ...audit.freeze(), pool: updated };
-                subdlDeliveryAudits.set(updated, { log: (final, phase) => audit.log(final, phase, captured) });
+            if (job.verified.length > snapshot.length) {
+                const updated = buildFinalArabicLists({
+                    legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre,
+                    verifiedZipItems: job.verified,
+                    strictDedupe: true,
+                    pins: seriesPins,
+                    priorityPins,
+                    quietPins: true
+                });
+                setResultCache(cacheKey, updated, true);
             }
-            // Do not overwrite a newer search's result. Saved numbered slots are
-            // independent of this pool and are never replaced by a late result.
-            if (!preview && !noCache && stillCurrent() && (job.verified.length > snapshot.length || value.subdlPending && !updated.subdlPending) && resultCache.get(cacheKey) === startingEntry)
-                setResultCache(cacheKey, updated, !updated.partial);
         }).catch(() => {});
     }
 
-    return (!stillCurrent() && resultCache.get(cacheKey)?.value) || value;
+    return value;
 }
 
 const PIN_RETRY_WAITS_MS = [10000, 20000];
@@ -1762,7 +1247,7 @@ function markRetryRecovered(before, v) {
 async function retryForPins(args, first, key, t0) {
     const tag = args.imdbId + ' ' + args.season + ':' + args.episode;
     const names = first.pinMissing.map(p => (p.kind === 'ass' ? 'ASS' : 'SRT') + ' تراك ' + p.track).join('، ');
-    let best = first, newest = first;
+    let best = first;
     let ok = false;
     for (let i = 0; i < PIN_RETRY_WAITS_MS.length && !ok; i++) {
         const last = i === PIN_RETRY_WAITS_MS.length - 1;
@@ -1772,7 +1257,6 @@ async function retryForPins(args, first, key, t0) {
         let v = null;
         try { v = await getArabicSubsForCorrectionOnce({ ...args, noCache: true, retryPending: !last }); } catch (e) { v = null; }
         if (!v) continue;
-        newest = v;
         markRetryRecovered(first.pinMissing, v);
         if (!v.pinMissing || !v.pinMissing.length) {
             best = v;
@@ -1788,9 +1272,7 @@ async function retryForPins(args, first, key, t0) {
         pinRetryDone.set(key, Date.now());
         console.log('[تثبيت ❌🔁] ' + tag + ': المثبّت ما رجع بعد ' + PIN_RETRY_WAITS_MS.length + ' محاولات ⟵ ترتيب الخانات العادي');
     }
-    const generation = subdlResultGeneration.get(newest);
-    if (readyCount(best) > 0 && (!generation || subdlSearchGenerations.get(key) === generation))
-        setResultCache(key, best, generation ? !best.partial : true);
+    if (readyCount(best) > 0) setResultCache(key, best, true);
     return best;
 }
 
