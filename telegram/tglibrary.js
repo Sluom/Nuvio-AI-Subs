@@ -371,6 +371,7 @@ const packs = (() => {
       }));
     }
     s.subsourceKey = keys.subsourceKey;
+    s.subdlKey = keys.subdlKey;
     s.packs = [...found.values()];
     s.selection = new Set();
     s.mixed = mixed;
@@ -487,7 +488,7 @@ const packs = (() => {
         const headers = { 'User-Agent': 'Mozilla/5.0' };
         if (p.site === 'subsource' && url.origin === 'https://api.subsource.net') headers['X-API-Key'] = s.subsourceKey;
         if (p.site === 'subdl') headers.Referer = 'https://subdl.com/';
-        const bytes = await shared.downloadSubtitleFile(url.href, headers, 60000, 64 * 1024 * 1024);
+        const bytes = await shared.downloadSubtitleFile(url.href, headers, 60000, 64 * 1024 * 1024, false, p.site === 'subdl' ? s.subdlKey : '');
         const matched = new Set();
         let entryIndex = 0;
         for (const entry of shared.subtitleZipEntries(bytes)) {

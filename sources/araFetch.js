@@ -247,11 +247,11 @@ function resolveEpInfoForUrl(url, defaultEpInfo) {
     return urlEpOverrideMap.get(cleanPath(url)) || defaultEpInfo;
 }
 
-async function loadSubText(url, subsourceKey, epInfo) {
+async function loadSubText(url, subsourceKey, epInfo, subdlKey) {
     const osComId = isOsComUrl(url);
     if (osComId) return downloadOsComText(osComId);
     const { fetchAndExtractSub } = require('../ai/ai').shared;
-    return fetchAndExtractSub(url, subsourceKey, epInfo);
+    return fetchAndExtractSub(url, subsourceKey, epInfo, '', false, subdlKey);
 }
 
 async function getAbsoluteEpisodeNumber(imdbId, season, episode) {
@@ -618,7 +618,7 @@ function detectAssContent(text, item) {
     return /^\s*Dialogue:/im.test(text) || /\[Events\]/i.test(text) || /\[Script Info\]/i.test(text);
 }
 
-async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS) {
+async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, subdlKey = '') {
     let timer, verificationDeadline = false;
     obs.rowEvent(s, 'verify', { reason: 'started' });
     try {
@@ -630,7 +630,7 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
         if (text) obs.io(s, 'raw_text_cache_hit', { bytes: Buffer.byteLength(text) });
         if (!text) {
             text = await Promise.race([
-                obs.run(s, () => loadSubText(s.url, subsourceKey, effectiveEpInfo)),
+                obs.run(s, () => loadSubText(s.url, subsourceKey, effectiveEpInfo, subdlKey)),
                 new Promise((_, rej) => { timer = setTimeout(() => { verificationDeadline = true; rej(new Error('timeout')); }, verifyTimeoutMs); })
             ]);
         }
@@ -683,13 +683,13 @@ async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs =
     }
 }
 
-async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null) {
+async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null, subdlKey = '') {
     const effectiveEpInfo = resolveEpInfoForUrl(targetUrl, epInfo);
     const primaryKey = makeRawKey(targetUrl, epInfo);
     const effectiveKey = makeRawKey(targetUrl, effectiveEpInfo);
     const cached = getRawCache(primaryKey) || getRawCache(effectiveKey);
     if (cached) { obs.io(targetUrl, 'raw_text_cache_hit', { bytes: Buffer.byteLength(cached) }); return cached; }
-    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo);
+    const text = await loadSubText(targetUrl, subsourceKey, effectiveEpInfo, subdlKey);
     if (!text || !String(text).trim()) {
         throw new Error('ملف الترجمة فارغ');
     }
@@ -698,7 +698,7 @@ async function getRawArabicSubContent(targetUrl, subsourceKey, epInfo = null) {
     return text;
 }
 
-function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS) {
+function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perItemTimeoutMs = VERIFY_TIMEOUT_MS, subdlKey = '') {
     const verified = [];
     let done = false, timer, resolveWindow;
     const windowPromise = new Promise(r => { resolveWindow = r; });
@@ -720,7 +720,7 @@ function runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, perIte
             const item = candidates[idx++];
             if (!item) continue;
             try {
-                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs);
+                const res = await verifyArabicSub(item, subsourceKey, epInfo, perItemTimeoutMs, subdlKey);
                 if (res) verified.push(res);
             } catch {
             }
@@ -1211,7 +1211,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         const queued = candidates.includes(item);
         obs.rowEvent(item, 'verify', { reason: queued ? 'queued' : item.format === 'srt' && String(item.url).includes('strem.top') ? 'not_queued_by_existing_srt_link_policy' : 'not_queued_per_site_cap', ...(queued && { pinPriority: priorityCandidates.includes(item) }) });
     }
-    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs);
+    const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, subdlKey);
     await job.windowPromise;
 
     const snapshot = preview

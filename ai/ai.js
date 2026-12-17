@@ -13,6 +13,7 @@ const AdmZip = require('adm-zip');
 const zlib = require('zlib');
 const dns = require('node:dns');
 const net = require('node:net');
+const { createHash } = require('node:crypto');
 const zipUtils = require('adm-zip/util');
 const {
   applyVocativeRules,
@@ -754,15 +755,18 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
-async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false) {
+async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, subdlKey = '') {
   let url = subtitleUrl(rawUrl, undefined, external);
+  // Only a direct official SubDL download may use the caller's key. Never put it in a URL.
+  const sdKey = url.origin === 'https://dl.subdl.com' ? String(subdlKey || '').trim() : '';
   let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
     const started = Date.now();
     let response;
     try {
       response = await axios.get(url.href, {
-        headers: requestHeaders, timeout, responseType: 'arraybuffer', decompress: false,
+        headers: sdKey && url.origin === 'https://dl.subdl.com' ? { ...requestHeaders, 'x-api-key': sdKey } : requestHeaders,
+        timeout, responseType: 'arraybuffer', decompress: false,
         proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
         httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
         validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
@@ -839,18 +843,18 @@ const epInfoOf = id => {
 const dlCache = new Map();
 const DL_OK_TTL = 10 * 60 * 1000;
 const DL_FAIL_TTL = 30 * 1000;
-function downloadShared(url, run) {
-  const hit = dlCache.get(url);
+function downloadShared(url, run, cacheKey = url) {
+  const hit = dlCache.get(cacheKey);
   if (hit && Date.now() - hit.time < (hit.failed ? DL_FAIL_TTL : DL_OK_TTL)) { obs.io(url, 'download_cache_reuse', { cached429: hit.failed, ageMs: Date.now() - hit.time }); return hit.promise; }
   const entry = { time: Date.now(), failed: false };
   entry.promise = run().then(r => { entry.time = Date.now(); return r; }, e => {
     if (e?.response?.status === 429) {
       entry.failed = true;
       entry.time = Date.now();
-    } else dlCache.delete(url);
+    } else dlCache.delete(cacheKey);
     throw e;
   });
-  dlCache.set(url, entry);
+  dlCache.set(cacheKey, entry);
   if (dlCache.size > 30) dlCache.delete(dlCache.keys().next().value);
   return entry.promise;
 }
@@ -898,8 +902,11 @@ function unpackSubtitle(buffer, epInfo) {
   }
   return buffer;
 }
-async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
+async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey = '') {
   const ssKey = String(subsourceKey || '').trim();
+  const sdKey = /^https:\/\/dl\.subdl\.com\//i.test(decodedUrl) ? String(subdlKey || '').trim() : '';
+  // Account-specific in-flight requests and 429s must not be reused with another key.
+  const cacheKey = sdKey ? JSON.stringify([decodedUrl, createHash('sha256').update(sdKey).digest('hex')]) : decodedUrl;
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
@@ -915,7 +922,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
       if (isSubdl) headers['Referer'] = 'https://subdl.com/';
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
-        res = await obs.run(decodedUrl, () => downloadSubtitleFile(decodedUrl, headers), { attempt: i + 1 });
+        res = await obs.run(decodedUrl, () => downloadSubtitleFile(decodedUrl, headers, undefined, undefined, false, sdKey), { attempt: i + 1 });
         lastErr = null;
         break;
       } catch (e) {
@@ -936,22 +943,22 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false) {
     obs.transferDone(decodedUrl, true);
     return res;
   };
-  return fresh ? download() : downloadShared(decodedUrl, download);
+  return fresh ? download() : downloadShared(decodedUrl, download, cacheKey);
 }
-async function subtitleEntryNames(url, key) {
-  const bytes = await subtitlePayload(subtitleUrl(url).href, key);
+async function subtitleEntryNames(url, key, subdlKey = '') {
+  const bytes = await subtitlePayload(subtitleUrl(url).href, key, false, subdlKey);
   return bytes[0] === 0x50 && bytes[1] === 0x4b ? subtitleZipEntries(bytes).map(e => e.entryName) : [];
 }
-async function subtitleArchiveMember(url, key, name) {
-  const bytes = await subtitlePayload(subtitleUrl(url).href, key);
+async function subtitleArchiveMember(url, key, name, subdlKey = '') {
+  const bytes = await subtitlePayload(subtitleUrl(url).href, key, false, subdlKey);
   const entries = subtitleZipEntries(bytes).filter(entry => entry.entryName === name);
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
-function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false) {
-  return obs.run(subUrl, () => fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh));
+function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, subdlKey = '') {
+  return obs.run(subUrl, () => fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh, subdlKey));
 }
-async function fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh) {
+async function fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang, fresh, subdlKey) {
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
@@ -960,7 +967,7 @@ async function fetchAndExtractSubOriginal(subUrl, subsourceKey, epInfo, srcLang,
     const buffer = unpackSubtitle(payload, epInfo);
     return (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
   };
-  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh);
+  const payload = await subtitlePayload(decodedUrl, subsourceKey, fresh, subdlKey);
   let text;
   try { text = decode(payload); }
   catch (e) { obs.ioError(decodedUrl, e, 'unpack_or_decode_failed'); throw e; }
@@ -1372,7 +1379,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, extraKeys.subdlKey); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e.message}`);
     return { content: '1\n00:00:01,000 --> 00:00:08,000\n[نظام Nuvio AI] فشل تحميل ملف الترجمة الأصلي.\n\n', missing: 0, total: 0, failed: true };
@@ -1414,7 +1421,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   let cast = [];
   const castPromptBlock = await resolveCastPromptBlock(targetId, kitsuId, userTmdbKey, names => { cast=names; });
   let originalText = '';
-  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang); }
+  try { originalText = extraKeys.preloadedText || await fetchAndExtractSub(subUrl, extraKeys.subsourceKey, epInfoOf(targetId), extraKeys.srcLang, false, extraKeys.subdlKey); }
   catch (e) {
     console.log(`[Nuvio] فشل تحميل ملف الترجمة الأصلي (ASS): ${e.message}`);
     return { content: ASS_DEFAULT_HEADER + 'Dialogue: 0,0:00:01.00,0:00:08.00,Default,,0,0,0,,[نظام Nuvio AI] فشل تحميل الملف.', missing: 0, total: 0, failed: true };

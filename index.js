@@ -206,8 +206,8 @@ function aiSlotKey(id, ext, config) {
 
 const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
-    async validate(item, { subsourceKey, targetId, label, fresh }) {
-        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh);
+    async validate(item, { subsourceKey, targetId, label, fresh, subdlKey }) {
+        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh, subdlKey);
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
         return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
     }
@@ -308,9 +308,9 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
                 obs.alt(failedUrl, it, 'replacement_candidate_started', { target: obs.target(targetId), slot, format: kind });
                 const copy = { ...it };
                 obs.carry(it, copy);
-                const v = await verifyArabicSub(copy, subsourceKey, epInfo, ms);
+                const v = await verifyArabicSub(copy, subsourceKey, epInfo, ms, subdlKey);
                 if (!v || v.format !== kind) { obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: v ? 'verified_format_mismatch' : copy._bad ? 'verification_marked_bad' : 'verification_returned_null' }); return null; }
-                const text = await raceMs(obs.run(it, () => getRawArabicSubContent(it.url, subsourceKey, epInfo)), Math.max(300, left()));
+                const text = await raceMs(obs.run(it, () => getRawArabicSubContent(it.url, subsourceKey, epInfo, subdlKey)), Math.max(300, left()));
                 if (text === ALT_TIMEOUT || !text || !String(text).trim()) { obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: text === ALT_TIMEOUT ? 'reading_budget' : 'no_text' }); return null; }
                 obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: 'usable' });
                 return { item: it, text: String(text) };
@@ -396,7 +396,7 @@ const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang
 function findUsableAiPin(pin, pool, id, config, checks) {
     return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
         pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
-        { subsourceKey: config.subsourceKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
+        { subsourceKey: config.subsourceKey, subdlKey: config.subdlKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
 }
 const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
     waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
@@ -1323,7 +1323,7 @@ function logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi, a
 
 const rawPersistRunning = new Set();
 const RAW_PERSIST_DELAY_MS = 6000;
-async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
+async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt', subdlKey = '') {
     const isAss = kind === 'ass';
     const runKey = kind + '_' + targetId;
     if (!targetId || !list || !list.length || rawPersistRunning.has(runKey)) return;
@@ -1344,7 +1344,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt') {
                 const had = await db.loadDoc('rawsrt', rawKey);
                 if (had && had.text) continue;
                 obs.io(item, 'raw_persistence_load', { target: obs.target(targetId), slot: n, format: kind });
-                const text = await obs.run(item, () => getRawArabicSubContent(item.url, subsourceKey, epInfo));
+                const text = await obs.run(item, () => getRawArabicSubContent(item.url, subsourceKey, epInfo, subdlKey));
                 if (!text || !String(text).trim()) continue;
                 if (isAss && !/Dialogue:/i.test(String(text))) {
                     console.log(tag + ' Track ' + n + ' ما انحفظ: الملف ما هو ASS (' + getSourceLabel(item._site || item._source) + ')');
@@ -1757,8 +1757,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             ? { pinnedSrt: initialCorrSrtList, pinnedAss: arabicSubs.ass || [] }
             : await resolvePinnedCorrectorTracks(finalTargetId, initialCorrSrtList, arabicSubs.ass || [], isPrefetch && !needsPinSearch);
         if (!preview) {
-            persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt').catch(() => {});
-            persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass').catch(() => {});
+            persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt', addonCfg.subdlKey).catch(() => {});
+            persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass', addonCfg.subdlKey).catch(() => {});
         }
         const botPins = priorityPins && fromBot ? await srcpins.forSeries(finalTargetId) : [];
         const isPinnedForBot = (kind, item) => !!(item._site || item._source) && botPins.some(pin =>
@@ -2181,7 +2181,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
         obs.io(targetUrl, 'ready_track_opened', { target: obs.target(targetId), track: obs.count(trackNum), format: ext });
-        const content = await obs.run(targetUrl, () => getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo), { target: obs.target(targetId), track: obs.count(trackNum) });
+        const content = await obs.run(targetUrl, () => getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, cfg.subdlKey), { target: obs.target(targetId), track: obs.count(trackNum) });
         const live = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf;
         const context = { kind: 'raw', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
         const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;

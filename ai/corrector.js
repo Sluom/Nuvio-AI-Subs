@@ -1571,11 +1571,11 @@ const epInfoOf = id => {
   const p = String(id || '').split(':');
   return (p.length >= 3 && /^\d+$/.test(p[2])) ? { season: p[1], episode: p[2] } : null;
 };
-function loadArabicSub(url, subsourceKey, targetId) {
-  if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId));
-  return obs.run(url, () => fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId))), { target: obs.target(targetId) });
+function loadArabicSub(url, subsourceKey, targetId, subdlKey) {
+  if (/\/oscom\/file\//i.test(url)) return getRawArabicSubContent(url, subsourceKey, epInfoOf(targetId), subdlKey);
+  return obs.run(url, () => fetchAndExtractSub(url, subsourceKey, resolveEpInfoForUrl(url, epInfoOf(targetId)), '', false, subdlKey), { target: obs.target(targetId) });
 }
-async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork) {
+async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork, subdlKey) {
   if (targetId && trackNum) {
     const saved = await db.loadDoc('rawsrt', targetId + '_track' + trackNum + TRACKS_TAG);
     if (saved && saved.text) {
@@ -1586,12 +1586,12 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWor
       return saved.text;
     }
   }
-  return loadArabicSub(url, subsourceKey, targetId);
+  return loadArabicSub(url, subsourceKey, targetId, subdlKey);
 }
 async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
   obs.io(subUrl, 'correction_source_start', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'srt', preloaded: !!extraKeys.preloadedText });
-  try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork); }
+  try { originalText = extraKeys.preloadedText || await loadSavedOrFetch(subUrl, extraKeys.subsourceKey, targetId, extraKeys.trackNum, extraKeys.araSourceWork, extraKeys.subdlKey); }
   catch (e) {
     obs.io(subUrl, 'correction_source_failed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'srt', stage: 'load', status: obs.status(e?.response?.status), code: obs.safe(e?.code), error: obs.safe(e?.message) });
     console.log(`[مصحح Nuvio] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : `${e.message} <- ${subUrl}`}`);
@@ -1825,7 +1825,7 @@ function rebuildAss(parsed, texts, localCues) {
 async function handleCorrectionAss(subUrl, keysArray, modelName, userTmdbKey, targetId, kitsuId, extraKeys = {}) {
   let originalText = "";
   obs.io(subUrl, 'correction_source_start', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'ass', preloaded: !!extraKeys.preloadedText });
-  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId); }
+  try { originalText = extraKeys.preloadedText || await loadArabicSub(subUrl, extraKeys.subsourceKey, targetId, extraKeys.subdlKey); }
   catch (e) {
     obs.io(subUrl, 'correction_source_failed', { target: obs.target(targetId), track: obs.count(extraKeys.trackNum), format: 'ass', stage: 'load', status: obs.status(e?.response?.status), code: obs.safe(e?.code), error: obs.safe(e?.message) });
     console.log(`[مصحح Nuvio ASS] فشل تحميل ملف الترجمة الأصلي: ${e?.response?.status === 429 ? 'HTTP 429' : e.message}`);

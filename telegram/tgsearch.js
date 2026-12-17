@@ -1520,10 +1520,10 @@ async function evaluateBestTracks(session, progress) {
   const metaPromise =
     type === 'series' ? limited(() => getMeta(imdb), Math.min(downloadEnd, Date.now() + 8000)) : null;
   const archiveNames = (url, end) =>
-    memo(archives, url, () => limited(() => shared.subtitleEntryNames(url, config.subsourceKey), end));
+    memo(archives, url, () => limited(() => shared.subtitleEntryNames(url, config.subsourceKey, session.coverageKeys?.subdlKey), end));
   const archiveText = (url, member, end) =>
     memo(members, JSON.stringify([url, member]), () =>
-      limited(() => shared.subtitleArchiveMember(url, config.subsourceKey, member), end)
+      limited(() => shared.subtitleArchiveMember(url, config.subsourceKey, member, session.coverageKeys?.subdlKey), end)
     );
   async function currentText(track) {
     const hint = track.epInfo || config.epInfo || session.requested;
@@ -1547,7 +1547,7 @@ async function evaluateBestTracks(session, progress) {
       }
     }
     return memo(texts, track.url, () =>
-      limited(() => getRawArabicSubContent(track.url, config.subsourceKey, hint), downloadEnd)
+      limited(() => getRawArabicSubContent(track.url, config.subsourceKey, hint, session.coverageKeys?.subdlKey), downloadEnd)
     );
   }
   const files = await Promise.all(
@@ -1915,7 +1915,7 @@ async function scanBestSeasons(session, result, active) {
     return pages.get(k);
   }
   function files(url) {
-    if (!archives.has(url)) archives.set(url, shared.subtitleEntryNames(url, keys.subsourceKey).catch(() => null));
+    if (!archives.has(url)) archives.set(url, shared.subtitleEntryNames(url, keys.subsourceKey, keys.subdlKey).catch(() => null));
     return archives.get(url);
   }
   const zippedSite = site === 'subdl' || site === 'subsource';
