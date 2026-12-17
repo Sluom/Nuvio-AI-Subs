@@ -1643,12 +1643,19 @@ const voiceSourceSite = value => {
 
 function voiceSourceUrl(source, item) {
   const site = voiceSourceSite(source?.site), id = String(source?.sourceId || '');
-  if (!/^[a-z0-9_.-]{1,64}$/i.test(id) || site !== voiceSourceSite(item.site)) return null;
+  if (!/^[a-z0-9_.-]{1,64}$/i.test(id)) return null;
   let parsed;
   try { parsed = subtitleUrl(item.url); } catch { return null; }
   const host = parsed.hostname, under = domain => host === domain || host.endsWith('.' + domain);
+  const itemSite = voiceSourceSite(item.site);
+  // Earlier saved TOP rows used the mixed SubDL identity. Match that legacy
+  // identity only on the actual TOP host, with the existing ID/uploader checks.
+  const legacyTop = host === 'subdl.strem.top' && ['subdl', 'subdl-top'].includes(site) &&
+    ['subdl', 'subdl-top'].includes(itemSite);
+  if (site !== itemSite && !legacyTop) return null;
   const official = (site === 'subdl' && under('subdl.com')) || (site === 'subsource' && under('subsource.net'));
   const providerMatches = official ||
+    (site === 'subdl-top' && host === 'subdl.strem.top') ||
     (site === 'subdl' && ['subdl.strem.top', 'subdl-stremio.vercel.app'].includes(host)) ||
     (site === 'subsource' && host === 'subsource.strem.top') ||
     (site === 'os_legacy' && under('opensubtitles.org')) || (site === 'oscom' && under('opensubtitles.com')) ||

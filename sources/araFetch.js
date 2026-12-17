@@ -43,7 +43,7 @@ function slotSite(token) {
     const t = String(token || '').trim().toLowerCase();
     if (!t) return '';
     if (t === 'any' || t === '*') return 'any';
-    if (t === 'subdl') return 'subdl';
+    if (t === 'subdl' || t === 'subdl-top') return t;
     if (t === 'subsource' || t === 'subs') return 'subsource';
     if (t.startsWith('wyz') || t === 'wiz' || t === 'wyzie') return 'wyzie';
     if (t === 'org' || t === 'legacy' || t === 'os_legacy') return 'os_legacy';
@@ -140,7 +140,7 @@ function applySiteSlots(list, slots, label, signature) {
     for (let i = 0; i < slots.length; i++) {
         if (chosen[i]) { out.push(chosen[i]); obs.chosen(chosen[i], label, i + 1, slots[i], 'matched_configured_source'); }
         else { const g = takeFrom(() => true); if (g) { out.push(g); obs.chosen(g, label, i + 1, slots[i], slots[i] === 'any' ? 'any_site' : 'configured_source_no_available_unique_candidate'); }
-            else if (slots[i] === 'subdl') obs.chosen(null, label, i + 1, slots[i], 'no_available_unique_candidate'); }
+            else if (['subdl', 'subdl-top'].includes(slots[i])) obs.chosen(null, label, i + 1, slots[i], 'no_available_unique_candidate'); }
     }
     const sk = Object.keys(skipped);
     if (sk.length) console.log('[' + label + ' 🧩] خانات ' + label + ': تخطيت ترجمات مطابقة حرفياً لخانة سابقة (' + sk.map(k => k + ' ' + skipped[k]).join('، ') + ')');
@@ -753,7 +753,7 @@ function lightweightPreFilter(list, siteKey, pins = []) {
             hearingImpaired: isHi,
             _isSdh: isHi,
             _source: raw._source || siteKey,
-            _site: siteKey
+            _site: siteKey === 'subdl' && raw._source === 'subdl-top' ? 'subdl-top' : siteKey
         };
         const isAss = item.format === 'ass' || assFormatRe.test(item.subFormat || '') || assFileRe.test(item.fileName || item.title || urlStr);
         if (isAss) {
@@ -791,6 +791,10 @@ function lightweightPreFilter(list, siteKey, pins = []) {
 }
 
 function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false }) {
+    // Keep the existing combined pre-filter and verification queue. Only the
+    // catalog lanes are independent, so the network and ZIP policies stay unchanged.
+    const subdlTopSrtList = subdlPre.srtList.filter(x => x._site === 'subdl-top');
+    const subdlOfficialSrtList = subdlPre.srtList.filter(x => x._site !== 'subdl-top');
     const verifiedUrls = new Set();
     for (const v of verifiedZipItems) {
         if (v && v.url) verifiedUrls.add(cleanPath(v.url));
@@ -829,7 +833,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const unverifiedOut = [];
         const seenUrls = new Set();
         const siteVerifiedAss = sortByConsistentTemplate(
-            verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'ass' && !v._bad)
+            verifiedZipItems.filter(v => v && (v._site === siteKey || siteKey === 'subdl' && v._site === 'subdl-top') && v.format === 'ass' && !v._bad)
         );
 
         const preferredCopies = preferMeasuredMarks(siteVerifiedAss, item => item._sig &&
@@ -848,7 +852,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             const u = cleanPath(a.url);
             if (seenUrls.has(u) || verifiedUrls.has(u)) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'url_already_verified_or_selected' }); continue; }
             if (a._route === 'aio') { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'aio_requires_verified_content' }); continue; }
-            if (strictDedupe && globalAssCount >= CORRECTOR_MAX && !assSlotSites.has(siteKey)) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'background_ass_verified_limit_without_configured_site' }); continue; }
+            if (strictDedupe && globalAssCount >= CORRECTOR_MAX && !assSlotSites.has(a._site || siteKey)) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'background_ass_verified_limit_without_configured_site' }); continue; }
             seenUrls.add(u);
             unverifiedOut.push(a);
         }
@@ -864,7 +868,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
 
     const bestBySig = new Map();
     const srtGroupKey = item => srtSlots.length ? item._site + '|' + item._sig : item._sig;
-    for (const siteKey of ['subdl', 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
+    for (const siteKey of ['subdl', 'subdl-top', 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
         const arr = sortByConsistentTemplate(
             verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad)
         );
@@ -889,15 +893,22 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
 
         for (const v0 of siteVerifiedSrt) {
             if (verifiedOut.length >= MAX_SRT_PER_SITE) {
-                if (siteKey === 'subdl') for (const rest of siteVerifiedSrt.slice(siteVerifiedSrt.indexOf(v0))) obs.rowEvent(rest, 'catalog_filter', { lane: 'srt_pool', reason: 'site_srt_cap' });
+                if (['subdl', 'subdl-top'].includes(siteKey)) for (const rest of siteVerifiedSrt.slice(siteVerifiedSrt.indexOf(v0))) obs.rowEvent(rest, 'catalog_filter', { lane: 'srt_pool', reason: 'site_srt_cap' });
                 break;
             }
             const v = (v0._sig && bestBySig.get(srtGroupKey(v0))) || v0;
+            // A preferred copy from the other SubDL lane belongs to its own
+            // allowance, not both. Keep the existing signature winner.
+            if (v._site !== siteKey && ['subdl', 'subdl-top'].includes(siteKey) &&
+                ['subdl', 'subdl-top'].includes(v._site)) {
+                obs.rowEvent(v0, 'catalog_filter', { lane: 'srt_pool', reason: 'preferred_verified_content_copy' }, v);
+                continue;
+            }
             const uKey = cleanPath(v.url);
             const sKey = v._sig || uKey;
             const osId = v._osFileId || '';
             if (v !== v0) obs.rowEvent(v0, 'catalog_filter', { lane: 'srt_pool', reason: 'preferred_verified_content_copy' }, v);
-            if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || (osId && seenOsIds.has(osId))) { obs.rowEvent(v, 'catalog_filter', { lane: 'srt_pool', reason: seenCleanUrls.has(uKey) ? 'duplicate_url' : seenSigs.has(sKey) ? 'duplicate_content_signature' : 'duplicate_existing_file_id' }, siteKey === 'subdl' ? verifiedOut.find(x => cleanPath(x.url) === uKey || x._sig === sKey) : undefined); continue; }
+            if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || (osId && seenOsIds.has(osId))) { obs.rowEvent(v, 'catalog_filter', { lane: 'srt_pool', reason: seenCleanUrls.has(uKey) ? 'duplicate_url' : seenSigs.has(sKey) ? 'duplicate_content_signature' : 'duplicate_existing_file_id' }, ['subdl', 'subdl-top'].includes(siteKey) ? verifiedOut.find(x => cleanPath(x.url) === uKey || x._sig === sKey) : undefined); continue; }
             if (!srtSlots.length && v._sig && globalSeenSrtSigs.has(v._sig)) { obs.rowEvent(v, 'catalog_filter', { lane: 'srt_pool', reason: 'cross_site_content_signature' }); continue; }
             seenCleanUrls.add(uKey);
             seenSigs.add(sKey);
@@ -909,7 +920,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const sortedPreSrt = sortByConsistentTemplate(preSrtList);
         for (const p of sortedPreSrt) {
             if (verifiedOut.length + unverifiedOut.length >= MAX_SRT_PER_SITE) {
-                if (siteKey === 'subdl') for (const rest of sortedPreSrt.slice(sortedPreSrt.indexOf(p))) obs.rowEvent(rest, 'catalog_filter', { lane: 'srt_pool', reason: 'site_srt_cap_unverified_pass' });
+                if (['subdl', 'subdl-top'].includes(siteKey)) for (const rest of sortedPreSrt.slice(sortedPreSrt.indexOf(p))) obs.rowEvent(rest, 'catalog_filter', { lane: 'srt_pool', reason: 'site_srt_cap_unverified_pass' });
                 break;
             }
             if (p._bad) { obs.rowEvent(p, 'catalog_filter', { lane: 'srt_pool', reason: 'bad_flag' }); continue; }
@@ -955,15 +966,16 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         if (!quietPins) logPinResult('ASS', res, quietMissing);
     }
 
-    const subdlSrt = collectSiteSrt('subdl', subdlPre.srtList);
+    const subdlSrt = collectSiteSrt('subdl', subdlOfficialSrtList);
+    const subdlTopSrt = collectSiteSrt('subdl-top', subdlTopSrtList);
     const subsourceSrt = collectSiteSrt('subsource', subsourcePre.srtList);
     const osSrt = collectSiteSrt('opensubtitles', osPre.srtList);
     const legacySrt = collectSiteSrt('os_legacy', legacyPre.srtList);
     const oscomSrt = collectSiteSrt('oscom', oscomPre.srtList);
     const wyzieSrt = collectSiteSrt('wyzie', wyziePre.srtList || []);
-    for (const item of subdlSrt.slice(READY_SRT_PER_SITE)) obs.rowEvent(item, 'catalog_filter', { lane: 'ready_srt', reason: 'ready_srt_site_cap' });
+    for (const item of [...subdlSrt.slice(READY_SRT_PER_SITE), ...subdlTopSrt.slice(READY_SRT_PER_SITE)]) obs.rowEvent(item, 'catalog_filter', { lane: 'ready_srt', reason: 'ready_srt_site_cap' });
     const readyCap = l => l.slice(0, READY_SRT_PER_SITE);
-    let readySrt = [...readyCap(subdlSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
+    let readySrt = [...readyCap(subdlSrt), ...readyCap(subdlTopSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
     if (srtSlots.length) {
         const rank = site => {
             const index = srtSlots.indexOf(site);
@@ -1013,9 +1025,9 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         }
     };
     const isStremLink = c => String(c.url || '').includes('strem.top');
-    pickInto([...subdlSrt.filter(c => !isStremLink(c)), ...subsourceSrt, ...subdlSrt.filter(isStremLink)]);
+    pickInto([...subdlSrt.filter(c => !isStremLink(c)), ...subsourceSrt, ...subdlSrt.filter(isStremLink), ...subdlTopSrt]);
     if (correctorSrt.length < poolLimit) pickInto([...osSrt, ...legacySrt, ...oscomSrt, ...wyzieSrt]);
-    if (correctorSrt.length >= poolLimit) for (const item of subdlSrt) if (!correctorSrt.includes(item)) obs.rowEvent(item, 'catalog_limit', { lane: 'corrector_srt_limit', reason: 'pool_full_at_end' });
+    if (correctorSrt.length >= poolLimit) for (const item of [...subdlSrt, ...subdlTopSrt]) if (!correctorSrt.includes(item)) obs.rowEvent(item, 'catalog_limit', { lane: 'corrector_srt_limit', reason: 'pool_full_at_end' });
     if (srtSlots.length || srtPins.length) {
         let picked = correctorSrt.slice();
         if (srtSlots.length) {
@@ -1059,6 +1071,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         counts: {
             ass: allAss.length,
             subdlSrt: subdlSrt.length,
+            subdlTopSrt: subdlTopSrt.length,
             subsourceSrt: subsourceSrt.length,
             osSrt: osSrt.length,
             legacySrt: legacySrt.length,
@@ -1238,7 +1251,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         for (const x of [...value.ass, ...value.srt]) if (x && x._site) kept[x._site] = (kept[x._site] || 0) + 1;
         require('../telegram/tgnotify').notify.sourcesEvent({
             imdbId, type, season, episode, isPrefetch, kept, abs: absUsedEp,
-            fetched: { os_legacy: osLegacyList.length, opensubtitles: osMirrorList.length, subdl: subdlRawList.length, subsource: subsourceRawList.length, oscom: oscomRawList.length, wyzie: wyzieRawList.length }
+            fetched: { os_legacy: osLegacyList.length, opensubtitles: osMirrorList.length, subdl: subdlRawList.filter(x => x._source !== 'subdl-top').length, 'subdl-top': subdlRawList.filter(x => x._source === 'subdl-top').length, subsource: subsourceRawList.length, oscom: oscomRawList.length, wyzie: wyzieRawList.length }
         });
     } catch (_) {}
 

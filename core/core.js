@@ -1000,8 +1000,8 @@ const settings = (() => {
   const KEY = 'settings';
   const TOUCH_MS = 7 * 24 * 60 * 60 * 1000;
 
-  const ASS_SLOT_CHOICES = ['subdl', 'subsource', 'wyzie', 'org', 'any'];
-  const SRT_SLOT_CHOICES = ['subdl', 'subsource', 'os', 'com', 'org', 'wyzie', 'any'];
+  const ASS_SLOT_CHOICES = ['subdl', 'subdl-top', 'subsource', 'wyzie', 'org', 'any'];
+  const SRT_SLOT_CHOICES = ['subdl', 'subdl-top', 'subsource', 'os', 'com', 'org', 'wyzie', 'any'];
   const ASS_SLOT_ALIASES = { subs: 'subsource', wyz: 'wyzie', wiz: 'wyzie', legacy: 'org', os_legacy: 'org', oscom: 'com', mirror: 'os', opensubtitles: 'os', '*': 'any' };
   const ASS_SLOTS_MAX = 4;
 

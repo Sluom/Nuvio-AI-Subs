@@ -67,7 +67,7 @@ function makeSub({ url, name, langCode, hi, format, route }) {
     langCode,
     hearingImpaired: !!hi,
     format,
-    _source: 'subdl',
+    _source: route === 'strem.top' ? 'subdl-top' : 'subdl',
     _route: route
   };
 }
@@ -334,7 +334,7 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   const data = await getJson(`${SUBDL_MIRROR}/subtitles/${mediaType}/${targetId}.json`, 5000);
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
-async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, observation }) {
+async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, observation, onlyTop = false }) {
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');
@@ -357,7 +357,7 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
     ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
     ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
     ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet, observation })]
-  ];
+  ].filter(([route]) => !onlyTop || route === 'strem.top');
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {
     obs.emit(observation, 'route_finished', { route: routes[i][0], status: r.status, mapped: r.status === 'fulfilled' ? r.value.length : 0, ...(r.status === 'rejected' && { httpStatus: obs.status(r.reason?.response?.status), code: obs.safe(r.reason?.code) }) });
@@ -390,4 +390,5 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   obs.searchDone(observation, unique);
   return unique;
 }
-module.exports = { fetchOfficial, getSubDL, SUBDL_LANGS, FOREIGN_LANGS };
+const getSubDLTop = opts => getSubDL({ ...opts, onlyTop: true });
+module.exports = { fetchOfficial, getSubDL, getSubDLTop, SUBDL_LANGS, FOREIGN_LANGS };

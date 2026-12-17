@@ -53,7 +53,7 @@ const scalarRef = v => ['string', 'number'].includes(typeof v) && String(v) ? pr
 const boundedNumber = (v, max = 10_000_000) => /^(?:\d{1,9})$/.test(String(v ?? '')) && +v <= max ? +v : null;
 const formatOf = v => typeof v === 'string' && /^(?:srt|ass|ssa|vtt|zip|rar|gz|7z)$/i.test(v) ? v.toLowerCase() : null;
 const langOf = v => typeof v === 'string' && /^(?:ar|ara|arabic|en|eng|english|he|heb|hebrew|hi|hin|hindi|ja|ja?p?n|japanese|tr|tur|fa|per|ru|rus|ko|kor|fr|fre|es|spa|pt|por|pob|zh|chi|de|ger|it|ita|id|ind|br_pt)$/i.test(v) ? v.toLowerCase() : null;
-const siteOf = v => ['subdl', 'subsource', 'os_legacy', 'opensubtitles', 'os_mirror', 'oscom', 'wyzie', 'opensubtitles.org', 'opensubtitles.com'].includes(v) ? v : null;
+const siteOf = v => ['subdl', 'subdl-top', 'subsource', 'os_legacy', 'opensubtitles', 'os_mirror', 'oscom', 'wyzie', 'opensubtitles.org', 'opensubtitles.com'].includes(v) ? v : null;
 const routeOf = v => ['official', 'official-range', 'aio', 'strem.top', 'mirror'].includes(v) ? v : null;
 
 // The application never waits for output. Compact bounded batches run after the
@@ -111,7 +111,7 @@ const link = value => {
 const numbered = value => /^\d+(?:-\d+)?$/.test(String(value ?? '')) ? String(value).slice(0, 48) : null;
 const archive = url => scalarRef(urlOf(url)?.pathname.split('/').pop()?.replace(/\.zip$/i, ''));
 const itemId = item => item && ids.get(item);
-const isSub = item => !!itemId(item) || item?._site === 'subdl' || item?._source === 'subdl' ||
+const isSub = item => !!itemId(item) || ['subdl', 'subdl-top'].includes(item?._site) || ['subdl', 'subdl-top'].includes(item?._source) ||
     (typeof (item?.url || item) === 'string' && /^(?:https?:\/\/)(?:[^/.]+\.)?subdl\.com\/|^https?:\/\/(?:subdl\.strem\.top|subdl-stremio\.vercel\.app)\//i.test(item?.url || item));
 function open(imdb, season, episode, mode) {
     if (!salt) return null;
@@ -387,11 +387,11 @@ function catalog(raw, value, meta) {
         for (const slot of slots) r.lanes[slot.lane] = (r.lanes[slot.lane] || 0) + 1;
         emit(row.scope, 'catalog_row', { id: row.id, route: row.route, ...meta, result, verify: row.verify, reasons: row.lanes ? { ...row.lanes } : null, slots });
     }
-    out('catalog_summary', { ...meta, perSearchOrigin: totals, telegramKept: [...value.ass, ...value.srt].filter(item => item?._site === 'subdl').length });
+    out('catalog_summary', { ...meta, perSearchOrigin: totals, telegramKept: [...value.ass, ...value.srt].filter(item => ['subdl', 'subdl-top'].includes(item?._site)).length, telegramKeptBySite: Object.fromEntries(['subdl', 'subdl-top'].map(site => [site, [...value.ass, ...value.srt].filter(item => item?._site === site).length])) });
     list(value, meta.stage, meta);
 }
 function chosen(item, lane, slot, configured, reason) {
-    if (!isSub(item) && configured !== 'subdl') return;
+    if (!isSub(item) && !['subdl', 'subdl-top'].includes(configured)) return;
     if (isSub(item)) io(item, 'slot_choice', { lane, slot, configured, picked: siteOf(item?._site ?? item?._source) ?? 'subdl', reason, verified: !!item?._verified });
     else out('slot_choice', { lane, slot, configured, picked: siteOf(item?._site), fileRef: link(item), reason });
 }
@@ -414,9 +414,9 @@ function observeDelivered(list, meta, rows) {
         const path = urlOf(track?.url);
         const original = path?.searchParams.get('url');
         if (!original) continue;
-        const site = track?.source ?? (/^trans-([a-z.]+)-ara-/.exec(track?.id)?.[1]) ?? null;
+        const site = track?.source ?? (/^trans-([a-z.-]+)-ara-/.exec(track?.id)?.[1]) ?? null;
         if (!itemId(track) && !isSub({ url: original, _site: site })) continue;
-        const diagnosticItem = { url: original, _site: 'subdl' };
+        const diagnosticItem = { url: original, _site: site === 'subdl-top' || urlOf(original)?.hostname === 'subdl.strem.top' ? 'subdl-top' : 'subdl' };
         carry(track, diagnosticItem);
         const direct = itemId(track);
         const directInCurrentCatalog = currentRows.has(direct);

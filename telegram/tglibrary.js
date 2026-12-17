@@ -594,7 +594,7 @@ const downloads = (() => {
   function fileNameOf(slug, targetId, site, ext) {
     const m = /^tt\d+:(\d+):(\d+)$/.exec(String(targetId));
     const se = m ? '.S' + pad2(m[1]) + 'E' + pad2(m[2]) : '';
-    const st = String(site || '').replace(/[^A-Za-z0-9.]+/g, '') || 'sub';
+    const st = site === 'subdl-top' ? site : String(site || '').replace(/[^A-Za-z0-9.]+/g, '') || 'sub';
     return slug + se + '.' + st + '.' + ext;
   }
 
@@ -840,7 +840,7 @@ const downloads = (() => {
     await H.tg('sendMessage', { chat_id: chatId, text: lines.join('\n'), disable_web_page_preview: true });
   }
 
-  const SITE_LABELS = { subdl: 'subdl', subsource: 'subsource', os_legacy: 'opensubtitles.org', os_mirror: 'opensubtitles', opensubtitles: 'opensubtitles', oscom: 'opensubtitles.com', wyzie: 'wyzie' };
+  const SITE_LABELS = { subdl: 'subdl', 'subdl-top': 'subdl-top', subsource: 'subsource', os_legacy: 'opensubtitles.org', os_mirror: 'opensubtitles', opensubtitles: 'opensubtitles', oscom: 'opensubtitles.com', wyzie: 'wyzie' };
 
   async function onDlCallback(cq) {
     const m = /^dl:([sa]):(\d+):(.+)$/.exec(String(cq.data || ''));

@@ -1527,7 +1527,7 @@ async function evaluateBestTracks(session, progress) {
     );
   async function currentText(track) {
     const hint = track.epInfo || config.epInfo || session.requested;
-    if (type === 'series' && hint && ['subdl', 'subsource'].includes(track.source)) {
+    if (type === 'series' && hint && ['subdl', 'subdl-top', 'subsource'].includes(track.source)) {
       const names = await archiveNames(track.url, downloadEnd);
       const actual = require('../sources/araFetch').resolveEpInfoForUrl(track.url, hint);
       const season = Number(actual.season),
@@ -1696,7 +1696,7 @@ async function evaluateBestTracks(session, progress) {
         const prepEnd = Math.min(deadline - 3000, Date.now() + 34000);
         const catalogs = await Promise.all(
           shortlist.map(async (r) => {
-            if (!['subdl', 'subsource'].includes(r.track.source)) return new Map();
+            if (!['subdl', 'subdl-top', 'subsource'].includes(r.track.source)) return new Map();
             const names = await archiveNames(r.track.url, prepEnd);
             const catalog = episodeCatalog(names || [], r.track, catalogContext);
             await addLinkedSeason(catalog, r.track, prepEnd);
@@ -1899,6 +1899,9 @@ async function scanBestSeasons(session, result, active) {
     const k = season + ':' + episode;
     if (!pages.has(k)) pages.set(k, (async () => {
       switch (site) {
+        case 'subdl-top':
+          if (!keys.subdlKey) throw new Error('missing key');
+          return require('../sources/subdl').getSubDLTop({ ...args, apiKey: keys.subdlKey, languages: ['AR'] });
         case 'subdl':
           if (!keys.subdlKey) throw new Error('missing key');
           return require('../sources/subdl').fetchOfficial({ ...args, key: keys.subdlKey, wanted: ['AR'], includePacks: true });

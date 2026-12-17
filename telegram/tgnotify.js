@@ -263,6 +263,7 @@ const notify = (() => {
       host = u.toLowerCase().slice(0, 30);
     }
     const site = host.includes('subsource') ? 'subsource'
+      : host === 'subdl.strem.top' ? 'subdl-top'
       : host.includes('subdl') ? 'subdl'
       : host.includes('opensubtitles') ? 'opensubtitles'
       : host.includes('wyzie') ? 'wyzie'
@@ -826,7 +827,7 @@ const notify = (() => {
     arm();
   }
 
-  const SITE_ROWS = [['subdl', 'subdl'], ['subsource', 'subs'], ['opensubtitles', 'os'], ['oscom', 'com'], ['os_legacy', 'org'], ['wyzie', 'wyzie']];
+  const SITE_ROWS = [['subdl', 'subdl'], ['subdl-top', 'subdl-top'], ['subsource', 'subs'], ['opensubtitles', 'os'], ['oscom', 'com'], ['os_legacy', 'org'], ['wyzie', 'wyzie']];
   function sourcesText({ title, imdbId, season, episode, fetched, kept, isPrefetch, abs }) {
     const has = season != null && episode != null && season !== '' && episode !== '';
     const id = imdbId + (has ? ':' + season + ':' + episode : '');
