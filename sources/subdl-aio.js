@@ -10,7 +10,7 @@ async function requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted,
         imdb_id: imdbId,
         api_key: key,
         type: isSeries ? 'tv' : 'movie',
-        ...(isSeries ? { season, episode } : {}),
+        ...(isSeries ? { season_number: season, episode_number: episode } : {}),
         languages: wanted.join(',')
     };
     const started = Date.now();

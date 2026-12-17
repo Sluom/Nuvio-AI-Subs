@@ -1197,15 +1197,29 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     const maxPerSite = isPrefetch ? BG_MAX_ZIPS_PER_SITE : 20;
     const zipCandidates = [];
-    const subdlZips = [...subdlPre.assList, ...subdlPre.srtList.filter(x => !String(x.url).includes('strem.top'))].slice(0, maxPerSite);
+    const isSubdlTop = item => item._site === 'subdl-top' && item._source === 'subdl-top';
+    const isStremSrtLink = item => String(item.url).includes('strem.top');
+    const isTopSrtVerifiable = item => isSubdlTop(item) &&
+        /^https:\/\/subdl\.strem\.top\//i.test(String(item.url));
+    // Independent candidate caps; all sources still share the existing workers and deadlines.
+    const subdlZips = [
+        ...subdlPre.assList.filter(item => !isSubdlTop(item)),
+        ...subdlPre.srtList.filter(item => !isSubdlTop(item) && !isStremSrtLink(item))
+    ].slice(0, maxPerSite);
+    const subdlTopZips = [
+        ...subdlPre.assList.filter(isSubdlTop),
+        ...subdlPre.srtList.filter(item => isSubdlTop(item) &&
+            (!isStremSrtLink(item) || isTopSrtVerifiable(item)))
+    ].slice(0, maxPerSite);
     const subsourceZips = [...subsourcePre.assList, ...subsourcePre.srtList].slice(0, maxPerSite);
     const osZips = [...osPre.assList, ...osPre.srtList].slice(0, maxPerSite);
     const legacyZips = VERIFY_LEGACY ? [...legacyPre.assList, ...legacyPre.srtList].slice(0, maxPerSite) : [];
     const oscomZips = oscomIsBackup ? [...oscomPre.assList.slice(0, OSCOM_VERIFY_EACH), ...oscomPre.srtList.slice(0, OSCOM_VERIFY_EACH)] : [];
-    const maxZips = Math.max(subdlZips.length, subsourceZips.length, osZips.length, legacyZips.length, oscomZips.length);
+    const maxZips = Math.max(subdlZips.length, subdlTopZips.length, subsourceZips.length, osZips.length, legacyZips.length, oscomZips.length);
 
     for (let i = 0; i < maxZips; i++) {
         if (subdlZips[i]) zipCandidates.push(subdlZips[i]);
+        if (subdlTopZips[i]) zipCandidates.push(subdlTopZips[i]);
         if (subsourceZips[i]) zipCandidates.push(subsourceZips[i]);
         if (osZips[i]) zipCandidates.push(osZips[i]);
         if (legacyZips[i]) zipCandidates.push(legacyZips[i]);
@@ -1224,7 +1238,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     for (const item of [...subdlPre.assList, ...subdlPre.srtList]) {
         const queued = candidates.includes(item);
-        obs.rowEvent(item, 'verify', { reason: queued ? 'queued' : item.format === 'srt' && String(item.url).includes('strem.top') ? 'not_queued_by_existing_srt_link_policy' : 'not_queued_per_site_cap', ...(queued && { pinPriority: priorityCandidates.includes(item) }) });
+        obs.rowEvent(item, 'verify', { reason: queued ? 'queued' : item.format === 'srt' && isStremSrtLink(item) && !isTopSrtVerifiable(item) ? 'not_queued_by_existing_srt_link_policy' : 'not_queued_per_site_cap', ...(queued && { pinPriority: priorityCandidates.includes(item) }) });
     }
     const job = runFastParallelCheck(candidates, subsourceKey, epInfo, windowMs, itemTimeoutMs, subdlKey);
     await job.windowPromise;
