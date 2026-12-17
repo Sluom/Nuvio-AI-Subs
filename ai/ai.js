@@ -920,7 +920,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
-  const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : isSubdl ? ['NuvioSubtitles v1.0.0', 'NuvioSubtitles v1.0.0'] : [BROWSER_UA, 'Mozilla/5.0'];
+  const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
   const download = async () => {
     let res = null;
     let lastErr = null;
@@ -929,7 +929,6 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
       const headers = isOsOrg
         ? { 'User-Agent': ua, 'X-User-Agent': ua, 'Accept': '*/*' }
         : { 'User-Agent': ua, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9' };
-      if (isSubdl) headers['Referer'] = 'https://subdl.com/';
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
         res = await obs.run(decodedUrl, () => downloadSubtitleFile(decodedUrl, headers, undefined, undefined, false, sdKey), { attempt: i + 1 });
