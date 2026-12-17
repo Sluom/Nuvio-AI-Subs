@@ -1,5 +1,6 @@
 const axios = require('axios');
 const obs = require('./subdl-observe');
+const { requestAioSubDL } = require('./subdl-aio');
 const SUBDL_API = 'https://api.subdl.com/api/v1/subtitles';
 const SUBDL_DL = 'https://dl.subdl.com';
 const SUBDL_STREM = 'https://subdl.strem.top';
@@ -225,13 +226,34 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
   };
   const normal = take(normalRes);
   const hiList = take(hiRes);
+  reported = mapOfficialRows({ normal, hiList, wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch });
+  return reported;
+  } finally {
+    if (distinct) obs.standaloneDone(observation, reported);
+  }
+}
+function safeAioLink(value) {
+  try {
+    const u = new URL(absUrl(value));
+    return u.origin === SUBDL_DL && !u.username && !u.password &&
+      ![...u.searchParams.keys()].some(k => /^(?:api[-_]?key|key)$/i.test(k));
+  } catch { return false; }
+}
+function hasDownloadToken(value) {
+  try {
+    const params = new URL(value).searchParams;
+    return ['download_token', 'token'].some(k => params.has(k) && !!params.get(k));
+  } catch { return false; }
+}
+function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch, aio = false }) {
   const hiPaths = new Set(hiList.filter(s => s && s.url && s.hi === true).map(s => cleanPath(s.url)));
   const wantedSet = new Set(wanted);
   const epNum = Number(episode);
   const out = [];
   const rangeOut = [];
   for (const s of [...normal, ...hiList]) {
-    if (!s || !s.url) { obs.rowEvent(s, 'provider_filter', { reason: 'missing_link' }); continue; }
+    if (!s || !(aio ? s.full_url || s.url : s.url)) { obs.rowEvent(s, 'provider_filter', { reason: 'missing_link' }); continue; }
+    if (aio && isSeries && s.season != null && Number(s.season) !== Number(season)) { obs.rowEvent(s, 'provider_filter', { reason: 'season_mismatch' }); continue; }
     let isRange = false;
     if (s.full_season) {
       if (!includePacks) { obs.rowEvent(s, 'provider_filter', { reason: 'pack_disabled' }); continue; }
@@ -244,15 +266,16 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     if (packSearch && !s.full_season && s.episode > 0 && !(Number(s.episode_end) > Number(s.episode_from))) { obs.rowEvent(s, 'provider_filter', { reason: 'pack_search_excludes_single_episode' }); continue; }
     const langCode = detectLang(s.language) || detectLang(s.lang);
     if (!langCode || !wantedSet.has(langCode)) { obs.rowEvent(s, 'provider_filter', { reason: 'language_not_requested_or_unknown' }); continue; }
-    const path = cleanPath(s.url);
+    const path = cleanPath(s.url || s.full_url);
+    if (aio && !safeAioLink(s.full_url || s.url)) { obs.rowEvent(s, 'provider_filter', { reason: 'invalid_aio_download_link' }); continue; }
     console.log('[SubDL Auth source]', JSON.stringify({ selected: s.full_url ? 'full_url' : 'url' }));
     const item = makeSub({
       url: absUrl(s.full_url || s.url),
       name: s.release_name || s.name,
       langCode,
-      hi: hiPaths.has(path) || looksHearingImpaired(s, langCode),
+      hi: hiPaths.has(path) || looksHearingImpaired(s, langCode) || (aio && [true, 1, '1'].includes(s.hearing_impaired)),
       format: guessFormat(s, path),
-      route: isRange ? 'official-range' : 'official'
+      route: aio ? 'aio' : isRange ? 'official-range' : 'official'
     });
     item.uploader = s.author || s.uploader;
     obs.carry(s, item);
@@ -262,16 +285,17 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     }
     (isRange ? rangeOut : out).push(item);
   }
-  if (coverage) { reported = out.concat(rangeOut); return reported; }
+  if (coverage) return out.concat(rangeOut);
   const normalRanges = out.length < 2 ? rangeOut.slice(0, MAX_RANGE_PACKS) : [];
   out.push(...normalRanges);
   if (keepPack) out.push(...rangeOut.filter(item => !normalRanges.includes(item) && keepPack(item)));
   for (const item of rangeOut) if (!out.includes(item)) obs.rowEvent(item, 'provider_filter', { reason: 'episode_range_pack_policy' });
-  reported = out;
   return out;
-  } finally {
-    if (distinct) obs.standaloneDone(observation, reported);
-  }
+}
+async function fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation }) {
+  const trace = obs.start(observation, 'aio', { method: 'imdb', hi: 'included', page: 1 });
+  const rows = await requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted, trace });
+  return mapOfficialRows({ normal: rows, wanted, season, episode, isSeries, includePacks, keepPack, aio: true });
 }
 function mapStremioList(list, route, wantedSet, fallbackLang) {
   const out = [];
@@ -331,25 +355,36 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   obs.emit(observation, 'search_start', { imdb: observation?.imdb, season: observation?.season, episode: observation?.episode, mode: observation?.mode, languages: wanted });
   const routes = [
     ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
+    ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
     ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet, observation })]
   ];
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {
     obs.emit(observation, 'route_finished', { route: routes[i][0], status: r.status, mapped: r.status === 'fulfilled' ? r.value.length : 0, ...(r.status === 'rejected' && { httpStatus: obs.status(r.reason?.response?.status), code: obs.safe(r.reason?.code) }) });
-    if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${errText(r.reason)}`);
+    if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${routes[i][0] === 'aio' ? obs.safe(r.reason?.code) || obs.status(r.reason?.response?.status) || 'unavailable' : errText(r.reason)}`);
   });
-  const seen = new Set();
+  const unique = [];
   const seenRows = new Map();
-  const unique = settled
-    .filter(r => r.status === 'fulfilled')
-    .flatMap(r => r.value)
-    .filter(s => {
-      const k = cleanPath(s.url);
-      if (!k || seen.has(k)) { obs.rowEvent(s, 'provider_dedup', { reason: k ? 'duplicate_clean_download_path' : 'missing_path' }, seenRows.get(k)); return false; }
-      seen.add(k);
-      seenRows.set(k, s);
-      return true;
-    });
+  for (const s of settled.filter(r => r.status === 'fulfilled').flatMap(r => r.value)) {
+    const k = cleanPath(s.url);
+    if (!k) { obs.rowEvent(s, 'provider_dedup', { reason: 'missing_path' }); continue; }
+    const previous = seenRows.get(k);
+    if (previous) {
+      // Same archive: never download both. Prefer a provider-issued download
+      // token over an unsigned link only when the independent search supplied it.
+      if (s._route === 'aio' && previous._route !== 'aio' &&
+          s.langCode === previous.langCode && s.hearingImpaired === previous.hearingImpaired && hasDownloadToken(s.url) && !hasDownloadToken(previous.url)) {
+        unique[unique.indexOf(previous)] = s;
+        seenRows.set(k, s);
+        obs.rowEvent(previous, 'provider_dedup', { reason: 'duplicate_replaced_by_provider_token_link' }, s);
+      } else {
+        obs.rowEvent(s, 'provider_dedup', { reason: 'duplicate_clean_download_path' }, previous);
+      }
+      continue;
+    }
+    seenRows.set(k, s);
+    unique.push(s);
+  }
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || ((b.lang === 'eng') - (a.lang === 'eng')));
   for (const item of unique) obs.rowEvent(item, 'search_returned', { reason: observation?.expired ? 'late_after_source_timeout' : 'forwarded' });
   obs.searchDone(observation, unique);

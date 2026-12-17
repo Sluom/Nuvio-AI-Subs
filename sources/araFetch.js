@@ -813,7 +813,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const lists = [subdlPre, subsourcePre, osPre, legacyPre, oscomPre, wyziePre];
         const verified = verifiedZipItems.filter(x => x && !x._bad && x.format === kind);
         const remaining = lists.flatMap(pre => pre[kind + 'List'])
-            .filter(x => x && !x._bad && !verifiedUrls.has(cleanPath(x.url)));
+            .filter(x => x && !x._bad && x._route !== 'aio' && !verifiedUrls.has(cleanPath(x.url)));
         return requests.map(pin => verified.find(x => srcpins.matches(pin, x)) ||
             remaining.find(x => srcpins.matches(pin, x))).filter(Boolean);
     };
@@ -847,6 +847,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             if (a._bad) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'bad_flag' }); continue; }
             const u = cleanPath(a.url);
             if (seenUrls.has(u) || verifiedUrls.has(u)) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'url_already_verified_or_selected' }); continue; }
+            if (a._route === 'aio') { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'aio_requires_verified_content' }); continue; }
             if (strictDedupe && globalAssCount >= CORRECTOR_MAX && !assSlotSites.has(siteKey)) { obs.rowEvent(a, 'catalog_filter', { lane: 'shared_ass', reason: 'background_ass_verified_limit_without_configured_site' }); continue; }
             seenUrls.add(u);
             unverifiedOut.push(a);
@@ -914,6 +915,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             if (p._bad) { obs.rowEvent(p, 'catalog_filter', { lane: 'srt_pool', reason: 'bad_flag' }); continue; }
             const uKey = cleanPath(p.url);
             if (verifiedUrls.has(uKey)) { obs.rowEvent(p, 'catalog_filter', { lane: 'unverified_srt_pass', reason: 'represented_by_verified_url' }); continue; }
+            if (p._route === 'aio') { obs.rowEvent(p, 'catalog_filter', { lane: 'srt_pool', reason: 'aio_requires_verified_content' }); continue; }
             const sKey = p._sig || uKey;
             const osId = p._osFileId || '';
             if (seenCleanUrls.has(uKey) || seenSigs.has(sKey) || globalSeenSrtSigs.has(sKey) || (osId && seenOsIds.has(osId))) { obs.rowEvent(p, 'catalog_filter', { lane: 'srt_pool', reason: seenCleanUrls.has(uKey) ? 'duplicate_url' : seenSigs.has(sKey) || globalSeenSrtSigs.has(sKey) ? 'duplicate_existing_signature' : 'duplicate_existing_file_id' }); continue; }

@@ -54,7 +54,7 @@ const boundedNumber = (v, max = 10_000_000) => /^(?:\d{1,9})$/.test(String(v ?? 
 const formatOf = v => typeof v === 'string' && /^(?:srt|ass|ssa|vtt|zip|rar|gz|7z)$/i.test(v) ? v.toLowerCase() : null;
 const langOf = v => typeof v === 'string' && /^(?:ar|ara|arabic|en|eng|english|he|heb|hebrew|hi|hin|hindi|ja|ja?p?n|japanese|tr|tur|fa|per|ru|rus|ko|kor|fr|fre|es|spa|pt|por|pob|zh|chi|de|ger|it|ita|id|ind|br_pt)$/i.test(v) ? v.toLowerCase() : null;
 const siteOf = v => ['subdl', 'subsource', 'os_legacy', 'opensubtitles', 'os_mirror', 'oscom', 'wyzie', 'opensubtitles.org', 'opensubtitles.com'].includes(v) ? v : null;
-const routeOf = v => ['official', 'official-range', 'strem.top', 'mirror'].includes(v) ? v : null;
+const routeOf = v => ['official', 'official-range', 'aio', 'strem.top', 'mirror'].includes(v) ? v : null;
 
 // The application never waits for output. Compact bounded batches run after the
 // current turn; a saturated diagnostic queue reports the gap, never blocking work.
