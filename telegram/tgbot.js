@@ -1,6 +1,7 @@
 'use strict';
 const axios = require('axios');
 const crypto = require('crypto');
+const { applySubtitleFixes } = require('../ai/subtitle-fixes');
 const db = require('../core/core').database;
 const { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, HEARTBEAT_MS } = require('./telegram-support').batchState;
 const srcpins = require('../core/core').sourcePins;
@@ -1459,7 +1460,9 @@ async function onAiAction(cq) {
       const title = await notify.titleOf(d.id, d.id.includes(':') ? 'series' : 'movie').catch(() => null);
       if (Buffer.byteLength(doc.content) > 5 * 1024 * 1024) return answerCb(cq, 'الملف كبير جداً.');
       await answerCb(cq, 'جاري الإرسال');
-      return getter.sendDoc(chat, getter.fileNameOf(getter.slugTitle(title, d.id.split(':')[0]), d.id, 'AI-' + (d.ext === 'ass' ? shown : d.n), d.ext), Buffer.from(doc.content));
+      return getter.sendDoc(chat, getter.fileNameOf(getter.slugTitle(title, d.id.split(':')[0]), d.id, 'AI-' + (d.ext === 'ass' ? shown : d.n), d.ext), applySubtitleFixes(Buffer.from(doc.content), {
+        stage: 'download', mode: 'download', channel: 'notification', format: d.ext, kind: 'ai', targetId: d.id, trackNum: d.n
+      }));
     }
     if (!settings.get('show_ai_always') || !/^tt\d+:\d+:\d+$/.test(d.id)) return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
     const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' };

@@ -15,9 +15,10 @@ const {
   fixMarks, propagateNames, collectNameCandidates, classifyNames, nameKey,
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
-  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, fixConfirmedVoiceParens, storedVoiceBook, seriesInfoFromTarget, regluePrefixMarks, restoreWholeVoice,
+  describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, restoreWholeVoice,
   bookKey
 } = require('./name-book');
+const { applySubtitleFixes, applyStoredAraFixes, fixStoredAssPunctuation, ASS_DLG_RE } = require('./subtitle-fixes');
 
 function shortModel(m) {
   const s = String(m || '').replace(/^models\//, '').trim();
@@ -1630,40 +1631,6 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
   }
   return { content: optimized.content, ...(optimized.readingTiming ? { readingTiming: optimized.readingTiming } : {}), missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
-const ASS_DLG_RE = /^(Dialogue:\s*[^,]*,[^,]*,[^,]*,(?:[^,]*,){6})(.*)$/i;
-const ASS_RTL_MARKS = true;
-const RLM = '\u200F';
-// ASS overrides and direction marks are invisible when identifying a line's first character.
-function fixAssLeadingBang(line) {
-  if (!line.includes('!') || DRAWING_RE.test(line)) return line;
-  const lead = /^((?:\{[^}]*\}|<[^>]*>|[\s\u200e\u200f\u061c])*)(!+)[ \t]*/.exec(line);
-  if (!lead) return line;
-  const rest = line.slice(lead[0].length);
-  const visible = rest.replace(TAG_RE, '').replace(/[\u200e\u200f\u061c]/g, '').trim();
-  if (!HAS_ARABIC.test(visible) || !/^[-–—\s"'«(]*\p{Script=Arabic}/u.test(visible)) return line;
-  if (/[.!?؟…:،؛]["'”»)\]]*$/.test(visible)) return lead[1] + rest;
-  const suffix = rest.match(/(?:\{[^}]*\}|<[^>]*>|[\s\u200e\u200f\u061c])*$/)[0];
-  return lead[1] + rest.slice(0, rest.length - suffix.length) + lead[2] + suffix;
-}
-
-// Force only the visual direction: leave every digit, separator and space in
-// the numeric run as delivered. LRO also keeps separate Arabic-digit runs in
-// their original order, without treating a space as a thousands separator.
-function fixAssNumericDialogue(line) {
-  const lead = line.match(LEAD_TAGS)[0];
-  const rest = line.slice(lead.length);
-  const tail = rest.match(TAIL_TAGS)[0];
-  const marked = rest.slice(0, rest.length - tail.length);
-  if (/^\u2067[-–—][ \t\u00a0\u202f]+\u202d.*\u202c[!?؟]+\u2069$/u.test(marked)) return line;
-  const body = marked.replace(/^[\u200e\u200f\u061c]+|[\u200e\u200f\u061c]+$/g, '');
-  const logical = /^([-–—])([ \t\u00a0\u202f]+)(.+?)([!?؟]+)$/u.exec(body);
-  const visual = /^([!?؟]+)(.+?)([ \t\u00a0\u202f]+)([-–—])$/u.exec(body);
-  if (!logical && !visual) return null;
-  const [, dash, space, number, punct] = logical || [null, visual[4], visual[3], visual[2], visual[1]];
-  if (!/^[+−-]?\p{Nd}+(?:(?:[.,،٬٫:/-]|[ \t\u00a0\u202f]+)\p{Nd}+)*[%٪]?$/u.test(number.replace(TAG_RE, ''))) return null;
-  return lead + '\u2067' + dash + space + '\u202d' + number + '\u202c' + punct + '\u2069' + tail;
-}
-
 const voiceSourceSite = value => {
   const site = String(value || '').trim().toLowerCase();
   return ({ 'opensubtitles.org': 'os_legacy', org: 'os_legacy', 'opensubtitles.com': 'oscom', com: 'oscom',
@@ -1734,66 +1701,14 @@ async function readStoredVoiceBook(targetId, ara, jobKey, ext) {
   return pinUrls.has(url) ? null : fromUrl(url);
 }
 
-// A presentation-only pass; never run correction or mutate a saved subtitle.
-async function renderStoredAra(content, ext, targetId, ara, jobKey) {
-  const standard = ext === 'ass' ? fixStoredAssPunctuation(content) : content;
-  if (!validAraId(targetId) || (ara?.id && ara.id !== targetId) ||
-      !/\([^()]*\([^()]+\)[^()]*\)/u.test(standard) || !standard.includes('"')) return standard;
-  const info = seriesInfoFromTarget(targetId);
-  const sid = info?.seriesId || targetId;
-  const parse = raw => { try { return raw ? JSON.parse(raw) : null; } catch { return null; } };
-  let timer;
-  try {
-    const hit = await Promise.race([
-      Promise.all([db.loadPins(sid),
-        info ? db.loadMap('names', 'ARB2_snames_' + sid) : null,
-        readStoredVoiceBook(targetId, ara, jobKey, ext).catch(() => null)]),
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); })
-    ]);
-    // If user exclusions cannot be checked, leave the stored presentation alone.
-    if (!hit || !hit[0]?.ok) return standard;
-    const [pins, memory, names] = hit;
-    const book = storedVoiceBook(parse(names), parse(memory?.get(1)), targetId, pins.value);
-    const blocked = new Set((Array.isArray(pins.value?.blocked) ? pins.value.blocked : []).map(bookKey));
-    if (!book.map.size) return standard;
-    const fix = text => DRAWING_RE.test(text) ? text : fixConfirmedVoiceParens(text, book, blocked);
-    if (ext === 'ass') return standard.replace(/^Dialogue:[^\r\n]*/gim, event => {
-      const m = ASS_DLG_RE.exec(event);
-      return m ? m[1] + fix(m[2]) : event;
-    });
-    if (ext === 'srt') {
-      // Preserve BOM, identifiers, time lines, separators and line endings verbatim.
-      return standard.replace(/(^|\r?\n[^\S\r\n]*\r?\n)(\uFEFF?\d+[^\S\r\n]*\r?\n\d{1,3}:\d{2}:\d{2}[,.]\d{3}[^\r\n]*-->[^\r\n]+\r?\n)([\s\S]*?)(?=\r?\n[^\S\r\n]*\r?\n|$)/g,
-        (_, gap, header, text) => gap + header + fix(text));
-    }
-  } catch { /* No trustworthy evidence; return the saved text as before. */ }
-  finally { clearTimeout(timer); }
-  return standard;
+// Keep the historical public API and read-only lookup in the corrector.
+function renderStoredAra(content, ext, targetId, ara, jobKey, context = {}) {
+  return applyStoredAraFixes(content, { ...context, format: ext, targetId, ara, jobKey },
+    { db, validAraId, readStoredVoiceBook });
 }
-function fixStoredAssPunctuation(content) {
-  return content.replace(/^Dialogue:[^\r\n]*/gim, event => {
-    const match = ASS_DLG_RE.exec(event);
-    if (!match || !/[!?؟]/.test(match[2]) || DRAWING_RE.test(match[2])) return event;
-    return match[1] + match[2].split(/(\\[Nn])/).map((line, i) => i % 2 ? line : fixAssNumericDialogue(line) ?? fixAssLeadingBang(line)).join('');
-  });
-}
+
 function addRlm(text) {
-  if (!ASS_RTL_MARKS) return text;
-  const numericEligible = !DRAWING_RE.test(text);
-  return String(text).split(/(\\N|\\n|\r?\n)/).map((p, i) => {
-    if (i % 2 || !p.trim()) return p;
-    if (numericEligible) {
-      const numeric = fixAssNumericDialogue(p);
-      if (numeric != null) return numeric;
-    }
-    p = fixAssLeadingBang(p);
-    const lead = p.match(LEAD_TAGS)[0];
-    const rest = p.slice(lead.length);
-    const tail = rest.match(TAIL_TAGS)[0];
-    const body = rest.slice(0, rest.length - tail.length);
-    if (!HAS_ARABIC.test(body)) return p;
-    return lead + RLM + body + RLM + tail;
-  }).join('');
+  return applySubtitleFixes(text, { stage: 'generated-ass-line', kind: 'ara', format: 'ass', mode: 'generation' });
 }
 function parseAssKeepingStructure(text) {
   const lines = String(text).split(/\r?\n/);

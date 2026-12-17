@@ -3,6 +3,7 @@ const aiJobs = require('../core/core-support').aiJobs;
 const { parseVideoName, packNames, videoStemOf } = require('./telegram-support').videoNames;
 const { trackStyle } = require('./tgnotify');
 const { renderStoredAra } = require('../ai/corrector');
+const { applySubtitleFixes } = require('../ai/subtitle-fixes');
 
 const packs = (() => {
   const crypto = require('node:crypto');
@@ -472,8 +473,11 @@ const packs = (() => {
         }
         if (!doc?.content) { failed++; continue; }
         const suffix = item.external ? 'private.' + item.external : item.ai ? 'AI.track' + item.n + (item.variant ? '.' + item.variant : '') : 'corrected.track' + item.n;
-        const content = item.ai || item.external ? doc.content : await renderStoredAra(doc.content, item.ext, item.id, doc.ara, key);
-        await add(item.ep, suffix + '.' + item.ext, Buffer.from(content), item.filename);
+        const content = item.ai || item.external ? doc.content : await renderStoredAra(doc.content, item.ext, item.id, doc.ara, key, { mode: 'download', channel: 'zip', trackNum: item.n });
+        await add(item.ep, suffix + '.' + item.ext, applySubtitleFixes(Buffer.from(content), {
+          stage: 'download', mode: 'download', channel: 'zip', format: item.ext,
+          kind: item.external ? 'external' : item.ai ? 'ai' : 'ara', targetId: item.id, trackNum: item.n
+        }), item.filename);
         fromDb.add(item.ep.abs);
       }
     }
@@ -769,7 +773,9 @@ const downloads = (() => {
       const track = await require('../core/core').externalTracks.get(it.privateId);
       if (!track?.value?.content) return H.answerCb(cq, 'التراك غير متوفر');
       await H.answerCb(cq, 'جاري الإرسال 📥');
-      return sendDoc(chatId, g.videoStem + '.' + track.value.ext, Buffer.from(track.value.content));
+      return sendDoc(chatId, g.videoStem + '.' + track.value.ext, applySubtitleFixes(Buffer.from(track.value.content), {
+        stage: 'download', mode: 'download', channel: 'get', format: track.value.ext, kind: 'external', targetId: g.targetId
+      }));
     }
     if (!H.getCtx()) await H.loadCtx();
     const ctx = H.getCtx();
@@ -814,6 +820,8 @@ const downloads = (() => {
   }
 
   async function deliver(cq, chatId, g, it, buf) {
+    buf = applySubtitleFixes(buf, { stage: 'download', mode: 'download', channel: 'get',
+      format: it.ext, kind: it.kind, targetId: g.targetId, trackNum: it.track ?? it.number });
     if (buf.length > MAX_FILE_BYTES) { await H.answerCb(cq, 'الملف كبير جداً'); return; }
     await H.answerCb(cq, 'جاري الإرسال 📥');
     const name = g.videoStem ? g.videoStem + '.' + it.ext : fileNameOf(g.slug, g.targetId, it.site, it.ext);
@@ -844,7 +852,9 @@ const downloads = (() => {
     try {
       const doc = await H.withTimeout(db.loadDoc('job', trackKey(label, targetId, track)), STEP_TIMEOUT_MS);
       if (!doc || !doc.content) { await H.answerCb(cq, 'هذا التراك غير محفوظ (انمسح أو ما اكتمل)'); return; }
-      const buf = Buffer.from(await renderStoredAra(String(doc.content), ext, targetId, doc.ara, trackKey(label, targetId, track)), 'utf8');
+      const buf = applySubtitleFixes(Buffer.from(await renderStoredAra(String(doc.content), ext, targetId, doc.ara, trackKey(label, targetId, track), { mode: 'download', channel: 'notification', trackNum: track }), 'utf8'), {
+        stage: 'download', mode: 'download', channel: 'notification', format: ext, kind: 'ara', targetId, trackNum: track
+      });
       if (buf.length > MAX_FILE_BYTES) { await H.answerCb(cq, 'الملف كبير جداً'); return; }
       let site = '';
       let rel = '';
@@ -1200,7 +1210,9 @@ const external = (() => {
     await update(d,{ completed:id });
     if (!d.target) {
       if (mode === 'raw') await H.sendDoc(chat,d.source.name,await lib.original(d.source));
-      else await H.sendDoc(chat,d.name+'.'+value.ext,Buffer.from(content));
+      else await H.sendDoc(chat,d.name+'.'+value.ext,applySubtitleFixes(Buffer.from(content), {
+        stage: 'download', mode: 'download', channel: 'file', format: value.ext, kind: 'external', targetId: d.target
+      }));
     }
     return management(chat,id);
   }
@@ -1311,7 +1323,9 @@ const external = (() => {
       const t=await lib.get(id);
       if (t) {
         if (a==='original') return await H.sendDoc(chat,t.source.name,await lib.original(t.source));
-        if (a==='download') return await H.sendDoc(chat,t.name+'.'+t.value.ext,Buffer.from(t.value.content));
+        if (a==='download') return await H.sendDoc(chat,t.name+'.'+t.value.ext,applySubtitleFixes(Buffer.from(t.value.content), {
+          stage: 'download', mode: 'download', channel: 'file', format: t.value.ext, kind: 'external', targetId: t.target
+        }));
         if (a==='rename' || a==='link') {
           waiting.set(chat,{id,action:a});
           return await say(chat,a==='rename'?'اكتب الاسم الجديد للتراك':'اكتب معرّف الفيلم أو الحلقة');
@@ -1341,7 +1355,9 @@ const external = (() => {
         const ready = await lib.get(d.reuse);
         if (ready && ready.signature === d.reuseSignature) {
           await update(d,{completed:ready._id});
-          if (!d.target) await H.sendDoc(chat,ready.name+'.'+ready.value.ext,Buffer.from(ready.value.content));
+          if (!d.target) await H.sendDoc(chat,ready.name+'.'+ready.value.ext,applySubtitleFixes(Buffer.from(ready.value.content), {
+            stage: 'download', mode: 'download', channel: 'file', format: ready.value.ext, kind: 'external', targetId: d.target
+          }));
           return await management(chat,ready._id);
         }
       }
@@ -1350,7 +1366,9 @@ const external = (() => {
         if (ready && ready.signature === d.reuseSignature) {
           const copy = await lib.save({...d,signature:ready.signature},ready.value,null);
           await update(d,{completed:copy});
-          if (!d.target) await H.sendDoc(chat,d.name+'.'+ready.value.ext,Buffer.from(ready.value.content));
+          if (!d.target) await H.sendDoc(chat,d.name+'.'+ready.value.ext,applySubtitleFixes(Buffer.from(ready.value.content), {
+            stage: 'download', mode: 'download', channel: 'file', format: ready.value.ext, kind: 'external', targetId: d.target
+          }));
           return await management(chat,copy);
         }
       } else if (['raw','correct','marks','translate'].includes(a)) return await processDraft(chat,d,a,false);

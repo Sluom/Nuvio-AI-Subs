@@ -26,6 +26,7 @@ const araClear = require('./core/core-support').araClear;
 const aiLive = new Map();
 const notify = require('./telegram/tgnotify').notify;
 const crypto = require('crypto');
+const { applySubtitleFixes } = require('./ai/subtitle-fixes');
 const tgbot = require('./telegram/tgbot');
 const { getEpisodeRating, warm: warmEpisodeRating } = require('./meta/metadata').episodeRating;
 const { resolveCeeId } = require('./meta/metadata').ceeMap;
@@ -1343,7 +1344,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
         const track = await externalSubs.get(match[1]);
         if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
         res.set('Access-Control-Allow-Origin','*');
-        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt', req) : track.value.content;
+        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt', req, { kind: 'external', targetId: track.target, channel: 'player' }) : track.value.content;
         return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(content);
     } catch { return res.sendStatus(503); }
 });
@@ -1942,51 +1943,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     }
 });
 
-const DIALOGUE = /^(Dialogue:[^,\r\n]*,(?:[^,\r\n]*,){8})([^\r\n]*)/gim;
-const OVERRIDE_TAG = /\{[^{}]*\}/g;
-const ASS_GROUPED_NUMBER = /\{[^{}]*\}|(?<!\p{Nd})[1-9][0-9]{0,2}(?: [0-9]{3})+(?!\p{Nd})/gu;
-const DRAWING_MODE = /\{[^{}]*\\p0*[1-9]\d*[^{}]*\}/i;
-const ARABIC_LETTER = /(?=\p{Letter})\p{Script=Arabic}/u;
-const LATIN_LETTER = /(?=\p{Letter})\p{Script=Latin}/u;
-const FONT_ENCODING = /\{[^{}]*\\fe-?\d*[^{}]*\}/i;
-const EXPLICIT_DIRECTION = /[\u202A-\u202E\u2066-\u2069]/;
-
-function keepThousandsTogether(text) {
-    return text.replace(ASS_GROUPED_NUMBER, match =>
-        match.startsWith('{') ? match : match.replace(/ /g, '\u00A0'));
-}
-
-// In RTL text a normal space can reverse digit groups. Protect only visible
-// SRT dialogue at playback, including tracks saved before this fix.
-function fixSrtNumbers(content) {
-    if (typeof content !== 'string' || !/[0-9] [0-9]{3}/.test(content)) return content;
-    return content.replace(/[^\r\n]+/g, line => {
-        if (line.includes('-->') || !/[0-9] [0-9]{3}/.test(line)) return line;
-        const parts = line.split(/(<[^<>]*>|\{[^{}]*\})/);
-        if (!parts.some((part, i) => !(i % 2) && ARABIC_LETTER.test(part))) return line;
-        return parts.map((part, i) => i % 2 ? part : keepThousandsTogether(part)).join('');
-    });
-}
-
-// libass uses automatic paragraph direction with \fe-1. The right-to-left
-// mark sets that direction even when the first visible character is Latin.
-const RTL_ASS = '{\\fe-1}\u200F';
-function fixAssDirection(content) {
-    if (typeof content !== 'string') return content;
-    return content.replace(DIALOGUE, (event, prefix, text) => {
-        if (DRAWING_MODE.test(text) || FONT_ENCODING.test(text)) return event;
-        return prefix + text.split(/(\\[Nn])/).map((part, i) => {
-            if (i % 2) return part;
-            const visible = part.replace(OVERRIDE_TAG, '').replace(/\\h/g, ' ');
-            if (!ARABIC_LETTER.test(visible)) return part;
-            // Keep space-separated thousands together without changing ASS tags.
-            const grouped = keepThousandsTogether(part);
-            if (!LATIN_LETTER.test(visible) || EXPLICIT_DIRECTION.test(visible)) return grouped;
-            return RTL_ASS + grouped;
-        }).join('');
-    });
-}
-
 // When the badge shows. Default: 2 minutes, at minute 1 and at the middle of the file.
 // TV player: 4 minutes, at minute 1, at the middle and at 80% of the file.
 const BADGE_DEFAULT = { len: 120, fractions: [.5] };
@@ -2110,8 +2066,8 @@ function addEpisodeBadgeSrt(body, info, trace, plan = BADGE_DEFAULT) {
     return bom + cues.map((c, i) => (i + 1) + nl + c.lines.join(nl)).join(nl + nl) + nl + nl;
 }
 
-async function playbackAss(body, target, tmdbKey, srt, req) {
-    if (srt) body = fixSrtNumbers(body);
+async function playbackAss(body, target, tmdbKey, srt, req, context) {
+    body = applySubtitleFixes(body, { ...context, stage: 'before-badge', format: srt ? 'srt' : 'ass', mode: 'playback' });
     const trace = {};
     try {
         const plan = isTvPlayer(req) ? BADGE_TV : BADGE_DEFAULT;
@@ -2135,11 +2091,11 @@ async function playbackAss(body, target, tmdbKey, srt, req) {
     }
 }
 
-const sendSub = (res, mime, name, body) => {
+const sendSub = (res, mime, name, body, context = { mode: 'status' }) => {
     res.setHeader('Content-Type', mime);
     res.setHeader('Content-Disposition', 'inline; filename="' + name + '"');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.send(mime.startsWith('text/x-ssa;') ? fixAssDirection(body) : body);
+    res.send(applySubtitleFixes(body, { ...context, stage: 'transport', format: mime.startsWith('text/x-ssa;') ? 'ass' : 'srt' }));
 };
 
 const BURST_GUARD_MS = 10000;
@@ -2193,8 +2149,10 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
         const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, { targetId, trackNum, format: ext, stage: 'ready' });
-        const display = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
-        return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display);
+        const live = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf;
+        const context = { kind: 'raw', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
+        const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;
+        return sendSub(res, mime, 'Ready-Track' + trackNum + '.' + ext, display, context);
     } catch (e) {
         console.error('[Raw Sub Error] Track ' + trackNum + ':', e.message);
         return res.status(502).send('Failed to load ready subtitle');
@@ -2408,10 +2366,12 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         });
     }
     if (isReady) {
-        const content = isCorrector ? await renderStoredAra(cached.content, ext, targetId, cached.displayAra, cached.storedKey || primaryCacheKey) : cached.content;
+        const live = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf;
+        const context = { kind: isCorrector ? 'ara' : 'ai', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
+        const content = isCorrector ? await renderStoredAra(cached.content, ext, targetId, cached.displayAra, cached.storedKey || primaryCacheKey, context) : cached.content;
         if (araBlocked()) return wait();
-        const display = (ext === 'ass' || ext === 'srt') && !isPrefetch && !req.query.nopf ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req) : content;
-        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display);
+        const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;
+        return sendSub(res, mime, 'Trans-Track' + trackNum + '-' + label + '.' + ext, display, context);
     }
     if (altWaitBody && cached && cached.status === 'pending' && cached.phase === 'alt') {
         return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, altWaitBody);
