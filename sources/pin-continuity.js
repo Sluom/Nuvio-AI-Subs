@@ -128,15 +128,14 @@ function createResolution(store, ep, { originRows, completeOwner = async row => 
         const owner = await anchorOwner(pin, anchor);
         if (!owner) return null;
         const same = [];
-        let unknown = false;
         for (const row of candidates.values()) {
             const actual = await completeOwner(row);
-            if (!actual) unknown = true;
             if (actual === owner) same.push(row);
             else if (actual && previousTargets(pin).includes(store.packOf(row.url))) return ambiguous;
             if (same.length > 1) return ambiguous;
         }
-        return same.length === 1 ? (unknown ? ambiguous : same[0]) : null;
+        // Missing ownership neither proves a match nor contradicts a confirmed one.
+        return same.length === 1 ? same[0] : null;
     }
     const remembered = pin => [...new Set((provedScopes.get(proofKey(pin)) || []).filter(entry => covers(entry.scope, ep)).map(entry => entry.id))];
     const previousTargets = pin => [targets.get(key(pin)), ...remembered(pin)].filter(Boolean);
