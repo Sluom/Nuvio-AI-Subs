@@ -1,5 +1,5 @@
 'use strict';
-// Temporary, read-only diagnostics. Remove this file and the OBS hooks together.
+// Temporary, read-only SubDL TOP diagnostics. Keep official/AIO transport unobserved.
 const { createHmac, randomBytes } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 let context, salt;
@@ -54,7 +54,8 @@ const boundedNumber = (v, max = 10_000_000) => /^(?:\d{1,9})$/.test(String(v ?? 
 const formatOf = v => typeof v === 'string' && /^(?:srt|ass|ssa|vtt|zip|rar|gz|7z)$/i.test(v) ? v.toLowerCase() : null;
 const langOf = v => typeof v === 'string' && /^(?:ar|ara|arabic|en|eng|english|he|heb|hebrew|hi|hin|hindi|ja|ja?p?n|japanese|tr|tur|fa|per|ru|rus|ko|kor|fr|fre|es|spa|pt|por|pob|zh|chi|de|ger|it|ita|id|ind|br_pt)$/i.test(v) ? v.toLowerCase() : null;
 const siteOf = v => ['subdl', 'subdl-top', 'subsource', 'os_legacy', 'opensubtitles', 'os_mirror', 'oscom', 'wyzie', 'opensubtitles.org', 'opensubtitles.com'].includes(v) ? v : null;
-const routeOf = v => ['official', 'official-range', 'aio', 'strem.top', 'mirror'].includes(v) ? v : null;
+const TOP_ROUTE = 'strem.top';
+const TOP_SITE = 'subdl-top';
 
 // The application never waits for output. Compact bounded batches run after the
 // current turn; a saturated diagnostic queue reports the gap, never blocking work.
@@ -111,8 +112,11 @@ const link = value => {
 const numbered = value => /^\d+(?:-\d+)?$/.test(String(value ?? '')) ? String(value).slice(0, 48) : null;
 const archive = url => scalarRef(urlOf(url)?.pathname.split('/').pop()?.replace(/\.zip$/i, ''));
 const itemId = item => item && ids.get(item);
-const isSub = item => !!itemId(item) || ['subdl', 'subdl-top'].includes(item?._site) || ['subdl', 'subdl-top'].includes(item?._source) ||
-    (typeof (item?.url || item) === 'string' && /^(?:https?:\/\/)(?:[^/.]+\.)?subdl\.com\/|^https?:\/\/(?:subdl\.strem\.top|subdl-stremio\.vercel\.app)\//i.test(item?.url || item));
+function isTop(item) {
+    if (itemId(item)) return true; // Only TOP search rows get identity records.
+    if (item?._route) return item._route === TOP_ROUTE;
+    return (item?._site ?? item?._source) === TOP_SITE || urlOf(item?.url ?? item)?.hostname === 'subdl.strem.top';
+}
 function open(imdb, season, episode, mode) {
     if (!salt) return null;
     return { id: 'sd-' + process.pid + '-' + (++sequence), imdb: target(imdb), season: numbered(season), episode: numbered(episode), mode,
@@ -121,9 +125,9 @@ function open(imdb, season, episode, mode) {
 function emit(scope, type, data = {}) {
     if (scope) out(type, typeof data === 'function' ? () => ({ scope: scope.id, ...data() }) : { scope: scope.id, ...data });
 }
-function start(scope, route, query) {
+function start(scope, query) {
     if (!scope) return null;
-    const lookup = ++scope.lookup;
+    const lookup = ++scope.lookup, route = TOP_ROUTE;
     emit(scope, 'lookup', { route, lookup, ...query });
     return { scope, route, lookup };
 }
@@ -189,19 +193,11 @@ function searchDone(scope, list) {
         row.state = scope.expired ? 'late_after_source_timeout' : 'response_not_forwarded';
         emit(scope, 'decision', { id: row.id, stage: 'search_finish', reason: row.state });
     }
-    const byRoute = { official: { received: 0, states: {} }, 'strem.top': { received: 0, states: {} } };
-    for (const row of scope.rows) {
-        const counts = byRoute[row.route] ||= { received: 0, states: {} };
-        counts.received++;
-        counts.states[row.state] = (counts.states[row.state] || 0) + 1;
-    }
-    emit(scope, 'search_summary', { byRoute, searchAttempts: scope.searchAttempts, returned: list.length, sourceTimeout: scope.expired, telegramFetchedEligible: scope.expired ? 0 : list.length });
+    const counts = { received: scope.rows.length, states: {} };
+    for (const row of scope.rows) counts.states[row.state] = (counts.states[row.state] || 0) + 1;
+    const returned = list.filter(itemId).length;
+    emit(scope, 'search_summary', { byRoute: { [TOP_ROUTE]: counts }, searchAttempts: scope.searchAttempts, returned, sourceTimeout: scope.expired, telegramFetchedEligible: scope.expired ? 0 : returned });
     scope.rows = [];
-}
-function standaloneDone(observation, items) {
-    if (!observation) return;
-    for (const item of items ?? []) rowEvent(item, 'search_returned', { reason: 'forwarded' });
-    searchDone(observation, items ?? []);
 }
 function headersOf(response) {
     const h = {};
@@ -272,22 +268,30 @@ function searchAttempt(run, attempt, r, e, ms) {
 }
 function io(value, stage, data = {}) {
     const current = context?.getStore();
-    if (!current?.subdl && !isSub(value)) return;
+    if (!current?.top && !isTop(value)) return;
     const row = itemId(value) || current?.row;
-    out(stage, () => ({ scope: row?.scope.id ?? null, id: row?.id ?? null, route: row?.route ?? routeOf(value?._route),
+    out(stage, () => ({ scope: row?.scope.id ?? null, id: row?.id ?? null, route: row?.route ?? TOP_ROUTE,
         fileRef: link(value) ?? link(current?.originalUrl), requestFileRef: link(current?.originalUrl), operation: current?.operation ?? null,
         target: current?.target ?? undefined, track: current?.track ?? undefined, ...(typeof data === 'function' ? data() : data) }));
 }
 function run(item, fn, extra = {}) {
-    let info;
+    let info, parent;
     try {
-        if (context && salt && isSub(item)) {
-            const parent = context?.getStore();
-            info = { ...parent, subdl: true, row: itemId(item) || parent?.row, operation: parent?.operation ?? 'io-' + process.pid + '-' + (++sequence),
-                originalUrl: parent?.originalUrl ?? (item?.url || item), stats: parent?.stats ?? { http: 0, attempts: new Set() }, ...extra };
+        if (context && salt) {
+            parent = context.getStore();
+            const url = item?.url ?? item;
+            const sameRequest = parent?.top && typeof item === 'string' &&
+                urlOf(url)?.href === urlOf(parent.originalUrl)?.href;
+            if (isTop(item) || sameRequest) {
+                // Keep TOP attribution through CDN redirects and nested raw URL calls.
+                const inherited = parent?.top && urlOf(url)?.href === urlOf(parent.originalUrl)?.href ? parent : undefined;
+                info = { ...inherited, top: true, row: itemId(item) || inherited?.row, operation: inherited?.operation ?? 'io-' + process.pid + '-' + (++sequence),
+                    originalUrl: url, stats: inherited?.stats ?? { http: 0, attempts: new Set() }, ...extra };
+            }
         }
     } catch { /* Selection of a diagnostic scope is optional. */ }
-    if (!info) return fn();
+    // A separate non-TOP operation must not inherit an outer TOP scope.
+    if (!info && !parent) return fn();
 
     let started = false, result, originalError, originalThrew = false;
     const original = () => {
@@ -304,7 +308,7 @@ function run(item, fn, extra = {}) {
 }
 function http(value, r, e, data) {
     const current = context?.getStore();
-    if (!current?.subdl && !isSub(value)) return;
+    if (!current?.top && !isTop(value)) return;
     if (e && typeof e === 'object') errorIds.set(e, current?.operation || true);
     const stats = current?.stats;
     if (stats) { stats.http++; if (data.attempt != null) stats.attempts.add(data.attempt); }
@@ -321,18 +325,19 @@ function transferDone(value, success) {
     if (stats) io(value, 'download_summary', { success, httpRequestsStarted: stats.http, agentAttempts: stats.attempts.size });
 }
 function rejectedBody(value, bytes) {
+    if (!context?.getStore()?.top && !isTop(value)) return;
     const size = bytes.length, body = size ? bodySnapshot(bytes) : null;
     io(value, 'existing_response_rejection', () => ({ bytes: size, reason: size ? 'error_document_pattern' : 'zero_bytes',
         ...(size && { body: responseBody({ data: body }) }) }));
 }
 function ioError(value, e, stage) {
-    if (!context?.getStore()?.subdl && !isSub(value)) return;
+    if (!context?.getStore()?.top && !isTop(value)) return;
     if (errorIds.has(e)) return;
     const observed = compactFailure(e);
     io(value, stage, () => failure(observed));
 }
 function members(entries) {
-    if (!context?.getStore()?.subdl) return;
+    if (!context?.getStore()?.top) return;
     io(null, 'archive_inventory', { entries: entries.length, crc: 'checked_only_for_extracted_entry',
         memberFields: ['n', 'nameRef', 'extension', 'bytes', 'directory', 'eligible', 'encrypted', 'compressionMethod'] });
     for (let start = 0; start < entries.length; start += 24) {
@@ -345,26 +350,23 @@ function members(entries) {
     }
 }
 function kind(bytes) {
-    if (!context?.getStore()?.subdl) return;
+    if (!context?.getStore()?.top) return;
     const hex = bytes.subarray(0, 8).toString('hex');
     io(null, 'payload', { bytes: bytes.length, magic: hex.startsWith('504b') ? 'ZIP' : hex.startsWith('1f8b') ? 'GZIP' :
         hex.startsWith('526172211a07') ? 'RAR' : hex.startsWith('377abcaf271c') ? '7z' : bytes.length ? 'raw_unknown' : 'empty' });
 }
 function list(value, stage, meta = {}) {
-    const total = {};
     for (const [lane, items] of [['ready_srt', value?.srt], ['shared_ass', value?.ass], ['corrector_srt', value?.correctorSrt]]) {
         if (!Array.isArray(items)) continue;
-        total[lane] = items.length;
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
-            io(item, 'list_slot', { ...meta, stage, lane, slot: i + 1, verified: item?._verified === true, bad: item?._bad === true });
+            if (isTop(item)) io(item, 'list_slot', { ...meta, stage, lane, slot: i + 1, verified: item?._verified === true, bad: item?._bad === true });
         }
     }
-    return total;
 }
 function catalog(raw, value, meta) {
     const currentRows = raw.map(itemId).filter(Boolean);
-    catalogRows.set(value, currentRows);
+    if (currentRows.length) catalogRows.set(value, currentRows);
     const totals = {};
     const destinations = new Map();
     for (const [lane, items] of [['ready_srt', value.srt], ['shared_ass', value.ass], ['corrector_srt', value.correctorSrt]]) {
@@ -387,13 +389,15 @@ function catalog(raw, value, meta) {
         for (const slot of slots) r.lanes[slot.lane] = (r.lanes[slot.lane] || 0) + 1;
         emit(row.scope, 'catalog_row', { id: row.id, route: row.route, ...meta, result, verify: row.verify, reasons: row.lanes ? { ...row.lanes } : null, slots });
     }
-    out('catalog_summary', { ...meta, perSearchOrigin: totals, telegramKept: [...value.ass, ...value.srt].filter(item => ['subdl', 'subdl-top'].includes(item?._site)).length, telegramKeptBySite: Object.fromEntries(['subdl', 'subdl-top'].map(site => [site, [...value.ass, ...value.srt].filter(item => item?._site === site).length])) });
-    list(value, meta.stage, meta);
+    const kept = [...value.ass, ...value.srt].filter(isTop).length;
+    if (currentRows.length || kept || (value.correctorSrt || []).some(isTop)) {
+        out('catalog_summary', { ...meta, topFetched: currentRows.length, perSearchOrigin: totals, telegramKept: kept, telegramKeptBySite: { [TOP_SITE]: kept } });
+        list(value, meta.stage, meta);
+    }
 }
 function chosen(item, lane, slot, configured, reason) {
-    if (!isSub(item) && !['subdl', 'subdl-top'].includes(configured)) return;
-    if (isSub(item)) io(item, 'slot_choice', { lane, slot, configured, picked: siteOf(item?._site ?? item?._source) ?? 'subdl', reason, verified: !!item?._verified });
-    else out('slot_choice', { lane, slot, configured, picked: siteOf(item?._site), fileRef: link(item), reason });
+    if (isTop(item)) io(item, 'slot_choice', { lane, slot, configured, picked: TOP_SITE, reason, verified: !!item?._verified });
+    else if (configured === TOP_SITE) out('slot_choice', { lane, slot, configured, picked: siteOf(item?._site), fileRef: link(item), reason });
 }
 function delivered(list, meta, catalogValue) {
     // Build the join off the response path. It describes evidence only, never writes a pin.
@@ -415,10 +419,10 @@ function observeDelivered(list, meta, rows) {
         const original = path?.searchParams.get('url');
         if (!original) continue;
         const site = track?.source ?? (/^trans-([a-z.-]+)-ara-/.exec(track?.id)?.[1]) ?? null;
-        if (!itemId(track) && !isSub({ url: original, _site: site })) continue;
-        const diagnosticItem = { url: original, _site: site === 'subdl-top' || urlOf(original)?.hostname === 'subdl.strem.top' ? 'subdl-top' : 'subdl' };
-        carry(track, diagnosticItem);
         const direct = itemId(track);
+        if (!direct && !isTop({ url: original, _site: site })) continue;
+        const diagnosticItem = { url: original, _site: TOP_SITE };
+        carry(track, diagnosticItem);
         const directInCurrentCatalog = currentRows.has(direct);
         const matches = directInCurrentCatalog ? [] : byOriginal.get(urlOf(original)?.href) ?? [];
         const linked = directInCurrentCatalog ? direct : matches.length === 1 ? matches[0] : null;
@@ -447,6 +451,7 @@ function observeDelivered(list, meta, rows) {
     if (rows.length || Object.keys(counts).length) out('response_summary', { ...meta, tracksBySearchOrigin: counts, rowsBySearchOrigin: perOrigin });
 }
 function savedComparison(fresh, saved, final, format) {
+    if (!fresh.some(itemId)) return;
     out('saved_slot_comparison', () => {
         const lane = format === 'srt' ? 'corrector_srt' : 'corrector_ass';
         for (const item of fresh) {
@@ -460,25 +465,21 @@ function savedComparison(fresh, saved, final, format) {
     });
 }
 function rescueTail(original, list, tried, targetId, slot, format, reason) {
-    if (!isSub(original) || tried >= list.length) return;
+    if (!isTop(original) || tried >= list.length) return;
     out('rescue_tail_diagnostics', () => {
         for (let i = tried; i < list.length; i++) alt(original, list[i], 'replacement_candidate_not_attempted', { target: target(targetId), slot, format, reason });
         return null;
     });
 }
-function responseRowsSkipped(data, reason) {
-    if (!Array.isArray(data?.subtitles)) return;
-    for (const item of data.subtitles) rowEvent(item, 'provider_filter', { reason });
-}
 function alt(original, item, stage, meta) {
-    if (!isSub(original) && !isSub(item)) return;
-    io(isSub(original) ? original : item, stage, () => ({ ...meta, originalRef: link(original), candidateRef: item && link(item),
-        candidateSite: siteOf(item?._site ?? item?._source), candidateRoute: itemId(item)?.route ?? routeOf(item?._route),
+    if (!isTop(original) && !isTop(item)) return;
+    io(isTop(original) ? original : item, stage, () => ({ ...meta, originalRef: link(original), candidateRef: item && link(item),
+        candidateSite: siteOf(item?._site ?? item?._source), candidateRoute: isTop(item) ? TOP_ROUTE : null,
         candidateId: itemId(item)?.id ?? null, candidateScope: itemId(item)?.scope.id ?? null, releaseRef: scalarRef(item?.fileName ?? item?.name),
         archiveRef: item?.url ? archive(item.url) : null }));
 }
 module.exports = { run };
 for (const [name, fn] of Object.entries({ open, emit, start, receive, rowEvent, carry, searchDone, searchAttempt, io, http, ioError, transferDone, rejectedBody,
-    members, kind, list, catalog, chosen, delivered, alt, standaloneDone, savedComparison, rescueTail, responseRowsSkipped, safe, target, scalarRef, siteOf, link, itemId, hostOf, isSub, count: numbered, status: value => boundedNumber(value, 599), current: () => context?.getStore() })) {
+    members, kind, list, catalog, chosen, delivered, alt, savedComparison, rescueTail, safe, target, scalarRef, siteOf, link, itemId, hostOf, isTop, count: numbered, status: value => boundedNumber(value, 599), current: () => context?.getStore() })) {
     module.exports[name] = (...args) => { try { return fn(...args); } catch { return undefined; } };
 }

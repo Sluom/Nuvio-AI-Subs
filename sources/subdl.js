@@ -80,11 +80,13 @@ async function getJson(url, timeout, trace) {
         headers: { 'User-Agent': USER_AGENTS[i], 'Accept': 'application/json' },
         timeout
       });
-      obs.searchAttempt(trace, i + 1, r, null, Date.now() - started);
-      obs.receive(trace, r.data);
+      if (trace) {
+        obs.searchAttempt(trace, i + 1, r, null, Date.now() - started);
+        obs.receive(trace, r.data);
+      }
       return r.data;
     } catch (e) {
-      obs.searchAttempt(trace, i + 1, null, e, Date.now() - started);
+      if (trace) obs.searchAttempt(trace, i + 1, null, e, Date.now() - started);
       lastErr = e;
       if (e?.response?.status !== 403) break;
     }
@@ -111,16 +113,15 @@ function setIdCache(imdbId, rec) {
   if (idCache.size >= MAX_ID_CACHE && !idCache.has(imdbId)) idCache.delete(idCache.keys().next().value);
   idCache.set(imdbId, rec);
 }
-async function subdlRequest(key, params, observation) {
-  const trace = obs.start(observation, 'official', { method: params.imdb_id ? 'imdb' : params.tmdb_id ? 'tmdb' : 'name', hi: params.hi === '1', page: Number(params.page) || 1 });
+async function subdlRequest(key, params) {
   const qs = new URLSearchParams({ api_key: key, ...params });
-  return (await getJson(`${SUBDL_API}?${qs.toString()}`, 10000, trace)) || {};
+  return (await getJson(`${SUBDL_API}?${qs.toString()}`, 10000)) || {};
 }
 const isNotFound = d => !!d && !d.status && NOT_FOUND_RE.test(String(d.error || ''));
-function resolveTmdb(key, imdbId, isSeries, baseParams, observation) {
+function resolveTmdb(key, imdbId, isSeries, baseParams) {
   const hit = idCache.get(imdbId);
-  if (hit && hit.until > Date.now()) { obs.emit(observation, 'identity_lookup_cache', { tmdbKnown: !!hit.tmdbId }); return Promise.resolve(hit); }
-  if (idPending.has(imdbId)) { obs.emit(observation, 'identity_lookup_shared', {}); return idPending.get(imdbId); }
+  if (hit && hit.until > Date.now()) return Promise.resolve(hit);
+  if (idPending.has(imdbId)) return idPending.get(imdbId);
   const p = (async () => {
     const rec = { tmdbId: null, name: null, until: Date.now() + ID_RETRY_TTL_MS };
     try {
@@ -133,8 +134,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams, observation) {
     if (rec.name) {
       rec.until = Date.now() + ID_FAIL_TTL_MS;
       try {
-        const data = await subdlRequest(key, { ...baseParams, film_name: rec.name }, observation);
-        if (Array.isArray(data.subtitles)) for (const row of data.subtitles) obs.rowEvent(row, 'provider_filter', { reason: 'title_lookup_identity_only' });
+        const data = await subdlRequest(key, { ...baseParams, film_name: rec.name });
         const found = Array.isArray(data.results) ? data.results.find(r => r && r.imdb_id === imdbId && r.tmdb_id) : null;
         if (found) {
           rec.tmdbId = String(found.tmdb_id);
@@ -150,14 +150,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams, observation) {
   idPending.set(imdbId, p);
   return p;
 }
-async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch, observation }) {
-  const distinct = observation === undefined;
-  if (distinct) {
-    observation = obs.open(imdbId, season, episode, packSearch ? 'official_only_pack' : coverage ? 'official_only_coverage' : 'official_only');
-    obs.emit(observation, 'search_start', { imdb: observation?.imdb, season: observation?.season, episode: observation?.episode, mode: observation?.mode, languages: wanted });
-  }
-  let reported;
-  try {
+async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -171,11 +164,11 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     if (!packSearch) baseParams.episode = String(episode);
   }
   async function query(params) {
-    const first = await subdlRequest(key, params, observation);
+    const first = await subdlRequest(key, params);
     if (!packSearch || !Array.isArray(first.subtitles)) return first;
     const subtitles = [...first.subtitles];
     for (let page = 2; page <= Number(first.total_pages); page++) {
-      const next = await subdlRequest(key, { ...params, page: String(page) }, observation);
+      const next = await subdlRequest(key, { ...params, page: String(page) });
       if (!next.status || !Array.isArray(next.subtitles)) throw new Error('SubDL page unavailable');
       if (!next.subtitles.length) break;
       subtitles.push(...next.subtitles);
@@ -184,7 +177,7 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
   }
   const runBoth = idParams => Promise.allSettled([
     query({ ...idParams, ...baseParams }),
-    packSearch ? Promise.resolve({ status: true, subtitles: [] }) : subdlRequest(key, { ...idParams, ...baseParams, hi: '1' }, observation)
+    packSearch ? Promise.resolve({ status: true, subtitles: [] }) : subdlRequest(key, { ...idParams, ...baseParams, hi: '1' })
   ]);
   const bothMissing = r => r[0].status === 'fulfilled' && isNotFound(r[0].value) && (packSearch || (r[1].status === 'fulfilled' && isNotFound(r[1].value)));
   const cached = idCache.get(imdbId);
@@ -195,7 +188,7 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
       idCache.delete(imdbId);
       res = await runBoth({ imdb_id: imdbId });
     } else {
-      const rec = await resolveTmdb(key, imdbId, isSeries, baseParams, observation);
+      const rec = await resolveTmdb(key, imdbId, isSeries, baseParams);
       if (rec.tmdbId) {
         const res2 = await runBoth({ tmdb_id: rec.tmdbId });
         if (!bothMissing(res2)) {
@@ -217,7 +210,6 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
     }
     const d = r.value;
     if (!d.status || !Array.isArray(d.subtitles)) {
-      if (!d.status) obs.responseRowsSkipped(d, 'provider_unsuccessful_status');
       if (coverage && !isNotFound(d)) throw new Error('SubDL unavailable');
       if (!isNotFound(d)) console.log(`[SubDL] رد غير متوقع: ${d.error || 'بدون تفاصيل'}`);
       return [];
@@ -226,11 +218,7 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
   };
   const normal = take(normalRes);
   const hiList = take(hiRes);
-  reported = mapOfficialRows({ normal, hiList, wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch });
-  return reported;
-  } finally {
-    if (distinct) obs.standaloneDone(observation, reported);
-  }
+  return mapOfficialRows({ normal, hiList, wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch });
 }
 function safeAioLink(value) {
   try {
@@ -252,23 +240,22 @@ function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSerie
   const out = [];
   const rangeOut = [];
   for (const s of [...normal, ...hiList]) {
-    if (!s || !(aio ? s.full_url || s.url : s.url)) { obs.rowEvent(s, 'provider_filter', { reason: 'missing_link' }); continue; }
-    if (aio && isSeries && s.season != null && Number(s.season) !== Number(season)) { obs.rowEvent(s, 'provider_filter', { reason: 'season_mismatch' }); continue; }
+    if (!s || !(aio ? s.full_url || s.url : s.url)) continue;
+    if (aio && isSeries && s.season != null && Number(s.season) !== Number(season)) continue;
     let isRange = false;
     if (s.full_season) {
-      if (!includePacks) { obs.rowEvent(s, 'provider_filter', { reason: 'pack_disabled' }); continue; }
-      if (isSeries && season != null && s.season != null && Number(s.season) !== Number(season) && !(packSearch && !Number(s.season))) { obs.rowEvent(s, 'provider_filter', { reason: 'season_mismatch' }); continue; }
+      if (!includePacks) continue;
+      if (isSeries && season != null && s.season != null && Number(s.season) !== Number(season) && !(packSearch && !Number(s.season))) continue;
     } else if (!packSearch && isSeries && s.episode != null && Number(s.episode) !== epNum) {
       const ef = Number(s.episode_from), ee = Number(s.episode_end);
-      if (!(includePacks && ef > 0 && ee > ef && ee <= 5000 && epNum >= ef && epNum <= ee)) { obs.rowEvent(s, 'provider_filter', { reason: 'episode_mismatch' }); continue; }
+      if (!(includePacks && ef > 0 && ee > ef && ee <= 5000 && epNum >= ef && epNum <= ee)) continue;
       isRange = true;
     }
-    if (packSearch && !s.full_season && s.episode > 0 && !(Number(s.episode_end) > Number(s.episode_from))) { obs.rowEvent(s, 'provider_filter', { reason: 'pack_search_excludes_single_episode' }); continue; }
+    if (packSearch && !s.full_season && s.episode > 0 && !(Number(s.episode_end) > Number(s.episode_from))) continue;
     const langCode = detectLang(s.language) || detectLang(s.lang);
-    if (!langCode || !wantedSet.has(langCode)) { obs.rowEvent(s, 'provider_filter', { reason: 'language_not_requested_or_unknown' }); continue; }
+    if (!langCode || !wantedSet.has(langCode)) continue;
     const path = cleanPath(s.url || s.full_url);
-    if (aio && !safeAioLink(s.full_url || s.url)) { obs.rowEvent(s, 'provider_filter', { reason: 'invalid_aio_download_link' }); continue; }
-    console.log('[SubDL Auth source]', JSON.stringify({ selected: s.full_url ? 'full_url' : 'url' }));
+    if (aio && !safeAioLink(s.full_url || s.url)) continue;
     const item = makeSub({
       url: absUrl(s.full_url || s.url),
       name: s.release_name || s.name,
@@ -278,8 +265,6 @@ function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSerie
       route: aio ? 'aio' : isRange ? 'official-range' : 'official'
     });
     item.uploader = s.author || s.uploader;
-    obs.carry(s, item);
-    obs.rowEvent(item, 'provider_mapping', { reason: 'mapped', format: item.format, hi: item.hearingImpaired, normalizedLanguage: langCode, range: isRange });
     if (coverage) {
       item.coverageSeason = Number(s.season);
     }
@@ -289,12 +274,10 @@ function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSerie
   const normalRanges = out.length < 2 ? rangeOut.slice(0, MAX_RANGE_PACKS) : [];
   out.push(...normalRanges);
   if (keepPack) out.push(...rangeOut.filter(item => !normalRanges.includes(item) && keepPack(item)));
-  for (const item of rangeOut) if (!out.includes(item)) obs.rowEvent(item, 'provider_filter', { reason: 'episode_range_pack_policy' });
   return out;
 }
-async function fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation }) {
-  const trace = obs.start(observation, 'aio', { method: 'imdb', hi: 'included', page: 1 });
-  const rows = await requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted, trace });
+async function fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack }) {
+  const rows = await requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted });
   return mapOfficialRows({ normal: rows, wanted, season, episode, isSeries, includePacks, keepPack, aio: true });
 }
 function mapStremioList(list, route, wantedSet, fallbackLang) {
@@ -325,7 +308,7 @@ function stremConfig(key, langCode) {
 async function fetchStremTop({ key, imdbId, season, episode, isSeries, langCode, wantedSet, observation }) {
   const mediaType = isSeries ? 'series' : 'movie';
   const targetId = isSeries ? `${imdbId}:${season}:${episode}` : imdbId;
-  const data = await getJson(`${SUBDL_STREM}/${stremConfig(key, langCode)}/subtitles/${mediaType}/${targetId}.json`, 9000, obs.start(observation, 'strem.top', { method: 'imdb', hi: 'included' }));
+  const data = await getJson(`${SUBDL_STREM}/${stremConfig(key, langCode)}/subtitles/${mediaType}/${targetId}.json`, 9000, obs.start(observation, { method: 'imdb', hi: 'included' }));
   return mapStremioList(data && data.subtitles, 'strem.top', wantedSet, langCode);
 }
 async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSet }) {
@@ -354,13 +337,13 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   observation ||= obs.open(imdbId, season, episode, wanted.includes('AR') ? 'arabic' : 'foreign');
   obs.emit(observation, 'search_start', { imdb: observation?.imdb, season: observation?.season, episode: observation?.episode, mode: observation?.mode, languages: wanted });
   const routes = [
-    ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
-    ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, observation })],
+    ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
+    ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
     ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet, observation })]
   ].filter(([route]) => !onlyTop || route === 'strem.top');
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {
-    obs.emit(observation, 'route_finished', { route: routes[i][0], status: r.status, mapped: r.status === 'fulfilled' ? r.value.length : 0, ...(r.status === 'rejected' && { httpStatus: obs.status(r.reason?.response?.status), code: obs.safe(r.reason?.code) }) });
+    if (routes[i][0] === 'strem.top') obs.emit(observation, 'route_finished', { route: routes[i][0], status: r.status, mapped: r.status === 'fulfilled' ? r.value.length : 0, ...(r.status === 'rejected' && { httpStatus: obs.status(r.reason?.response?.status), code: obs.safe(r.reason?.code) }) });
     if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${routes[i][0] === 'aio' ? obs.safe(r.reason?.code) || obs.status(r.reason?.response?.status) || 'unavailable' : errText(r.reason)}`);
   });
   const unique = [];
