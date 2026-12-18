@@ -1,3 +1,4 @@
+const pinPack = require('./pin-pack');
 const { TSUBDL, sourceId, sourceLabel } = require('../core/source-identity');
 const { markProfile } = require('./mark-profile');
 const axios = require('axios');
@@ -618,14 +619,14 @@ function detectAssContent(text, item) {
     return /^\s*Dialogue:/im.test(text) || /\[Events\]/i.test(text) || /\[Script Info\]/i.test(text);
 }
 
-async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, subdlKey = '') {
+async function verifyArabicSub(s, subsourceKey, epInfo = null, verifyTimeoutMs = VERIFY_TIMEOUT_MS, subdlKey = '', strictPack = false) {
     let timer;
     try {
         const { extractCuesUniversal } = require('../ai/ai').shared;
-        const effectiveEpInfo = s._epOverride || resolveEpInfoForUrl(s.url, epInfo);
+        const effectiveEpInfo = strictPack ? { ...epInfo, pinPack: true } : s._epOverride || resolveEpInfoForUrl(s.url, epInfo);
         const primaryRawKey = makeRawKey(s.url, epInfo);
         const effectiveRawKey = makeRawKey(s.url, effectiveEpInfo);
-        let text = getRawCache(primaryRawKey) || getRawCache(effectiveRawKey);
+        let text = !strictPack && (getRawCache(primaryRawKey) || getRawCache(effectiveRawKey));
         if (!text) {
             text = await Promise.race([
                 loadSubText(s.url, subsourceKey, effectiveEpInfo, subdlKey),
@@ -1312,16 +1313,61 @@ function markRetryRecovered(before, v) {
     }
 }
 
+async function recoverPinnedPacks(args, previous) {
+    const eligible = previous.pinMissing.filter(pinPack.opposite);
+    if (!eligible.length || !args.subdlKey || args.season == null || args.episode == null) return previous;
+    await pinRetrySleep(pinPack.WAIT_MS);
+    const current = await srcpins.forSeries(args.imdbId);
+    const configured = args.priorityPins ? srcpins.firstSlots(current) : current;
+    const tokens = new Set(configured.map(srcpins.tokenOf));
+    const epInfo = { season: args.season, episode: args.episode };
+    const wait = (work, ms) => {
+        let timer;
+        return Promise.race([work, new Promise(resolve => { timer = setTimeout(() => resolve(null), ms); })])
+            .finally(() => clearTimeout(timer));
+    };
+    const deadline = Date.now() + BG_VERIFY_WINDOW_MS;
+    const hits = await pinPack.fetchOppositePacks(eligible.filter(p => tokens.has(srcpins.tokenOf(p))), {
+        ...args, ara: true, pinStore: srcpins, within: wait, timeout: BG_SOURCE_TIMEOUTS.subdl,
+        async validate(row, pin) {
+            const left = deadline - Date.now();
+            if (left <= 0 || configured.some(other => other !== pin && other.kind === pin.kind && srcpins.matches(other, row))) return null;
+            const verified = await verifyArabicSub({ ...row, _site: row._source }, args.subsourceKey,
+                epInfo, Math.min(left, BG_VERIFY_TIMEOUT_MS), args.subdlKey, true);
+            return verified?.format === pin.kind ? verified : null;
+        }
+    });
+    if (!hits.length) return previous;
+    const result = { ...previous, pinMissing: previous.pinMissing.slice(), preferred: { ...previous.preferred } };
+    for (const [kind, field] of [['ass', 'ass'], ['srt', 'correctorSrt']]) {
+        const rows = hits.filter(hit => hit.pin.kind === kind);
+        if (!rows.length) continue;
+        const candidates = new Map(previous[field].map(item => [cleanPath(item.url), item]));
+        for (const { item } of rows) candidates.set(cleanPath(item.url), item);
+        const matches = (pin, item) => srcpins.matches(pin, item) || pinPack.matchesRescue(pin, item, srcpins);
+        const placed = srcpins.applyPins([...candidates.values()], configured, kind, matches);
+        const list = kind === 'srt' ? placed.list.slice(0, CORRECTOR_MAX) : placed.list;
+        const recovered = placed.placed.filter(p => p.track <= CORRECTOR_MAX && pinPack.matchesRescue(p.pin, p.item, srcpins));
+        if (!recovered.length) continue;
+        result[kind === 'ass' ? 'pinnedAss' : field] = list;
+        result.pinMissing = result.pinMissing.filter(pin => !recovered.some(p => srcpins.tokenOf(p.pin) === srcpins.tokenOf(pin)));
+        result.preferred[kind] = configured.find(pin => pin.kind === kind && matches(pin, list[0]));
+    }
+    return result;
+}
+
 async function retryForPins(args, first, key, t0) {
     const tag = args.imdbId + ' ' + args.season + ':' + args.episode;
     const names = first.pinMissing.map(p => (p.kind === 'ass' ? 'ASS' : 'SRT') + ' تراك ' + p.track).join('، ');
     let best = first;
     let ok = false;
+    let attempts = 0;
     for (let i = 0; i < PIN_RETRY_WAITS_MS.length && !ok; i++) {
         const last = i === PIN_RETRY_WAITS_MS.length - 1;
         if (!args.priorityPins && Date.now() - t0 + PIN_RETRY_WAITS_MS[i] > PIN_RETRY_BUDGET_MS) break;
         console.log('[تثبيت 🔁] ' + tag + ': المثبّت (' + names + ') ما نزل ⟵ أعيد الجلب بعد ' + (PIN_RETRY_WAITS_MS[i] / 1000) + ' ث (محاولة ' + (i + 1) + ' من ' + PIN_RETRY_WAITS_MS.length + ')');
         await pinRetrySleep(PIN_RETRY_WAITS_MS[i]);
+        attempts++;
         let v = null;
         try { v = await getArabicSubsForCorrectionOnce({ ...args, noCache: true, retryPending: !last }); } catch (e) { v = null; }
         if (!v) continue;
@@ -1335,6 +1381,10 @@ async function retryForPins(args, first, key, t0) {
             const sameMissing = !args.priorityPins || v.pinMissing.length === best.pinMissing.length;
             if (recoveredMore || (sameMissing && readyCount(v) >= readyCount(best))) best = v;
         }
+    }
+    if (!ok && attempts === PIN_RETRY_WAITS_MS.length) {
+        try { best = await recoverPinnedPacks(args, best); } catch { /* preserve ordinary fallback */ }
+        ok = !best.pinMissing.length;
     }
     if (!ok) {
         pinRetryDone.set(key, Date.now());

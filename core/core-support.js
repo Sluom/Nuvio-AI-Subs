@@ -390,16 +390,18 @@ function initAiPinRetry() {
 
 function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
   const active = new Map(), recent = new Map();
-  return function find(key, pins, fetch, matches, { start = now(), priority = false } = {}) {
+  return function find(key, pins, fetch, matches, { start = now(), priority = false, recover } = {}) {
     if (!pins.length) return Promise.resolve([]);
     if (active.has(key)) return active.get(key);
     if (recent.has(key) && now() - recent.get(key) < cooldown) return Promise.resolve([]);
     const result = (async () => {
       let remaining = pins.slice();
       const found = [];
+      let attempts = 0;
       for (const ms of waits) {
         if (!priority && now() - start + ms > budget) break;
         await sleep(ms);
+        attempts++;
         // Like ARA, priority requests get both attempts even after the normal time budget.
         let sources;
         try { sources = await fetch(remaining, priority ? budget : Math.max(0, budget - (now() - start))); }
@@ -411,6 +413,15 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
           return false;
         });
         if (!remaining.length) break;
+      }
+      if (remaining.length && attempts === waits.length && recover) {
+        let rescued = [];
+        try { rescued = await recover(remaining, sleep); } catch { /* keep the normal fallback */ }
+        for (const { pin, item } of rescued) {
+          if (!remaining.includes(pin)) continue;
+          remaining = remaining.filter(p => p !== pin);
+          if (!found.some(old => old.url === item.url && old.ext === item.ext)) found.push(item);
+        }
       }
       if (remaining.length) {
         recent.set(key, now());

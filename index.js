@@ -1,3 +1,4 @@
+const pinPack = require('./sources/pin-pack');
 const { TSUBDL, TSUBDL_LABEL, sourceId, slotCacheKey, sourceTrackName, renameTopTrack } = require('./core/source-identity');
 const express = require('express');
 const cors = require('cors');
@@ -51,7 +52,8 @@ function makePinEntry(item) {
     name: nameOf(item),
     playerSourceId: readyIdOf(item),
     uploader: sourceUploader(item) || undefined,
-    ...(item._pinRetry ? { _pinRetry: true } : {})
+    ...(item._pinRetry ? { _pinRetry: true } : {}),
+    ...(item._packPin ? { _packPin: item._packPin } : {})
   };
 }
 
@@ -206,10 +208,12 @@ function aiSlotKey(id, ext, config) {
 
 const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
-    async validate(item, { subsourceKey, targetId, label, fresh, subdlKey }) {
-        const text = await fetchAndExtractSub(item.url, subsourceKey, parseEpInfoFromTargetId(targetId), srcOf(item), fresh, subdlKey);
+    async validate(item, { subsourceKey, targetId, label, fresh, subdlKey, packLang }) {
+        const ep = parseEpInfoFromTargetId(targetId);
+        const text = await fetchAndExtractSub(item.url, subsourceKey, packLang ? { ...ep, pinPack: true } : ep, srcOf(item), fresh, subdlKey);
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
-        return hasSubtitleText(extractCuesUniversal(text)) ? text : '';
+        const cues = extractCuesUniversal(text);
+        return hasSubtitleText(cues) && (!packLang || pinPack.textLanguage(cues, packLang)) ? text : '';
     }
 });
 
@@ -382,6 +386,7 @@ tgbot.registerAiClear(clearAiJobs);
 const aiPinLang = item => playerLabel(item, 'ai', 'srt', 1).sourceLang || 'eng';
 const aiSourceSite = item => sourceId(item._site || item._source ||
     (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : ''));
+const matchesPackPin = (pins, pin, item) => pins.matches(pin, item) || pinPack.matchesRescue(pin, item, pins);
 const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang(item), name: String(nameOf(item) || item.subtitleFileName || '').slice(0, 200) });
 function findUsableAiPin(pin, pool, id, config, checks) {
     return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
@@ -591,6 +596,22 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     return queued;
 }
 
+// Only the explicitly rescued slot may take precedence over a frozen episode order.
+function applyRescuedSlots(frozen, fresh) {
+    if (!fresh.some(item => item?._packPin)) return frozen;
+    const result = frozen.slice();
+    fresh.forEach((item, slot) => {
+        if (!item?._packPin) return;
+        const elsewhere = result.findIndex((old, i) => i !== slot && old?.url === item.url);
+        if (elsewhere !== -1) {
+            if (result[slot]) result[elsewhere] = result[slot];
+            else result.splice(elsewhere, 1);
+        }
+        result[slot] = makePinEntry(item);
+    });
+    return result;
+}
+
 async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList, isPrefetch = false) {
     const freshSrt = (freshSrtList || []).slice(0, 4);
     const freshAss = (freshAssList || []).slice(0, 4);
@@ -646,12 +667,14 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
         }
     }
 
-    if ((!saved || changed || isPrefetch) && (finalSrt.length > 0 || finalAss.length > 0)) {
-        const docToSave = { srt: finalSrt, ass: finalAss };
+    const pinnedSrt = applyRescuedSlots(finalSrt, freshSrt), pinnedAss = applyRescuedSlots(finalAss, freshAss);
+    const rescued = pinnedSrt !== finalSrt || pinnedAss !== finalAss;
+    if ((!saved || changed || isPrefetch || rescued) && (pinnedSrt.length > 0 || pinnedAss.length > 0)) {
+        const docToSave = { srt: pinnedSrt, ass: pinnedAss };
         pinnedCorrectorMemCache.set(pinKey, docToSave);
         db.saveDoc('job', pinKey, docToSave).catch(() => {});
     }
-    return { pinnedSrt: finalSrt, pinnedAss: finalAss };
+    return { pinnedSrt, pinnedAss };
 }
 
 const armCache = new Map();
@@ -1383,7 +1406,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     async function respond(body) {
         const araGenerations = new Map();
         body.subtitles = await Promise.all(body.subtitles.map(async entry => {
-            const { player, ...track } = renameTopTrack({ ...entry });
+            const { player, packPin, ...track } = renameTopTrack({ ...entry });
             if (!fromBot) {
                 delete track.rel;
                 delete track.source;
@@ -1508,8 +1531,9 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 if (corrected && pins.length) {
                     const url = new URL(track.url);
                     const site = s.source || /^trans-(.+)-ara-/.exec(track.id)?.[1];
-                    const item = { url: url.searchParams.get('url'), _site: site, name: s.rel };
-                    const matches = pin => pin.kind === corrected[1] && !!site && srcpins.matches({ ...pin, strictPack: true }, item);
+                    const item = { url: url.searchParams.get('url'), _site: site, name: s.rel, _packPin: s.packPin };
+                    const matches = pin => pin.kind === corrected[1] && !!site && matchesPackPin(srcpins, { ...pin, strictPack: true }, item);
+                    if (fromBot && s.packPin && preferred.some(matches)) track.pinned = true;
                     if (fromBot && pins.some(matches)) track.pinned = true;
                     if (preferred.some(matches)) {
                         matchedPreferred.add(corrected[1]);
@@ -1518,8 +1542,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 }
                 if (aiAlways && /\/stream-ai\./.test(path)) {
                     const d = aiJobs.fromPath(path);
-                    if (d && cachedAiPins.some(p => p.kind === d.ext && aiPins.matches(p,
-                        { url: d.url, _site: s.source, name: s.rel, lang: s.player?.sourceLang || 'eng' }))) {
+                    if (d && (s.packPin ? aiPins.firstSlots(cachedAiPins).concat(cachedAiPins) : cachedAiPins).some(p => p.kind === d.ext && matchesPackPin(aiPins, p,
+                        { url: d.url, _site: s.source, name: s.rel, lang: s.player?.sourceLang || 'eng', _packPin: s.packPin }))) {
                         track.pinned = track.sourcePinned = true;
                     }
                 }
@@ -1541,10 +1565,16 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const tracks = { ass: [], srt: [] };
             for (const sub of saved.subs) {
                 const d = aiJobs.fromPath(sub.path);
-                if (d) tracks[d.ext].push({ url: d.url, _site: sub.source, name: sub.rel, lang: sub.player?.sourceLang || 'eng' });
+                if (d) tracks[d.ext].push({ url: d.url, _site: sub.source, name: sub.rel, lang: sub.player?.sourceLang || 'eng', _packPin: sub.packPin });
             }
             const checks = { unavailable: new Set(), checked: new Map(), deadline: Date.now() + ALT_SEARCH_MS };
-            const hits = await Promise.all(pins.map(pin => findUsableAiPin(pin, tracks[pin.kind], id, addonCfg, checks)));
+            const hits = await Promise.all(pins.map(async pin => {
+                const original = await findUsableAiPin(pin, tracks[pin.kind], id, addonCfg, checks);
+                if (original) return original;
+                const receipts = tracks[pin.kind].filter(item => item.lang === pin.lang && pinPack.matchesRescue(pin, item, aiPins));
+                return receipts.length ? aiSlots.findUsablePin(aiSlotKey(id, pin.kind, addonCfg), receipts,
+                    { ...addonCfg, targetId: id, label: pin.kind.toUpperCase(), packLang: pin.lang }, checks) : null;
+            }));
             return hits.every(Boolean) && !checks.unavailable.size;
         };
         if (await validSaved(savedAtEntry)) return serveSaved(savedAtEntry);
@@ -1736,14 +1766,15 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             : (arabicSubs.srt || []);
         const { pinnedSrt: corrSrtList, pinnedAss: corrAssList } = preview
             ? { pinnedSrt: initialCorrSrtList, pinnedAss: arabicSubs.ass || [] }
-            : await resolvePinnedCorrectorTracks(finalTargetId, initialCorrSrtList, arabicSubs.ass || [], isPrefetch && !needsPinSearch);
+            : await resolvePinnedCorrectorTracks(finalTargetId, initialCorrSrtList, arabicSubs.pinnedAss || arabicSubs.ass || [], isPrefetch && !needsPinSearch);
         if (!preview) {
             persistRawTracks(finalTargetId, corrSrtList, addonCfg.subsourceKey, 'srt', addonCfg.subdlKey).catch(() => {});
             persistRawTracks(finalTargetId, corrAssList, addonCfg.subsourceKey, 'ass', addonCfg.subdlKey).catch(() => {});
         }
         const botPins = priorityPins && fromBot ? await srcpins.forSeries(finalTargetId) : [];
-        const isPinnedForBot = (kind, item) => !!(item._site || item._source) && botPins.some(pin =>
-            pin.kind === kind && srcpins.matches({ ...pin, strictPack: true }, item));
+        const isPinnedForBot = (kind, item) => !!(item._site || item._source) &&
+            (botPins.some(pin => pin.kind === kind && srcpins.matches({ ...pin, strictPack: true }, item)) ||
+             srcpins.firstSlots(botPins).some(pin => pin.kind === kind && pinPack.matchesRescue(pin, item, srcpins)));
         if (corrSrtList.length > 0) {
             const maxAraSrt = Math.min(4, corrSrtList.length);
             for (let i = 0; i < maxAraSrt; i++) {
@@ -1756,8 +1787,9 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     title: corrName,
                     ...(preview ? { sdhMeta: corrSrtList[i]._sdhMeta ?? corrSrtList[i].hearingImpaired === true, uploader: corrSrtList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrSrtList[i]) } : {}),
                     rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: sourceId(corrSrtList[i]._site || corrSrtList[i]._source),
+                    ...(corrSrtList[i]._packPin ? { packPin: corrSrtList[i]._packPin } : {}),
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
-                    ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
+                    ...(isPrefetch && matchesPackPin(srcpins, arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
             }
         }
@@ -1773,8 +1805,9 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     title: corrName,
                     ...(preview ? { sdhMeta: corrAssList[i]._sdhMeta ?? corrAssList[i].hearingImpaired === true, uploader: corrAssList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrAssList[i]) } : {}),
                     rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: sourceId(corrAssList[i]._site || corrAssList[i]._source),
+                    ...(corrAssList[i]._packPin ? { packPin: corrAssList[i]._packPin } : {}),
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
-                    ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
+                    ...(isPrefetch && matchesPackPin(srcpins, arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
             }
         }
@@ -1796,14 +1829,18 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const pins = managedPins.filter(pin => pin.kind === ext);
                 const items = verified.filter(item => item.ext === ext);
                 const rest = pins.length ? pools[ext].map(aiPinItem).filter(item => !pins.some(pin => aiPins.matches(pin, item))) : [];
-                const { placed } = aiPins.applyPins([...items, ...rest], pins, ext);
+                const rescued = items.filter(item => item._packPin);
+                const restWithoutRescued = rescued.length ? rest.filter(item => !rescued.some(r => r.url === item.url)) : rest;
+                const { placed } = aiPins.applyPins([...items, ...restWithoutRescued], pins, ext,
+                    (pin, item) => matchesPackPin(aiPins, pin, item));
                 const tracks = !preview && !hasArabic && pools[ext].length
                     ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext], { ordered: true }) : [];
                 const urls = new Set(tracks.filter(Boolean).map(item => item.url));
                 const available = placed.filter(p => urls.has(p.item.url));
                 const found = new Set(available.map(p => p.pin));
                 missing.push(...pins.filter(pin => !found.has(pin)));
-                selected[ext] = { tracks, pinned: new Set(available.map(p => p.item.url)) };
+                selected[ext] = { tracks, pinned: new Set(available.map(p => p.item.url)),
+                    receipts: new Map(available.filter(p => p.item._packPin).map(p => [p.item.url, p.item._packPin])) };
             }
             return { selected, missing };
         }
@@ -1885,7 +1922,31 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const usable = verifiedNow.filter(item => attempt.selected[item.ext].pinned.has(item.url));
                 recovered.push(...usable);
                 return usable;
-            }, (pin, item) => pin.kind === item.ext && aiPins.matches(pin, item), { start: pinSearchStarted, priority: priorityPins });
+            }, (pin, item) => pin.kind === item.ext && aiPins.matches(pin, item), {
+                start: pinSearchStarted, priority: priorityPins,
+                async recover(remaining, wait) {
+                    const eligible = remaining.filter(pin => pinPack.opposite(pin));
+                    if (!eligible.length || hasArabic || !addonCfg.subdlKey || assSeason == null || assEpisode == null || !showAiAlways()) return [];
+                    await wait(pinPack.WAIT_MS);
+                    if (!showAiAlways()) return [];
+                    const activeTokens = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
+                    const deadline = Date.now() + ALT_SEARCH_MS;
+                    return pinPack.fetchOppositePacks(eligible.filter(p => activeTokens.has(aiPins.tokenOf(p))), {
+                        imdbId: assImdbId, season: assSeason, episode: assEpisode, subdlKey: addonCfg.subdlKey,
+                        pinStore: aiPins, within: raceMs, timeout: ALT_SEARCH_MS,
+                        async validate(row, pin) {
+                            const item = aiPinItem(row);
+                            if (item.lang !== pin.lang || managedPins.some(other => other !== pin &&
+                                other.kind === pin.kind && aiPins.matches(other, item))) return null;
+                            const check = { unavailable: new Set(), checked: new Map(),
+                                deadline: Math.min(deadline, Date.now() + ALT_ITEM_TIMEOUT_MS) };
+                            const hit = await aiSlots.findUsablePin(aiSlotKey(finalTargetId, pin.kind, addonCfg), [item],
+                                { ...addonCfg, targetId: finalTargetId, label: pin.kind.toUpperCase(), packLang: pin.lang }, check);
+                            return hit && { ...hit, ext: pin.kind };
+                        }
+                    });
+                }
+            });
             appendRecovered(candidates);
             if (candidates.length) ({ selected, missing: aiMissing } = await selectAiTracks([...verified, ...candidates]));
             if (aiMissing.length && showAiAlways()) {
@@ -1896,7 +1957,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         const markPinned = (sub, ext) => selected[ext].pinned.has(sub.url)
-            ? { pinned: true, sourcePinned: true } : {};
+            ? { pinned: true, sourcePinned: true, ...(selected[ext].receipts.has(sub.url) ? { packPin: selected[ext].receipts.get(sub.url) } : {}) } : {};
         const srtSubs = selected.srt.tracks;
         if (srtSubs.length) {
             for (let i = 0; i < srtSubs.length; i++) {
@@ -1936,7 +1997,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const stored = [];
             for (const s of transSubs) {
                 if (!s || typeof s.url !== 'string' || !s.url.startsWith(urlPrefix + '/stream-')) { stored.length = 0; break; }
-                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, path: s.url.slice(urlPrefix.length) });
+                stored.push({ id: s.id, lang: s.lang, title: s.title, player: s.player, rel: s.rel, source: s.source, ...(s.packPin ? { packPin: s.packPin } : {}), path: s.url.slice(urlPrefix.length) });
             }
             if (stored.length) {
                 db.saveList(targetId, listKeyHash, finalTargetId, { v: 1, aiAlways, pinMeta: true, aiPinMeta: true, subs: stored })

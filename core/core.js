@@ -782,7 +782,7 @@ const createSourcePins = (engine = 'ara') => {
 
   const sigOf = x => (x && x._sig && !/^wyzie:/.test(String(x._sig))) ? String(sourceId(x._site)) + '|' + String(x._sig) : '';
 
-  function applyPins(list, pins, kind) {
+  function applyPins(list, pins, kind, matchesPin = matches) {
     const mine = (pins || []).filter(p => p && p.kind === kind && p.track >= 1).sort((a, b) => a.track - b.track);
     const none = { list, placed: [], missing: mine };
     if (!mine.length || !Array.isArray(list) || !list.length) return none;
@@ -793,7 +793,7 @@ const createSourcePins = (engine = 'ara') => {
     for (const p of mine) {
       const idx = p.track - 1;
       if (locked.has(idx)) { missing.push(p); continue; }
-      const hit = list.find(x => x && !lockedItems.has(x) && matches(p, x));
+      const hit = list.find(x => x && !lockedItems.has(x) && matchesPin(p, x));
       if (!hit) { missing.push(p); continue; }
       locked.set(idx, hit);
       lockedItems.add(hit);
@@ -947,7 +947,8 @@ const createSourcePins = (engine = 'ara') => {
         name: String(pin.name || '').slice(0, 200),
         title: String(pin.title || '').slice(0, 80),
         at: new Date().toISOString(),
-        ...(engine === 'ai' ? { lang: String(pin.lang || '') } : {}),
+        ...(engine === 'ai' ? { lang: String(pin.lang || ''),
+          ...(/^\d+-\d+$/.test(pin.rescuePack || '') ? { rescuePack: pin.rescuePack } : {}) } : {}),
         revision: crypto.randomBytes(8).toString('hex')
       };
       if (!rec.pack && !rec.name) return { ok: false, reason: 'noid' };

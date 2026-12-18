@@ -183,7 +183,7 @@ function resolveTmdb(key, imdbId, isSeries, baseParams) {
   idPending.set(imdbId, p);
   return p;
 }
-async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch }) {
+async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack, coverage, packSearch, pinPack }) {
   const baseParams = {
     languages: wanted.join(','),
     type: isSeries ? 'tv' : 'movie',
@@ -251,7 +251,7 @@ async function fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, i
   };
   const normal = take(normalRes);
   const hiList = take(hiRes);
-  return mapOfficialRows({ normal, hiList, wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch });
+  return mapOfficialRows({ normal, hiList, wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch, pinPack });
 }
 function safeAioLink(value) {
   try {
@@ -266,7 +266,7 @@ function hasDownloadToken(value) {
     return ['download_token', 'token'].some(k => params.has(k) && !!params.get(k));
   } catch { return false; }
 }
-function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch, aio = false }) {
+function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSeries, includePacks, keepPack, coverage, packSearch, pinPack, aio = false }) {
   const hiPaths = new Set(hiList.filter(s => s && s.url && s.hi === true).map(s => cleanPath(s.url)));
   const wantedSet = new Set(wanted);
   const epNum = Number(episode);
@@ -274,7 +274,7 @@ function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSerie
   const rangeOut = [];
   for (const s of [...normal, ...hiList]) {
     if (!s || !(aio ? s.full_url || s.url : s.url)) continue;
-    if (aio && isSeries && s.season != null && Number(s.season) !== Number(season)) continue;
+    if ((aio || pinPack) && isSeries && s.season != null && Number(s.season) !== Number(season)) continue;
     let isRange = false;
     if (s.full_season) {
       if (!includePacks) continue;
@@ -313,12 +313,14 @@ async function fetchAio({ key, imdbId, season, episode, isSeries, wanted, includ
   const rows = await requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted });
   return mapOfficialRows({ normal: rows, wanted, season, episode, isSeries, includePacks, keepPack, aio: true });
 }
-function mapStremioList(list, route, wantedSet, fallbackLang) {
+function mapStremioList(list, route, wantedSet, fallbackLang, pinEpisode) {
   const out = [];
   for (const item of Array.isArray(list) ? list : []) {
     if (!item || !item.url) { continue; }
+    if (pinEpisode && ((item.season != null && Number(item.season) !== Number(pinEpisode.season)) ||
+        (item.episode != null && Number(item.episode) !== Number(pinEpisode.episode)))) continue;
     const declaredLang = detectLang(item.lang || item.language);
-    const langCode = declaredLang || fallbackLang || null;
+    const langCode = declaredLang || (!pinEpisode && fallbackLang) || null;
     if (!langCode || !wantedSet.has(langCode)) { continue; }
     const url = absUrl(item.url);
     const name = item.release_name || item.name || item.SubFileName || item.title || item.id;
@@ -336,11 +338,11 @@ function mapStremioList(list, route, wantedSet, fallbackLang) {
 function stremConfig(key, langCode) {
   return Buffer.from(`${key}/${langCode}/hiInclude/`).toString('base64').replace(/=/g, '');
 }
-async function fetchStremTop({ key, imdbId, season, episode, isSeries, langCode, wantedSet }) {
+async function fetchStremTop({ key, imdbId, season, episode, isSeries, langCode, wantedSet, pinPack }) {
   const mediaType = isSeries ? 'series' : 'movie';
   const targetId = isSeries ? `${imdbId}:${season}:${episode}` : imdbId;
   const data = await getJson(`${SUBDL_STREM}/${stremConfig(key, langCode)}/subtitles/${mediaType}/${targetId}.json`, 9000);
-  return mapStremioList(data && data.subtitles, 'strem.top', wantedSet, langCode);
+  return mapStremioList(data && data.subtitles, 'strem.top', wantedSet, langCode, pinPack && { season, episode });
 }
 async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSet }) {
   const mediaType = isSeries ? 'series' : 'movie';
@@ -348,7 +350,7 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   const data = await getJson(`${SUBDL_MIRROR}/subtitles/${mediaType}/${targetId}.json`, 5000);
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
-async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, onlyTop = false }) {
+async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, onlyTop = false, pinPack = false }) {
   const key = String(apiKey || '').trim();
   if (!key) {
     const label = onlyTop ? TSUBDL_LABEL : 'SubDL';
@@ -370,7 +372,7 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   const routes = [
     ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
     ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
-    ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet })]
+    ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet, pinPack })]
   ].filter(([route]) => !onlyTop || route === 'strem.top');
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {

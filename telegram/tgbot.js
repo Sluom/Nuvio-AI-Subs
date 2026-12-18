@@ -1478,7 +1478,9 @@ async function onAiAction(cq) {
     const currentSlot = current.find(p => p.kind === d.ext && p.track === d.n);
     if (currentSlot && !hit) return answerCb(cq, 'هذا المكان مثبّت بمصدر آخر. ألغِه أولاً من /pin.');
     const title = await notify.titleOf(d.id, 'series').catch(() => '');
-    const r = await aiPins.add(d.id, { kind: d.ext, track: d.n, site: d.site, name: d.name, lang: item.lang, title },
+    const archive = /^(?:subdl|tsubdl)$/.test(normalizeSourceId(d.site)) ? srcpins.packOf(d.url) : '';
+    const r = await aiPins.add(d.id, { kind: d.ext, track: d.n, site: d.site, name: d.name, lang: item.lang, title,
+      ...(/^\d+-\d+$/.test(archive) ? { rescuePack: archive } : {}) },
       { expectedPin: currentSlot ? JSON.stringify(currentSlot) : null });
     await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + shown : '') + '.' : 'تعذّر تثبيت المصدر.');
     if (r.ok && cq.message.reply_markup?.inline_keyboard) {

@@ -893,6 +893,10 @@ function unpackSubtitle(buffer, epInfo) {
         throw new Error(`ملف الـ ZIP (${entry.entryName}) ليس للحلقة ${epInfo.episode}`);
       }
     }
+    if (epInfo?.pinPack && (zipEpisodeOf(entry.entryName) !== Number(epInfo.episode) ||
+        !require('../sources/pin-pack').episodeAgrees(entry.entryName, epInfo))) {
+      throw new Error('Pinned archive: episode not confirmed');
+    }
     buffer = boundedZipEntry(entry);
   }
   return buffer;
@@ -952,7 +956,7 @@ async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcL
   const decodedUrl = subtitleUrl(subUrl).href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
-  if (!fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) { return hit.text; }
+  if (!epInfo?.pinPack && !fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) { return hit.text; }
   const decode = payload => {
     const buffer = unpackSubtitle(payload, epInfo);
     return (srcLang === 'he' ? fixHebrewEncoding(buffer) : fixArabicEncoding(buffer)).toString('utf-8');
