@@ -24,6 +24,7 @@ async function lastAiOf() {
   if (!lastAi) lastAi = (await db.loadDoc('adj', 'last-ai'))?.d || null;
   return lastAi;
 }
+const pinContinuity = require('../sources/pin-continuity');
 const { CORRECTOR_REV, TRACKS_TAG, isMistralModel, geminiModelFor, selectCorrectorModel } = require('../ai/corrector');
 let notify = null;
 try { notify = require('./tgnotify').notify; } catch (e) { notify = null; }
@@ -618,7 +619,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       const id = parseRequest(targetId);
       out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
         ...(mode === 'best' ? { sdhMeta: s.sdhMeta === true, uploader: s.uploader } : {}),
-        ...(mode === 'complete' ? { uploader: s.uploader, sourceId: s.player?.sourceId } : {}),
+        ...(mode === 'complete' ? { uploader: s.uploader, sourceId: s.player?.sourceId, ...(s.seasonPinned === true ? { seasonPinned: true } : {}) } : {}),
         source: normalizeSourceId(String(s.source || '').toLowerCase()), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
@@ -809,6 +810,8 @@ async function selectCompletionTrack(b, tracks) {
     const match = valid.find(t => t.source && srcpins.matches({ ...pin, strictPack: true }, { _site: t.source, url: t.url, name: t.name }));
     if (match) return match;
   }
+  const continued = pins.length && valid.find(t => t.seasonPinned);
+  if (continued) return continued;
   // Preserve an actual partially corrected source when there is no matching permanent pin.
   const generations = new Map();
   const candidates = await Promise.all(valid.filter(t => validAraId(t.targetId || '')).map(async t => {
@@ -1466,9 +1469,9 @@ async function onAiAction(cq) {
       }));
     }
     if (!settings.get('show_ai_always') || !/^tt\d+:\d+:\d+$/.test(d.id)) return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
-    const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' };
+    const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin };
     const current = await aiPins.forSeries(d.id);
-    const hit = current.find(p => p.kind === d.ext && aiPins.matches(p, item));
+    const hit = current.find(p => p.kind === d.ext && (aiPins.matches(p, item) || pinContinuity.matchesReceipt(p, item, aiPins)));
     if (m[1] === 'u') {
       if (!hit || d.pinToken !== aiPins.tokenOf(hit)) return answerCb(cq, 'تغيّر التثبيت؛ افتح /pin من جديد.');
       const r = await aiPins.remove(d.id, hit.kind, hit.track, d.pinToken);
@@ -1480,6 +1483,7 @@ async function onAiAction(cq) {
     const title = await notify.titleOf(d.id, 'series').catch(() => '');
     const archive = /^(?:subdl|tsubdl)$/.test(normalizeSourceId(d.site)) ? srcpins.packOf(d.url) : '';
     const r = await aiPins.add(d.id, { kind: d.ext, track: d.n, site: d.site, name: d.name, lang: item.lang, title,
+      origin: pinContinuity.originFrom(d.id, item, aiPins),
       ...(/^\d+-\d+$/.test(archive) ? { rescuePack: archive } : {}) },
       { expectedPin: currentSlot ? JSON.stringify(currentSlot) : null });
     await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + shown : '') + '.' : 'تعذّر تثبيت المصدر.');

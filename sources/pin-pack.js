@@ -10,9 +10,9 @@ function opposite(pin) {
         ? (site === 'subdl' ? TSUBDL : 'subdl') : null;
 }
 const itemSite = item => sourceId(item?._site || item?._source);
-function samePack(pin, item, pins) {
+function samePack(pin, item, pins, wanted = packOfPin(pin)) {
     const other = opposite(pin);
-    return !!other && itemSite(item) === other && pins.packOf(item.url) === packOfPin(pin);
+    return !!other && itemSite(item) === other && pins.packOf(item.url) === wanted;
 }
 function matchesRescue(pin, item, pins) {
     return !!pin && !!item?._packPin && item._packPin === pins.tokenOf(pin) && samePack(pin, item, pins);
@@ -41,7 +41,7 @@ function textLanguage(cues, lang) {
     return !!letters && (text.match(scripts[lang])?.length || 0) > letters / 2;
 }
 
-async function fetchOppositePacks(pins, { imdbId, season, episode, subdlKey, ara, pinStore, within, timeout, validate }) {
+async function fetchOppositePacks(pins, { imdbId, season, episode, subdlKey, ara, pinStore, within, timeout, validate, packFor }) {
     if (!/^tt\d+$/.test(imdbId || '') || season == null || episode == null || !subdlKey) return [];
     const providers = require('./subdl');
     const groups = new Map();
@@ -54,8 +54,14 @@ async function fetchOppositePacks(pins, { imdbId, season, episode, subdlKey, ara
     }
     const results = await Promise.all([...groups.values()].map(async ({ site, lang, pins: wanted }) => {
         try {
+            const target = pin => {
+                const id = packFor?.(pin);
+                return /^\d+-\d+$/.test(id || '') ? id : packOfPin(pin);
+            };
+            const exact = (pin, row) => samePack(pin, row, pinStore, target(pin));
+            const continuity = require('./pin-continuity');
             const args = { imdbId, season, episode, isSeries: true, includePacks: true, pinPack: true,
-                keepPack: row => wanted.some(pin => samePack(pin, row, pinStore)) };
+                keepPack: row => wanted.some(pin => exact(pin, row)) };
             const rows = await within(site === TSUBDL
                 ? providers.getTSubDL({ ...args, apiKey: subdlKey, languages: [LANG[lang]] })
                 : providers.fetchOfficial({ ...args, key: subdlKey, wanted: [LANG[lang]] }), timeout);
@@ -63,16 +69,23 @@ async function fetchOppositePacks(pins, { imdbId, season, episode, subdlKey, ara
             const used = new Set(), considered = new Set(), hits = [];
             for (const pin of wanted) {
                 for (const row of rows) {
-                    if (!row?.url || used.has(row.url) || row._bad || row.lang !== lang || !samePack(pin, row, pinStore) ||
-                        !episodeAgrees(row.fileName || row.name, { season, episode })) continue;
+                    if (!row?.url || used.has(row.url) || row._bad || row.lang !== lang || !exact(pin, row) ||
+                        !(target(pin) === packOfPin(pin) ? episodeAgrees(row.fileName || row.name, { season, episode }) :
+                            require('./pin-continuity').strictEpisode(row, { season, episode }))) continue;
+                    if (target(pin) === packOfPin(pin) && continuity.crossedSeason(pin, { season, episode }) &&
+                        !continuity.apiOrNameAgrees(row, { season, episode }) && !/\.zip(?:[?#]|$)/i.test(row.url)) continue;
                     const id = pin.kind + '|' + row.url;
                     if (considered.has(id)) continue;
                     considered.add(id);
                     let item;
-                    try { item = await validate(row, pin); } catch { continue; }
+                    const strictSeason = target(pin) === packOfPin(pin) && continuity.crossedSeason(pin, { season, episode }) &&
+                        !continuity.apiOrNameAgrees(row, { season, episode });
+                    try { item = await validate(row, pin, strictSeason); } catch { continue; }
                     if (!item) continue;
                     used.add(row.url);
-                    hits.push({ pin, item: { ...item, _packPin: pinStore.tokenOf(pin) } });
+                    const token = target(pin) === packOfPin(pin) ? pinStore.tokenOf(pin) :
+                        require('./pin-continuity').receipt(pin, item, pinStore);
+                    hits.push({ pin, item: { ...item, _packPin: token } });
                     break;
                 }
             }

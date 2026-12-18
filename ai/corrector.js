@@ -1578,7 +1578,8 @@ function loadArabicSub(url, subsourceKey, targetId, subdlKey) {
 async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWork, subdlKey) {
   if (targetId && trackNum) {
     const saved = await db.loadDoc('rawsrt', targetId + '_track' + trackNum + TRACKS_TAG);
-    if (saved && saved.text) {
+    if (saved && saved.text && (!await sourceWork?.pinContinuation ||
+        require('../sources/pin-continuity').sameStoredSource(saved.source, await sourceWork.requested))) {
       // Legacy raw text may belong to an earlier occupant of this slot.
       if (sourceWork) sourceWork.actual = saved.source || null;
       console.log(`\u200F[مصحح] Track ${trackNum}: المصدر من التخزين الدائم`);

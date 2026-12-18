@@ -1,4 +1,5 @@
 const pinPack = require('./sources/pin-pack');
+const pinContinuity = require('./sources/pin-continuity');
 const { TSUBDL, TSUBDL_LABEL, sourceId, slotCacheKey, sourceTrackName, renameTopTrack } = require('./core/source-identity');
 const express = require('express');
 const cors = require('cors');
@@ -52,6 +53,7 @@ function makePinEntry(item) {
     name: nameOf(item),
     playerSourceId: readyIdOf(item),
     uploader: sourceUploader(item) || undefined,
+    ...(pinContinuity.ownerOf(item) ? { _pinOwnerKey: pinContinuity.ownerOf(item) } : {}),
     ...(item._pinRetry ? { _pinRetry: true } : {}),
     ...(item._packPin ? { _packPin: item._packPin } : {})
   };
@@ -208,9 +210,9 @@ function aiSlotKey(id, ext, config) {
 
 const aiSlots = require('./core/core-support').aiSlots.createAiSlots({
     db, limit: 4, maxCandidates: ALT_MAX_CANDIDATES, searchMs: ALT_SEARCH_MS, itemMs: ALT_ITEM_TIMEOUT_MS, raceMs,
-    async validate(item, { subsourceKey, targetId, label, fresh, subdlKey, packLang }) {
+    async validate(item, { subsourceKey, targetId, label, fresh, subdlKey, packLang, strictPinSeason }) {
         const ep = parseEpInfoFromTargetId(targetId);
-        const text = await fetchAndExtractSub(item.url, subsourceKey, packLang ? { ...ep, pinPack: true } : ep, srcOf(item), fresh, subdlKey);
+        const text = await fetchAndExtractSub(item.url, subsourceKey, packLang ? { ...ep, pinPack: true, strictPinSeason } : ep, srcOf(item), fresh, subdlKey);
         if ((label === 'ASS') !== /^Dialogue:/im.test(text)) return '';
         const cues = extractCuesUniversal(text);
         return hasSubtitleText(cues) && (!packLang || pinPack.textLanguage(cues, packLang)) ? text : '';
@@ -238,7 +240,8 @@ async function araRequestedSource(targetId, kind, url) {
     const matches = (Array.isArray(doc?.[kind]) ? doc[kind] : []).filter(item => {
         try { return subtitleUrl(item.url).href === url; } catch { return false; }
     });
-    return araSourceIdentity(url, matches.length === 1 ? matches[0] : null);
+    const entry = matches.length === 1 ? matches[0] : null;
+    return { identity: araSourceIdentity(url, entry), continuation: !!entry?._packPin?.startsWith('season:') };
 }
 
 async function repinFailedSlot(targetId, kind, slot, item) {
@@ -386,11 +389,13 @@ tgbot.registerAiClear(clearAiJobs);
 const aiPinLang = item => playerLabel(item, 'ai', 'srt', 1).sourceLang || 'eng';
 const aiSourceSite = item => sourceId(item._site || item._source ||
     (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : ''));
-const matchesPackPin = (pins, pin, item) => pins.matches(pin, item) || pinPack.matchesRescue(pin, item, pins);
+const pinReceipt = (pins, pin, item) => pinPack.matchesRescue(pin, item, pins) ||
+    pinContinuity.matchesReceipt(pin, item, pins);
+const matchesPackPin = (pins, pin, item) => pins.matches(pin, item) || pinReceipt(pins, pin, item);
 const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang(item), name: String(nameOf(item) || item.subtitleFileName || '').slice(0, 200) });
 function findUsableAiPin(pin, pool, id, config, checks) {
     return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
-        pool.map(aiPinItem).filter(item => aiPins.matches(pin, item)),
+        pool.map(aiPinItem).filter(item => pinContinuity.originalMatch(aiPins, pin, item, parseEpInfoFromTargetId(id))),
         { subsourceKey: config.subsourceKey, subdlKey: config.subdlKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
 }
 const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
@@ -398,7 +403,7 @@ const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
 });
 function aiTrackMeta(item) {
     const d = item ? aiPinItem(item) : {};
-    return { site: d._site || d._source || '', name: d.name || '', pinLang: d.lang || '' };
+    return { site: d._site || d._source || '', name: d.name || '', pinLang: d.lang || '', ...(d._packPin?.startsWith('season:') ? { _packPin: d._packPin } : {}) };
 }
 
 function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel, userTmdbKey, extraKeys, trackNum, label, targetId, kitsuId, isPrefetch = false, batchEpisode = null }) {
@@ -466,8 +471,10 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 dropIfNotDone();
                 return;
             }
-            const sourceWork = healKind ? {
-                requested: araRequestedSource(targetId, healKind, curUrl).catch(() => araSourceIdentity(targetUrl, null)), actual: null
+            const provenance = healKind ? araRequestedSource(targetId, healKind, curUrl)
+                .catch(() => ({ identity: araSourceIdentity(targetUrl, null), continuation: false })) : null;
+            const sourceWork = provenance ? {
+                requested: provenance.then(row => row.identity), pinContinuation: provenance.then(row => row.continuation), actual: null
             } : null;
             for (let round = 1; round <= roundPlan.length; round++) {
                 if (round > 1 && batchEpisode && !await batchEpisode.alive()) return;
@@ -667,7 +674,28 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
         }
     }
 
-    const pinnedSrt = applyRescuedSlots(finalSrt, freshSrt), pinnedAss = applyRescuedSlots(finalAss, freshAss);
+    async function writable(first, ext) {
+        if (!saved || !first.some(item => item?._packPin?.startsWith('season:'))) return first;
+        return Promise.all(first.map(async (item, i) => {
+            const old = saved[ext]?.[i];
+            if (!item?._packPin?.startsWith('season:') || !old?.url || old.url === item.url) return item;
+            const label = 'ARA-' + ext.toUpperCase();
+            const elsewhere = saved[ext].findIndex((entry, j) => j !== i && entry?.url === item.url);
+            const checks = [[old.url, i]];
+            if (elsewhere !== -1) checks.push([item.url, elsewhere]);
+            try {
+                for (const [url, slot] of checks) {
+                    const keys = streamCacheKeys(label, targetId, url, slot + 1, '');
+                    for (const key of new Set(Object.values(keys))) {
+                        if (translationCache[key]?.status === 'done' || (await db.loadDoc('job', key))?.content) return old;
+                    }
+                }
+                return item;
+            } catch { return old; }
+        }));
+    }
+    const pinnedSrt = applyRescuedSlots(finalSrt, await writable(freshSrt, 'srt'));
+    const pinnedAss = applyRescuedSlots(finalAss, await writable(freshAss, 'ass'));
     const rescued = pinnedSrt !== finalSrt || pinnedAss !== finalAss;
     if ((!saved || changed || isPrefetch || rescued) && (pinnedSrt.length > 0 || pinnedAss.length > 0)) {
         const docToSave = { srt: pinnedSrt, ass: pinnedAss };
@@ -1407,6 +1435,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const araGenerations = new Map();
         body.subtitles = await Promise.all(body.subtitles.map(async entry => {
             const { player, packPin, ...track } = renameTopTrack({ ...entry });
+            if (fromBatch && req.query.complete === '1' && (track.pinned || track.sourcePinned) &&
+                packPin?.startsWith('season:')) track.seasonPinned = true;
             if (!fromBot) {
                 delete track.rel;
                 delete track.source;
@@ -1538,6 +1568,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (preferred.some(matches)) {
                         matchedPreferred.add(corrected[1]);
                         if (isPrefetch) track.sourcePinned = true;
+                        if (fromBatch && req.query.complete === '1' && s.packPin?.startsWith('season:')) track.seasonPinned = true;
                     }
                 }
                 if (aiAlways && /\/stream-ai\./.test(path)) {
@@ -1571,7 +1602,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const hits = await Promise.all(pins.map(async pin => {
                 const original = await findUsableAiPin(pin, tracks[pin.kind], id, addonCfg, checks);
                 if (original) return original;
-                const receipts = tracks[pin.kind].filter(item => item.lang === pin.lang && pinPack.matchesRescue(pin, item, aiPins));
+                const receipts = tracks[pin.kind].filter(item => item.lang === pin.lang && pinReceipt(aiPins, pin, item));
                 return receipts.length ? aiSlots.findUsablePin(aiSlotKey(id, pin.kind, addonCfg), receipts,
                     { ...addonCfg, targetId: id, label: pin.kind.toUpperCase(), packLang: pin.lang }, checks) : null;
             }));
@@ -1774,7 +1805,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const botPins = priorityPins && fromBot ? await srcpins.forSeries(finalTargetId) : [];
         const isPinnedForBot = (kind, item) => !!(item._site || item._source) &&
             (botPins.some(pin => pin.kind === kind && srcpins.matches({ ...pin, strictPack: true }, item)) ||
-             srcpins.firstSlots(botPins).some(pin => pin.kind === kind && pinPack.matchesRescue(pin, item, srcpins)));
+             srcpins.firstSlots(botPins).some(pin => pin.kind === kind && pinReceipt(srcpins, pin, item)));
         if (corrSrtList.length > 0) {
             const maxAraSrt = Math.min(4, corrSrtList.length);
             for (let i = 0; i < maxAraSrt; i++) {
@@ -1815,10 +1846,73 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const pools = { ass: [...english.ass, ...otherOsAss], srt: [...hebrewSubs, ...english.srt, ...otherSrt, ...hindiSubs] };
         const unavailable = { ass: new Set(), srt: new Set() };
         const makeChecks = (ext, deadline, retry) => ({ unavailable: unavailable[ext], checked: new Map(), deadline, retry });
+        const epForPin = parseEpInfoFromTargetId(finalTargetId);
+        const extraPinPacks = new Map(), pinOwners = new Map();
+        function officialPinPacks(pin, scope, keepPack) {
+            const lang = { eng: 'EN', heb: 'HE', hin: 'HI' }[pin.lang];
+            if (!lang || !addonCfg.subdlKey) return Promise.resolve([]);
+            return require('./sources/subdl').fetchOfficial({ imdbId: assImdbId, ...scope, isSeries: true,
+                key: addonCfg.subdlKey, wanted: [lang], includePacks: true, keepPack });
+        }
+        const aiPinResolution = managedPins.length && epForPin ? pinContinuity.createResolution(aiPins, { ...epForPin, imdbId: assImdbId }, {
+            async originRows(pin, origin) {
+                const id = { imdbId: assImdbId, ...origin, type: finalType, isSeries: true };
+                const langs = { eng: 'EN', heb: 'HE', hin: 'HI' };
+                const lang = langs[pin.lang];
+                if (pin.site === 'subdl' && lang) return officialPinPacks(pin, origin,
+                    row => aiPins.packOf(row.url) === (pin.origin?.id || pin.pack || pin.rescuePack));
+                if (pin.site === TSUBDL && lang && addonCfg.subdlKey) return getTSubDL({ ...id, apiKey: addonCfg.subdlKey, languages: [lang] });
+                if (pin.site === 'subsource' && lang && addonCfg.subsourceKey) return getSubSource({
+                    ...id, apiKey: addonCfg.subsourceKey, language: { EN: 'english', HE: 'hebrew', HI: 'hindi' }[lang]
+                });
+                if (pin.site === 'os_legacy' && pin.lang === 'eng') return fetchLegacyApiEnglish(id.imdbId, id.season, id.episode, new Set([pin.kind]));
+                if (/^(?:os|opensubtitles)/.test(pin.site) && pin.lang === 'eng') return getOpenSubtitlesEnglish(id);
+                return [];
+            },
+            async completeOwner(row) {
+                const known = pinContinuity.ownerOf(row);
+                if (known || aiSourceSite(row) !== 'subsource' || !addonCfg.subsourceKey) return known;
+                const id = aiPins.packOf(row.url);
+                if (pinOwners.size >= 4 && !pinOwners.has(id)) return '';
+                if (!pinOwners.has(id)) pinOwners.set(id, require('./sources/subsource').coverageUploader(id, addonCfg.subsourceKey)
+                    .then(uploader => pinContinuity.ownerOf({ uploader }), () => ''));
+                return pinOwners.get(id);
+            }
+        }) : null;
         async function verifyPins(pins, deadline, candidatePools = pools, retry = false) {
             const checks = { ass: makeChecks('ass', deadline, retry), srt: makeChecks('srt', deadline, retry) };
             return (await Promise.all(pins.map(async pin => {
-                const item = await findUsableAiPin(pin, candidatePools[pin.kind], finalTargetId, addonCfg, checks[pin.kind]);
+                let item = await findUsableAiPin(pin, candidatePools[pin.kind], finalTargetId, addonCfg, checks[pin.kind]);
+                if (!item && aiPinResolution && pinContinuity.canContinue(pin, epForPin) && !hasArabic && Date.now() < deadline) {
+                    let extra = [];
+                    if (pin.site === 'subdl' && !candidatePools[pin.kind].some(row => aiSourceSite(row) === pin.site && row._pinScope?.from == null && row._pinScope)) {
+                        if (!extraPinPacks.has(pin.lang)) extraPinPacks.set(pin.lang, officialPinPacks(pin, epForPin, () => true).catch(() => []));
+                        const rows = await raceMs(extraPinPacks.get(pin.lang), deadline - Date.now());
+                        if (Array.isArray(rows)) extra = rows;
+                    }
+                    const candidates = [...candidatePools[pin.kind], ...candidatePools[pin.kind === 'srt' ? 'ass' : 'srt'], ...extra]
+                        .map(aiPinItem).filter(row => !managedPins.some(other => other !== pin && other.kind === pin.kind && aiPins.matches(other, row)));
+                    const remaining = () => deadline - Date.now();
+                    const waitForRow = skipExact => raceMs(aiPinResolution.resolve(pin, candidates, skipExact), remaining());
+                    const verify = async row => {
+                        if (!row?.url || remaining() <= 0) return null;
+                        const verified = await aiSlots.findUsablePin(aiSlotKey(finalTargetId, pin.kind, addonCfg), [row],
+                            { ...addonCfg, targetId: finalTargetId, label: pin.kind.toUpperCase(), packLang: pin.lang,
+                                strictPinSeason: pinContinuity.requireExplicitSeason(aiPins, pin, row, epForPin) },
+                            { unavailable: new Set(), checked: new Map(), deadline });
+                        return verified ? { ...verified, _packPin: pinContinuity.receipt(pin, verified, aiPins) } : null;
+                    };
+                    const row = await waitForRow(false);
+                    item = await verify(row);
+                    if (!item && row?.url && pinContinuity.exactOrigin(aiPins, pin, row) && remaining() > 0) {
+                        item = await verify(await waitForRow(true));
+                    }
+                }
+                if (item?._packPin?.startsWith('season:')) {
+                    if (!showAiAlways() ||
+                        !aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).some(active => aiPins.tokenOf(active) === aiPins.tokenOf(pin))) return null;
+                    aiPinResolution?.confirm(pin, item);
+                }
                 return item ? { ...item, ext: pin.kind } : null;
             }))).filter(Boolean);
         }
@@ -1832,7 +1926,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const rescued = items.filter(item => item._packPin);
                 const restWithoutRescued = rescued.length ? rest.filter(item => !rescued.some(r => r.url === item.url)) : rest;
                 const { placed } = aiPins.applyPins([...items, ...restWithoutRescued], pins, ext,
-                    (pin, item) => matchesPackPin(aiPins, pin, item));
+                    (pin, item) => pinContinuity.originalMatch(aiPins, pin, item, epForPin) || pinReceipt(aiPins, pin, item));
                 const tracks = !preview && !hasArabic && pools[ext].length
                     ? await aiSlots.list(aiSlotKey(finalTargetId, ext, addonCfg), pools[ext], placed, unavailable[ext], { ordered: true }) : [];
                 const urls = new Set(tracks.filter(Boolean).map(item => item.url));
@@ -1922,7 +2016,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const usable = verifiedNow.filter(item => attempt.selected[item.ext].pinned.has(item.url));
                 recovered.push(...usable);
                 return usable;
-            }, (pin, item) => pin.kind === item.ext && aiPins.matches(pin, item), {
+            }, (pin, item) => pin.kind === item.ext && (pinContinuity.originalMatch(aiPins, pin, item, epForPin) || pinReceipt(aiPins, pin, item)), {
                 start: pinSearchStarted, priority: priorityPins,
                 async recover(remaining, wait) {
                     const eligible = remaining.filter(pin => pinPack.opposite(pin));
@@ -1931,20 +2025,24 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     if (!showAiAlways()) return [];
                     const activeTokens = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
                     const deadline = Date.now() + ALT_SEARCH_MS;
-                    return pinPack.fetchOppositePacks(eligible.filter(p => activeTokens.has(aiPins.tokenOf(p))), {
+                    const hits = await pinPack.fetchOppositePacks(eligible.filter(p => activeTokens.has(aiPins.tokenOf(p))), {
                         imdbId: assImdbId, season: assSeason, episode: assEpisode, subdlKey: addonCfg.subdlKey,
-                        pinStore: aiPins, within: raceMs, timeout: ALT_SEARCH_MS,
-                        async validate(row, pin) {
+                        pinStore: aiPins, within: raceMs, timeout: ALT_SEARCH_MS, packFor: aiPinResolution?.packFor,
+                        async validate(row, pin, strictPinSeason) {
                             const item = aiPinItem(row);
                             if (item.lang !== pin.lang || managedPins.some(other => other !== pin &&
                                 other.kind === pin.kind && aiPins.matches(other, item))) return null;
                             const check = { unavailable: new Set(), checked: new Map(),
                                 deadline: Math.min(deadline, Date.now() + ALT_ITEM_TIMEOUT_MS) };
                             const hit = await aiSlots.findUsablePin(aiSlotKey(finalTargetId, pin.kind, addonCfg), [item],
-                                { ...addonCfg, targetId: finalTargetId, label: pin.kind.toUpperCase(), packLang: pin.lang }, check);
+                                { ...addonCfg, targetId: finalTargetId, label: pin.kind.toUpperCase(), packLang: pin.lang, strictPinSeason }, check);
                             return hit && { ...hit, ext: pin.kind };
                         }
                     });
+                    if (!hits.some(hit => hit.item._packPin?.startsWith('season:'))) return hits;
+                    if (!showAiAlways()) return [];
+                    const active = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
+                    return hits.filter(hit => active.has(aiPins.tokenOf(hit.pin)));
                 }
             });
             appendRecovered(candidates);

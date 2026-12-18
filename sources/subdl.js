@@ -298,6 +298,11 @@ function mapOfficialRows({ normal, hiList = [], wanted, season, episode, isSerie
       route: aio ? 'aio' : isRange ? 'official-range' : 'official'
     });
     item.uploader = s.author || s.uploader;
+    if (s.season != null && Number(s.season) > 0) {
+      const from = Number(s.episode_from ?? s.episode), to = Number(s.episode_end ?? s.episode);
+      if (s.full_season) item._pinScope = { season: +s.season, from: null, to: null };
+      else if (from > 0 && to >= from) item._pinScope = { season: +s.season, from, to };
+    }
     if (coverage) {
       item.coverageSeason = Number(s.season);
     }
@@ -324,14 +329,19 @@ function mapStremioList(list, route, wantedSet, fallbackLang, pinEpisode) {
     if (!langCode || !wantedSet.has(langCode)) { continue; }
     const url = absUrl(item.url);
     const name = item.release_name || item.name || item.SubFileName || item.title || item.id;
-    out.push(makeSub({
+    const sub = makeSub({
       url,
       name: name ? String(name) : '',
       langCode,
       hi: looksHearingImpaired(item, langCode),
       format: guessFormat(item, url),
       route
-    }));
+    });
+    if (route === 'strem.top') {
+      sub._pinOwner = item.author || item.uploader;
+      if (+item.season > 0 && +item.episode > 0) sub._pinScope = { season: +item.season, from: +item.episode, to: +item.episode };
+    }
+    out.push(sub);
   }
   return out;
 }

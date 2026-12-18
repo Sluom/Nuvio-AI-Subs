@@ -946,6 +946,7 @@ const createSourcePins = (engine = 'ara') => {
         pack: String(pin.pack || ''),
         name: String(pin.name || '').slice(0, 200),
         title: String(pin.title || '').slice(0, 80),
+        ...(pin.origin ? { origin: pin.origin } : {}),
         at: new Date().toISOString(),
         ...(engine === 'ai' ? { lang: String(pin.lang || ''),
           ...(/^\d+-\d+$/.test(pin.rescuePack || '') ? { rescuePack: pin.rescuePack } : {}) } : {}),
@@ -994,7 +995,8 @@ const createSourcePins = (engine = 'ara') => {
     const candidates = peek(id).filter(p => p.kind === kind);
     if (candidates.length && !siteOfItem(item)) return { state: 'off', pin: null };
     const pin = candidates.find(p => p.track === Number(track));
-    const match = p => matches({ ...p, strictPack: true }, item);
+    const match = p => matches({ ...p, strictPack: true }, item) ||
+      require('../sources/pin-continuity').matchesReceipt(p, item, { tokenOf });
     if (pin && match(pin)) return { state: 'on', pin };
     const moved = candidates.find(p => p.site && match(p));
     if (moved) return { state: 'on', pin: moved };

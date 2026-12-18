@@ -894,11 +894,12 @@ function unpackSubtitle(buffer, epInfo) {
       }
     }
     if (epInfo?.pinPack && (zipEpisodeOf(entry.entryName) !== Number(epInfo.episode) ||
-        !require('../sources/pin-pack').episodeAgrees(entry.entryName, epInfo))) {
+        !require('../sources/pin-pack').episodeAgrees(entry.entryName, epInfo) ||
+        (epInfo.strictPinSeason && require('../sources/pin-continuity').scope(entry.entryName)?.season !== Number(epInfo.season)))) {
       throw new Error('Pinned archive: episode not confirmed');
     }
     buffer = boundedZipEntry(entry);
-  }
+  } else if (epInfo?.strictPinSeason) throw new Error('Pinned archive: season not confirmed');
   return buffer;
 }
 async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey = '') {

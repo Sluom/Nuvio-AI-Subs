@@ -1,5 +1,6 @@
 'use strict';
 const { TSUBDL, TSUBDL_LABEL, sourceId, sourceLabel, pinKeySite } = require('../core/source-identity');
+const pinContinuity = require('../sources/pin-continuity');
 const { displayTrackNumber } = require('../core/core-support').aiJobs;
 
 const btnStyle = (() => {
@@ -387,6 +388,7 @@ const notify = (() => {
           item.name = it.name;
           item._site = it._site || it._source;
           item._retry = !!it._pinRetry;
+          if (it.url === ev.url) item._packPin = it._packPin;
         }
       } catch (e) { doc = null; }
     }
@@ -418,8 +420,8 @@ const notify = (() => {
     const d = { ...ev.aiJob };
     let active;
     if (ev.kind === 'done' && settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id)) {
-      const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' };
-      active = (await pins.forSeries(d.id)).find(p => p.kind === d.ext && pins.matches(p, item));
+      const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin };
+      active = (await pins.forSeries(d.id)).find(p => p.kind === d.ext && (pins.matches(p, item) || pinContinuity.matchesReceipt(p, item, pins)));
       if (active) d.pinToken = pins.tokenOf(active);
     }
     const token = aiActionId(d, ev.kind);
@@ -477,7 +479,7 @@ const notify = (() => {
         const d = ev.aiJob;
         try {
           await pins.forSeries(d.id);
-          pinSt = pins.statusFor(d.id, d.ext, d.n, { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng' });
+          pinSt = pins.statusFor(d.id, d.ext, d.n, { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin });
         } catch {}
       }
     }
@@ -1019,7 +1021,8 @@ const pins = (() => {
       site: String(entry._site || entry._source || '').toLowerCase(),
       pack: srcpins.packOf(entry.url),
       name: String(entry.name || '').trim(),
-      title: title || ''
+      title: title || '',
+      origin: pinContinuity.originFrom(targetId, entry, srcpins)
     };
     const res = await srcpins.add(imdb, pin);
     if (!res.ok) { await H.answerCb(cq, FAIL_TEXT[res.reason] || 'تعذر التثبيت'); return; }
@@ -1729,7 +1732,9 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
     if (!selected?.pin || selected.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
     session.stage = 'saving';
     try {
-      const r = await srcpins.add(session.imdb, selected.pin, { expectedPin, moveToFirst: true });
+      const originId = [session.imdb, session.requested?.season, session.requested?.episode].join(':');
+      const origin = pinContinuity.originFrom(originId, selected.track, srcpins);
+      const r = await srcpins.add(session.imdb, { ...selected.pin, origin }, { expectedPin, moveToFirst: true });
       if (r.ok) {
         session.confirm = null;
         for (const result of group.entries) result.pinned = result === selected;
