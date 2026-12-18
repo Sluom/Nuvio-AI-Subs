@@ -7,6 +7,7 @@ const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').prog
 const { validateArabicTranslation, isSourceCredit, decodeSubtitleEntities } = require('./translation-engine').quality;
 const { keyOf: aiTrackKey, displayTrackNumber } = require('../core/core-support').aiJobs;
 const axios = require('axios');
+const osOrg = require('../sources/osorg');
 const iconv = require('iconv-lite');
 const AdmZip = require('adm-zip');
 const zlib = require('zlib');
@@ -764,6 +765,7 @@ function isDirectSubdlArchive(url) {
 async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, subdlKey = '') {
   let url = subtitleUrl(rawUrl, undefined, external);
   const directSubdl = !external && isDirectSubdlArchive(url);
+  let orgChain = !external && osOrg.isDownload(url);
   // Only a direct official SubDL download may use the caller's key. Never put it in a URL.
   const sdKey = ''; // Temporary SubDL anonymous-download test.
   let requestHeaders = directSubdl
@@ -775,13 +777,14 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
       url.search = url.search.slice(1).split('&').filter(part => !new URLSearchParams(part).has('api_key')).join('&');
     }
     const outgoingHeaders = sdKey && url.origin === 'https://dl.subdl.com' ? { ...requestHeaders, 'x-api-key': sdKey } : requestHeaders;
-    const response = await axios.get(url.href, {
+    const send = () => axios.get(url.href, {
       headers: outgoingHeaders,
       timeout, responseType: 'arraybuffer', decompress: false,
       proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
       httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
       validateStatus: status => status === 200 || (!directSubdl && [301, 302, 303, 307, 308].includes(status))
     });
+    const response = orgChain ? await osOrg.start(send) : await send();
     if (response.status === 200) {
       const bytes = Buffer.from(response.data);
       if (bytes.length > maxBytes) throw new Error('ملف التنزيل أكبر من الحد');
@@ -796,8 +799,10 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
     const next = subtitleUrl(response.headers?.location, url, external);
     if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('تحويل تنزيل غير آمن');
     if (next.origin !== url.origin) {
-      requestHeaders = { 'User-Agent': headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
+      requestHeaders = { 'User-Agent': orgChain ? BROWSER_UA : headers['User-Agent'], Accept: '*/*', 'Accept-Encoding': 'identity' };
     }
+    orgChain = !external && osOrg.isDownload(next);
+    if (orgChain) requestHeaders = { ...osOrg.headers('*/*'), 'Accept-Encoding': 'identity' };
     url = next;
   }
   throw new Error('عدد تحويلات التنزيل تجاوز الحد');
@@ -907,21 +912,25 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
   const sdKey = /^https:\/\/dl\.subdl\.com\//i.test(decodedUrl) ? String(subdlKey || '').trim() : '';
   // Account-specific in-flight requests and 429s must not be reused with another key.
   const cacheKey = sdKey ? JSON.stringify([decodedUrl, createHash('sha256').update(sdKey).digest('hex')]) : decodedUrl;
-  const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
+  if (osOrg.isDownload(new URL(decodedUrl))) {
+    const load = () => osOrg.shared('download:' + decodedUrl, () =>
+      downloadSubtitleFile(decodedUrl, osOrg.headers('*/*')).catch(err => {
+        console.log('[Download] ORG ' + (err.response?.status || err.code || 'ERR'));
+        throw err;
+      }));
+    return fresh ? load() : downloadShared(load, cacheKey);
+  }
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
   const directSubdl = isSubdl && isDirectSubdlArchive(new URL(decodedUrl));
   // Do not rotate user agents or reattempt a refused anonymous archive request.
-  const agents = directSubdl ? [SUBDL_DIRECT_UA]
-    : isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
+  const agents = directSubdl ? [SUBDL_DIRECT_UA] : [BROWSER_UA, 'Mozilla/5.0'];
   const download = async () => {
     let res = null;
     let lastErr = null;
     for (let i = 0; i < agents.length; i++) {
       const ua = agents[i];
-      const headers = isOsOrg
-        ? { 'User-Agent': ua, 'X-User-Agent': ua, 'Accept': '*/*' }
-        : { 'User-Agent': ua, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9' };
+      const headers = { 'User-Agent': ua, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9' };
       if (isSubsource && ssKey) headers['X-API-Key'] = ssKey;
       try {
         res = await downloadSubtitleFile(decodedUrl, headers, undefined, undefined, false, sdKey);
