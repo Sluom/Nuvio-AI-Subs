@@ -1,5 +1,5 @@
 const axios = require('axios');
-const obs = require('./subdl-observe');
+const { createHmac, randomBytes } = require('node:crypto');
 const { requestAioSubDL } = require('./subdl-aio');
 const SUBDL_API = 'https://api.subdl.com/api/v1/subtitles';
 const SUBDL_DL = 'https://dl.subdl.com';
@@ -53,6 +53,44 @@ function guessFormat(item, url) {
 }
 const cleanPath = p => String(p).split('?')[0];
 const errText = e => `${e?.response?.status || e?.code || ''} ${e?.message || ''}`.trim();
+// Used only by the existing operational AIO failure line.
+let aioErrorSalt;
+try { aioErrorSalt = randomBytes(32); } catch { /* Unrecognized codes stay redacted. */ }
+const codes = new Set(['download_token_required', 'download_limit_exceeded', 'invalid_api_key', 'rate_limit_exceeded', 'too_many_requests',
+    'unauthorized', 'forbidden', 'not_found', 'account_suspended', 'invalid_request', 'link_expired',
+    'timeout', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+    'ERR_BAD_REQUEST', 'ERR_BAD_RESPONSE', 'ERR_CANCELED', 'ERR_INVALID_URL', 'ERR_FR_TOO_MANY_REDIRECTS',
+    'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+    'Z_DATA_ERROR', 'Z_BUF_ERROR', 'ERR_BUFFER_TOO_LARGE']);
+const knownText = new Map([
+    ['too many requests', 'too_many_requests'], ['daily download limit exceeded', 'download_limit_exceeded'],
+    ['download limit exceeded', 'download_limit_exceeded'], ['invalid api key', 'invalid_api_key'],
+    ['forbidden', 'forbidden'], ['unauthorized', 'unauthorized'], ['not found', 'not_found'],
+    ['invalid subdl response', 'invalid_subdl_response'], ['empty subdl subtitle', 'empty_subdl_subtitle'],
+    ['عدد ملفات zip أكبر من الحد', 'archive_entry_count_limit'], ['اسم ملف zip أطول من الحد', 'archive_name_length_limit'],
+    ['تداخل مجلدات zip أكبر من الحد', 'archive_path_depth_limit'], ['بيانات zip غير سليمة', 'archive_size_or_crc_mismatch'],
+    ['ملف الترجمة المضغوط غير مدعوم أو أكبر من الحد', 'archive_member_size_or_encryption_or_compression_limit'],
+    ['عنوان ترجمة غير صالح', 'invalid_subtitle_url'], ['وجهة تنزيل الترجمة غير مسموحة', 'download_destination_not_allowed'],
+    ['ترميز تنزيل غير مدعوم', 'download_content_encoding_not_supported'], ['عدد تحويلات التنزيل تجاوز الحد', 'redirect_limit'],
+    ['تحويل تنزيل غير آمن', 'redirect_downgrade_rejected'], ['ملف التنزيل أكبر من الحد', 'download_size_limit'],
+    ['ملف الـ zip لا يحتوي على أي ملف ترجمة صالح (srt/ass/ssa)', 'no_supported_subtitle_member'],
+]);
+function safeAioErrorCode(v) {
+    if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') return null;
+    const value = String(v);
+    // Never expose a raw provider error code in the operational log.
+    if (codes.has(value)) return value;
+    const fixed = knownText.get(value.trim().toLowerCase());
+    if (fixed) return fixed;
+    if (/^الـ ZIP فيه \d+ ملف ولا يوجد ملف للحلقة \d+$/.test(value)) return 'archive_no_requested_episode';
+    if (/^ملف الـ ZIP \([\s\S]{1,1024}\) ليس للحلقة \d+$/.test(value)) return 'single_archive_member_episode_mismatch';
+    let ref;
+    try { ref = aioErrorSalt && createHmac('sha256', aioErrorSalt).update(value).digest('hex').slice(0, 24); } catch { return null; }
+    return ref ? 'opaque#' + ref : null;
+}
+function aioHttpStatus(value) {
+  return /^(?:\d{1,9})$/.test(String(value ?? '')) && +value <= 599 ? +value : null;
+}
 function absUrl(u) {
   const s = String(u || '').trim();
   if (!s) return '';
@@ -71,22 +109,16 @@ function makeSub({ url, name, langCode, hi, format, route }) {
     _route: route
   };
 }
-async function getJson(url, timeout, trace) {
+async function getJson(url, timeout) {
   let lastErr = null;
   for (let i = 0; i < USER_AGENTS.length; i++) {
-    const started = trace ? Date.now() : 0;
     try {
       const r = await axios.get(url, {
         headers: { 'User-Agent': USER_AGENTS[i], 'Accept': 'application/json' },
         timeout
       });
-      if (trace) {
-        obs.searchAttempt(trace, i + 1, r, null, Date.now() - started);
-        obs.receive(trace, r.data);
-      }
       return r.data;
     } catch (e) {
-      if (trace) obs.searchAttempt(trace, i + 1, null, e, Date.now() - started);
       lastErr = e;
       if (e?.response?.status !== 403) break;
     }
@@ -283,10 +315,10 @@ async function fetchAio({ key, imdbId, season, episode, isSeries, wanted, includ
 function mapStremioList(list, route, wantedSet, fallbackLang) {
   const out = [];
   for (const item of Array.isArray(list) ? list : []) {
-    if (!item || !item.url) { obs.rowEvent(item, 'provider_filter', { reason: 'missing_link' }); continue; }
+    if (!item || !item.url) { continue; }
     const declaredLang = detectLang(item.lang || item.language);
     const langCode = declaredLang || fallbackLang || null;
-    if (!langCode || !wantedSet.has(langCode)) { obs.rowEvent(item, 'provider_filter', { reason: 'language_not_requested_or_unknown' }); continue; }
+    if (!langCode || !wantedSet.has(langCode)) { continue; }
     const url = absUrl(item.url);
     const name = item.release_name || item.name || item.SubFileName || item.title || item.id;
     out.push(makeSub({
@@ -297,18 +329,16 @@ function mapStremioList(list, route, wantedSet, fallbackLang) {
       format: guessFormat(item, url),
       route
     }));
-    obs.carry(item, out[out.length - 1]);
-    obs.rowEvent(out[out.length - 1], 'provider_mapping', { reason: 'mapped', format: out[out.length - 1].format, hi: out[out.length - 1].hearingImpaired, normalizedLanguage: langCode, languageFallback: !declaredLang });
   }
   return out;
 }
 function stremConfig(key, langCode) {
   return Buffer.from(`${key}/${langCode}/hiInclude/`).toString('base64').replace(/=/g, '');
 }
-async function fetchStremTop({ key, imdbId, season, episode, isSeries, langCode, wantedSet, observation }) {
+async function fetchStremTop({ key, imdbId, season, episode, isSeries, langCode, wantedSet }) {
   const mediaType = isSeries ? 'series' : 'movie';
   const targetId = isSeries ? `${imdbId}:${season}:${episode}` : imdbId;
-  const data = await getJson(`${SUBDL_STREM}/${stremConfig(key, langCode)}/subtitles/${mediaType}/${targetId}.json`, 9000, obs.start(observation, { method: 'imdb', hi: 'included' }));
+  const data = await getJson(`${SUBDL_STREM}/${stremConfig(key, langCode)}/subtitles/${mediaType}/${targetId}.json`, 9000);
   return mapStremioList(data && data.subtitles, 'strem.top', wantedSet, langCode);
 }
 async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSet }) {
@@ -317,7 +347,7 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
   const data = await getJson(`${SUBDL_MIRROR}/subtitles/${mediaType}/${targetId}.json`, 5000);
   return mapStremioList(data && data.subtitles, 'mirror', wantedSet, wanted.length === 1 ? wanted[0] : null);
 }
-async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, observation, onlyTop = false }) {
+async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, onlyTop = false }) {
   const key = String(apiKey || '').trim();
   if (!key) {
     console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');
@@ -334,23 +364,20 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   const wantedSet = new Set(wanted);
   const proxyLang = wanted.includes('EN') ? 'EN' : wanted[0];
   const tag = `${imdbId}${isSeries ? ` S${season}E${episode}` : ''} [${wanted.length === 1 ? wanted[0] : 'عدة لغات'}]`;
-  observation ||= obs.open(imdbId, season, episode, wanted.includes('AR') ? 'arabic' : 'foreign');
-  obs.emit(observation, 'search_start', { imdb: observation?.imdb, season: observation?.season, episode: observation?.episode, mode: observation?.mode, languages: wanted });
   const routes = [
     ['official', () => fetchOfficial({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
     ['aio', () => fetchAio({ key, imdbId, season, episode, isSeries, wanted, includePacks, keepPack })],
-    ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet, observation })]
+    ['strem.top', () => fetchStremTop({ key, imdbId, season, episode, isSeries, langCode: proxyLang, wantedSet })]
   ].filter(([route]) => !onlyTop || route === 'strem.top');
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {
-    if (routes[i][0] === 'strem.top') obs.emit(observation, 'route_finished', { route: routes[i][0], status: r.status, mapped: r.status === 'fulfilled' ? r.value.length : 0, ...(r.status === 'rejected' && { httpStatus: obs.status(r.reason?.response?.status), code: obs.safe(r.reason?.code) }) });
-    if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${routes[i][0] === 'aio' ? obs.safe(r.reason?.code) || obs.status(r.reason?.response?.status) || 'unavailable' : errText(r.reason)}`);
+    if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${routes[i][0] === 'aio' ? safeAioErrorCode(r.reason?.code) || aioHttpStatus(r.reason?.response?.status) || 'unavailable' : errText(r.reason)}`);
   });
   const unique = [];
   const seenRows = new Map();
   for (const s of settled.filter(r => r.status === 'fulfilled').flatMap(r => r.value)) {
     const k = cleanPath(s.url);
-    if (!k) { obs.rowEvent(s, 'provider_dedup', { reason: 'missing_path' }); continue; }
+    if (!k) { continue; }
     const previous = seenRows.get(k);
     if (previous) {
       // Same archive: never download both. Prefer a provider-issued download
@@ -359,9 +386,6 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
           s.langCode === previous.langCode && s.hearingImpaired === previous.hearingImpaired && hasDownloadToken(s.url) && !hasDownloadToken(previous.url)) {
         unique[unique.indexOf(previous)] = s;
         seenRows.set(k, s);
-        obs.rowEvent(previous, 'provider_dedup', { reason: 'duplicate_replaced_by_provider_token_link' }, s);
-      } else {
-        obs.rowEvent(s, 'provider_dedup', { reason: 'duplicate_clean_download_path' }, previous);
       }
       continue;
     }
@@ -369,8 +393,6 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
     unique.push(s);
   }
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || ((b.lang === 'eng') - (a.lang === 'eng')));
-  for (const item of unique) obs.rowEvent(item, 'search_returned', { reason: observation?.expired ? 'late_after_source_timeout' : 'forwarded' });
-  obs.searchDone(observation, unique);
   return unique;
 }
 const getSubDLTop = opts => getSubDL({ ...opts, onlyTop: true });

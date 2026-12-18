@@ -4,7 +4,6 @@ const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText, dropLineCaches } } = require('./ai/ai');
 const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
 const { getSubDL, getSubDLTop } = require('./sources/subdl');
-const obs = require('./sources/subdl-observe');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
@@ -272,7 +271,7 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
         }).catch(() => null),
         left()
     );
-    if (!pool || pool === ALT_TIMEOUT) { obs.alt(failedUrl, null, 'replacement_pool_unavailable', { target: obs.target(targetId), slot, format: kind, deadline: pool === ALT_TIMEOUT }); return { item: null, tried: 0, ms: Date.now() - startedAt, reason: 'pool' }; }
+    if (!pool || pool === ALT_TIMEOUT) { return { item: null, tried: 0, ms: Date.now() - startedAt, reason: 'pool' }; }
 
     const { doc } = await loadPinsDoc(targetId);
     const pinned = (doc && Array.isArray(doc[kind])) ? doc[kind] : [];
@@ -295,7 +294,6 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
     const rank = it => (it._badSpelling ? 8 : 0) + ((it.hearingImpaired || it._isSdh) ? 4 : 0) + (it._verified ? 0 : 2) + ((failedSite && siteOfItem(it) === failedSite) ? 1 : 0);
     cands.sort((a, b) => rank(a) - rank(b));
     const list = cands.slice(0, ALT_MAX_CANDIDATES);
-    obs.rescueTail(failedUrl, cands, list.length, targetId, slot, kind, 'existing_candidate_cap');
 
     let tried = 0;
     for (let i = 0; i < list.length && left() > 300; i += ALT_BATCH_SIZE) {
@@ -304,30 +302,24 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
         const results = await Promise.all(batch.map(async it => {
             try {
                 const ms = Math.min(ALT_ITEM_TIMEOUT_MS, left());
-                if (ms < 300) { obs.alt(failedUrl, it, 'replacement_candidate_not_attempted', { target: obs.target(targetId), slot, format: kind, reason: 'remaining_budget' }); return null; }
-                obs.alt(failedUrl, it, 'replacement_candidate_started', { target: obs.target(targetId), slot, format: kind });
+                if (ms < 300) { return null; }
                 const copy = { ...it };
-                obs.carry(it, copy);
                 const v = await verifyArabicSub(copy, subsourceKey, epInfo, ms, subdlKey);
-                if (!v || v.format !== kind) { obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: v ? 'verified_format_mismatch' : copy._bad ? 'verification_marked_bad' : 'verification_returned_null' }); return null; }
-                const text = await raceMs(obs.run(it, () => getRawArabicSubContent(it.url, subsourceKey, epInfo, subdlKey)), Math.max(300, left()));
-                if (text === ALT_TIMEOUT || !text || !String(text).trim()) { obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: text === ALT_TIMEOUT ? 'reading_budget' : 'no_text' }); return null; }
-                obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: 'usable' });
+                if (!v || v.format !== kind) { return null; }
+                const text = await raceMs(getRawArabicSubContent(it.url, subsourceKey, epInfo, subdlKey), Math.max(300, left()));
+                if (text === ALT_TIMEOUT || !text || !String(text).trim()) { return null; }
                 return { item: it, text: String(text) };
             } catch (e) {
-                obs.alt(failedUrl, it, 'replacement_candidate_outcome', { target: obs.target(targetId), slot, format: kind, reason: 'exception', status: obs.status(e?.response?.status), error: obs.safe(e?.message) });
                 return null;
             }
         }));
         const hit = results.find(Boolean);
         if (hit) {
             const ms = Date.now() - startedAt;
-            obs.rescueTail(failedUrl, list, tried, targetId, slot, kind, 'earlier_batch_produced_usable_replacement');
             return { ...hit, tried, ms };
         }
     }
     const ms = Date.now() - startedAt;
-    obs.rescueTail(failedUrl, list, tried, targetId, slot, kind, 'remaining_budget_prevented_next_batch');
     return { item: null, tried, ms, reason: 'none' };
 }
 
@@ -335,7 +327,6 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     if (!canHealTrack(targetId, trackNum)) return null;
     const slot = parseInt(trackNum, 10);
     const tag = '[إصلاح تراك] ' + label + ' Track ' + trackNum;
-    obs.alt(failedUrl, null, 'replacement_start', { target: obs.target(targetId), slot, format: kind, reason: 'existing_handler_returned_failed' });
     translationCache[cacheKey] = { ...translationCache[cacheKey], status: 'pending', phase: 'alt' };
     console.log(tag + ': الأصلي فشل ⟵ أبحث عن بديل (' + Math.round(ALT_SEARCH_MS / 1000) + ' ث)');
     let found = null;
@@ -347,7 +338,6 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     translationCache[cacheKey] = { ...translationCache[cacheKey], status: 'pending', phase: undefined };
     const secs = found ? (found.ms / 1000).toFixed(1) : '?';
     if (!found || !found.item) {
-        obs.alt(failedUrl, null, 'replacement_outcome', { target: obs.target(targetId), slot, format: kind, reason: 'no_replacement', tried: found?.tried ?? null });
         console.log(tag + ': ما لقيت بديل (' + secs + ' ث، جرّبت ' + (found ? found.tried : 0) + (found && found.reason === 'pool' ? ' | القائمة تأخرت' : '') + ')');
         return null;
     }
@@ -356,7 +346,6 @@ async function healFailedTrack({ label, kind, targetId, trackNum, failedUrl, ext
     const source = araSourceIdentity(found.item.url, found.item);
     try { await db.saveDoc('rawsrt', rawKey, { text: found.text, source }); } catch { }
     console.log(tag + ': لقيت بديل ✅ (' + secs + ' ث، جرّبت ' + found.tried + ') ⟵ ' + getSourceLabel(found.item._site || found.item._source) + ' | ' + nameOf(found.item) + (pinned ? ' | ثبّتُه' : ' | ما قدرت أثبّته'));
-    obs.alt(failedUrl, found.item, 'replacement_outcome', { target: obs.target(targetId), slot, format: kind, reason: 'first_usable_in_current_batch', tried: found.tried, persistedPin: pinned });
     return { url: found.item.url, text: found.text, source };
 }
 
@@ -628,7 +617,6 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
     for (let i = 0; i < 4; i++) {
         if (savedSrt[i] && savedSrt[i].url) {
             finalSrt.push(savedSrt[i]);
-            obs.io(savedSrt[i], 'stored_slot', { target: obs.target(targetId), format: 'srt', slot: i + 1, reason: 'previous_slot_pin' });
             usedSrtUrls.add(savedSrt[i].url);
         }
     }
@@ -636,8 +624,6 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
         if (finalSrt.length >= 4) break;
         if (item && item.url && !usedSrtUrls.has(item.url)) {
             finalSrt.push(makePinEntry(item));
-            obs.carry(item, finalSrt[finalSrt.length - 1]);
-            obs.io(item, 'stored_slot', { target: obs.target(targetId), format: 'srt', slot: finalSrt.length, reason: 'filled_open_slot_from_fresh_list' });
             usedSrtUrls.add(item.url);
             changed = true;
         }
@@ -647,7 +633,6 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
     for (let i = 0; i < 4; i++) {
         if (savedAss[i] && savedAss[i].url) {
             finalAss.push(savedAss[i]);
-            obs.io(savedAss[i], 'stored_slot', { target: obs.target(targetId), format: 'ass', slot: i + 1, reason: 'previous_slot_pin' });
             usedAssUrls.add(savedAss[i].url);
         }
     }
@@ -655,8 +640,6 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
         if (finalAss.length >= 4) break;
         if (item && item.url && !usedAssUrls.has(item.url)) {
             finalAss.push(makePinEntry(item));
-            obs.carry(item, finalAss[finalAss.length - 1]);
-            obs.io(item, 'stored_slot', { target: obs.target(targetId), format: 'ass', slot: finalAss.length, reason: 'filled_open_slot_from_fresh_list' });
             usedAssUrls.add(item.url);
             changed = true;
         }
@@ -667,8 +650,6 @@ async function resolvePinnedCorrectorTracks(targetId, freshSrtList, freshAssList
         pinnedCorrectorMemCache.set(pinKey, docToSave);
         db.saveDoc('job', pinKey, docToSave).catch(() => {});
     }
-    obs.savedComparison(freshSrt, savedSrt, finalSrt, 'srt');
-    obs.savedComparison(freshAss, savedAss, finalAss, 'ass');
     return { pinnedSrt: finalSrt, pinnedAss: finalAss };
 }
 
@@ -1345,8 +1326,7 @@ async function persistRawTracks(targetId, list, subsourceKey, kind = 'srt', subd
                 if (done && done.content) continue;
                 const had = await db.loadDoc('rawsrt', rawKey);
                 if (had && had.text) continue;
-                obs.io(item, 'raw_persistence_load', { target: obs.target(targetId), slot: n, format: kind });
-                const text = await obs.run(item, () => getRawArabicSubContent(item.url, subsourceKey, epInfo, subdlKey));
+                const text = await getRawArabicSubContent(item.url, subsourceKey, epInfo, subdlKey);
                 if (!text || !String(text).trim()) continue;
                 if (isAss && !/Dialogue:/i.test(String(text))) {
                     console.log(tag + ' Track ' + n + ' ما انحفظ: الملف ما هو ASS (' + getSourceLabel(item._site || item._source) + ')');
@@ -1546,7 +1526,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const missingPins = priorityPins && fromBot && saved.pinMeta
                 ? preferred.filter(pin => !matchedPreferred.has(pin.kind)).map(pin => pin.kind)
                 : [];
-            obs.delivered(subtitles, { target: obs.target(finalTargetId), origin: 'saved_list', mode: isPrefetch ? 'background' : fromBot ? 'bot' : 'player' });
             return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
         };
         const savedAtEntry = await readEpisodeList(targetId);
@@ -1713,7 +1692,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         if (originalKitsuId) extraParams += '&kitsu=' + originalKitsuId + (originalKitsuEp ? '&kep=' + originalKitsuEp : '');
         const readyNamer = makeReadyNamer();
         const readyAssList = (arabicSubs.ass || []).slice(0, READY_ASS_MAX);
-        for (const item of (arabicSubs.ass || []).slice(READY_ASS_MAX)) obs.rowEvent(item, 'presentation', { lane: 'ready_ass', reason: 'ready_ass_display_cap' });
         if (readyAssList.length > 0) {
             const assSiteCounters = {};
             for (let i = 0; i < readyAssList.length; i++) {
@@ -1730,7 +1708,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     title: readyName,
                     ...(fromBot ? { rel: nameOf(sub) } : {})
                 });
-                obs.carry(sub, transSubs[transSubs.length - 1]);
             }
         }
         if (arabicSubs.srt && arabicSubs.srt.length > 0) {
@@ -1749,7 +1726,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     title: readyName,
                     ...(fromBot ? { rel: nameOf(sub) } : {})
                 });
-                obs.carry(sub, transSubs[transSubs.length - 1]);
             }
         }
         const initialCorrSrtList = (arabicSubs.correctorSrt && arabicSubs.correctorSrt.length > 0)
@@ -1780,7 +1756,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
-                obs.carry(corrSrtList[i], transSubs[transSubs.length - 1]);
             }
         }
         if (corrAssList.length > 0) {
@@ -1798,7 +1773,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
-                obs.carry(corrAssList[i], transSubs[transSubs.length - 1]);
             }
         }
         const hasArabic = !aiAlways && ((arabicSubs.srt || []).length > 0 || (arabicSubs.ass || []).length > 0 || (arabicSubs.correctorSrt || []).length > 0 || corrSrtList.length > 0 || corrAssList.length > 0);
@@ -1970,7 +1944,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const missingPins = priorityPins && fromBot
             ? [...new Set((arabicSubs.pinMissing || []).filter(pin => pin.track === 1).map(pin => pin.kind))]
             : [];
-        obs.delivered(transSubs, { target: obs.target(finalTargetId), origin: 'built_list', mode: isPrefetch ? 'background' : fromBot ? 'bot' : 'player' }, arabicSubs);
         return respond({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) });
     } catch (err) {
         console.error('[Subtitles Error] ' + targetId + ' - ' + err.message);
@@ -2183,8 +2156,7 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     try {
         const cfg = parseConfig(req.params.config);
         const epInfo = parseEpInfoFromTargetId(targetId);
-        obs.io(targetUrl, 'ready_track_opened', { target: obs.target(targetId), track: obs.count(trackNum), format: ext });
-        const content = await obs.run(targetUrl, () => getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, cfg.subdlKey), { target: obs.target(targetId), track: obs.count(trackNum) });
+        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, cfg.subdlKey);
         const live = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf;
         const context = { kind: 'raw', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
         const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;
