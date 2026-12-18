@@ -1,4 +1,5 @@
 'use strict';
+const { sourceId: normalizeSourceId, sourceLabel } = require('../core/source-identity');
 const axios = require('axios');
 const crypto = require('crypto');
 const { applySubtitleFixes } = require('../ai/subtitle-fixes');
@@ -610,7 +611,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       if (!pm) continue;
       const ai = pm[1] === 'ai';
       if (ai && (!(mode === 'manual' || batch) || !settings.get('show_ai_always'))) continue;
-      const site = s.site || (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '';
+      const site = sourceLabel(s.site || (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '');
       const ext = pm[2].toLowerCase();
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
@@ -618,7 +619,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
         ...(mode === 'best' ? { sdhMeta: s.sdhMeta === true, uploader: s.uploader } : {}),
         ...(mode === 'complete' ? { uploader: s.uploader, sourceId: s.player?.sourceId } : {}),
-        source: String(s.source || '').toLowerCase(), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
+        source: normalizeSourceId(String(s.source || '').toLowerCase()), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
         url: u.searchParams.get('url'), targetId: id?.targetId,
         epInfo: id && id.episode != null ? { season: id.season, episode: id.episode } : null });
     } catch (e) {}
@@ -749,7 +750,7 @@ async function openCompletionBatch(chatId, title, ext, ids, stored) {
 }
 
 const sourceIdentity = t => {
-  const site = String(t?.source || '').toLowerCase();
+  const site = normalizeSourceId(String(t?.source || '').toLowerCase());
   const sourceId = String(t?.sourceId || srcpins.packOf(t?.url) || '').trim().toLowerCase();
   const by = typeof t?.uploader === 'string' ? t.uploader : t?.uploader?.username || t?.uploader?.name;
   const uploader = String(by || '').normalize('NFC').trim().toLowerCase();
@@ -826,7 +827,7 @@ async function selectCompletionTrack(b, tracks) {
     const ranked = valid.map(t => {
       const ident = sourceIdentity(t);
       const points = kind => history.reduce((best, [site, k, value, n]) =>
-        site === ident?.site && kind === k && value === ident?.[kind] ? Math.max(best, n) : best, 0);
+        normalizeSourceId(site) === ident?.site && kind === k && value === ident?.[kind] ? Math.max(best, n) : best, 0);
       return { t, count: Math.max(points('sourceId'), points('uploader')), exact: points('sourceId') };
     }).sort((a,z) => z.count - a.count || z.exact - a.exact);
     const [first, second] = ranked;
@@ -838,7 +839,7 @@ async function selectCompletionTrack(b, tracks) {
   if (local) {
     const matching = valid.filter(t => {
       const id = sourceIdentity(t);
-      return id?.site === local.site && (local.sourceId && local.sourceId === id.sourceId || local.uploader && local.uploader === id.uploader);
+      return id?.site === normalizeSourceId(local.site) && (local.sourceId && local.sourceId === id.sourceId || local.uploader && local.uploader === id.uploader);
     });
     const exact = local.sourceId && matching.filter(t => sourceIdentity(t)?.sourceId === local.sourceId);
     if (exact?.length === 1) return exact[0];
@@ -857,7 +858,7 @@ function trackRows(h, r) {
   // Group corrected ARA before AI while preserving each button's original index.
   for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
     const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
-      text: r.completion ? '▶️ ابدأ تصحيح ' + ext.toUpperCase() : ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + x.t.site : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
+      text: r.completion ? '▶️ ابدأ تصحيح ' + ext.toUpperCase() : ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + sourceLabel(x.t.site) : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),
       style: trackStyle(ext, !!x.t.sourceLang), callback_data: 'go:' + h + ':' + x.i
     }));
     for (let k = 0; k < row.length; k += 2) rows.push(row.slice(k, k + 2));
@@ -970,7 +971,7 @@ async function onGoCallback(cq) {
   if (!t) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
   if (!ctx) await loadCtx();
   if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
-  const label = t.ext.toUpperCase() + ' تراك ' + menuTrackNumber(t) + (t.sourceLang ? ' · ' + t.site + ' ' + t.sourceLang : '');
+  const label = t.ext.toUpperCase() + ' تراك ' + menuTrackNumber(t) + (t.sourceLang ? ' · ' + sourceLabel(t.site) + ' ' + t.sourceLang : '');
   if (t.ai && !settings.get('show_ai_always')) { await answerCb(cq, 'عرض AI مطفأ؛ اختَر تراك المصحح أو فعّل AI بالإعدادات'); return; }
   if (r.count && t.ai && r.model && !aiModelSupported(r.model)) { await answerCb(cq, 'اختَر Gemini 3.1 Lite أو 3.5 Lite لدفعة AI'); return; }
   if (r.count) {
@@ -1273,7 +1274,7 @@ const SLOT_CHOICES = settings.ASS_SLOT_CHOICES;
 const SRT_CHOICES = settings.SRT_SLOT_CHOICES;
 const SLOT_FIX = { subs: 'subsource', wyz: 'wyzie', wiz: 'wyzie', legacy: 'org', os_legacy: 'org', oscom: 'com', mirror: 'os', opensubtitles: 'os', '*': 'any' };
 const SLOT_LABEL = { subsource: 'subsrc' };
-const slotLabel = n => SLOT_LABEL[n] || n;
+const slotLabel = n => SLOT_LABEL[n] || sourceLabel(n);
 const MODEL_PRESETS = [
   { id: 'gemini-3.5-flash-lite', label: '3.5 lite' },
   { id: 'gemini-3.5-flash', label: '3.5 flash' },
@@ -1304,7 +1305,7 @@ const srtSlotsCmd = t => { const m = /^\/srtslots(?:@\w+)?(?:\s+([\s\S]*))?$/i.e
 function currentSlots(key = 'ass_slots') {
   const toks = String(settings.get(key) || '').split(/[\s,;|]+/).filter(Boolean).slice(0, 4).map(t => {
     const l = t.toLowerCase();
-    return SLOT_FIX[l] || l;
+    return normalizeSourceId(SLOT_FIX[l] || l);
   });
   while (toks.length < 4) toks.push('any');
   return toks;
@@ -1317,8 +1318,8 @@ function settingsText() {
   const model = String(settings.get('search_model') || '').trim();
   const L = [];
   L.push(rtl('⚙️ الإعدادات'));
-  L.push(rtl('🎞 ترتيب ASS (' + SRC_NAME[settings.source('ass_slots')] + '): ') + (slots.length ? latin(slots.join(', ')) : rtl('الترتيب الافتراضي')));
-  L.push(rtl('📄 ترتيب SRT (' + SRC_NAME[settings.source('srt_slots')] + '): ') + (srtS.length ? latin(srtS.join(', ')) : rtl('الترتيب الافتراضي')));
+  L.push(rtl('🎞 ترتيب ASS (' + SRC_NAME[settings.source('ass_slots')] + '): ') + (slots.length ? latin(slots.map(sourceLabel).join(', ')) : rtl('الترتيب الافتراضي')));
+  L.push(rtl('📄 ترتيب SRT (' + SRC_NAME[settings.source('srt_slots')] + '): ') + (srtS.length ? latin(srtS.map(sourceLabel).join(', ')) : rtl('الترتيب الافتراضي')));
   L.push(rtl('🔎 موديل البحث (' + SRC_NAME[settings.source('search_model')] + '): ') + (model ? latin(model) : rtl('موديل الإضافة')));
   const cm = currentCorrectorModel();
   const cp = CORRECTOR_PRESETS.find(m => m.id === cm);
@@ -1332,7 +1333,7 @@ function settingsText() {
   L.push(rtl('الترتيب يشمل الحلقات الجديدة فقط، والمثبتة تحتاج /clear.'));
   L.push(rtl('أو اكتب مثلاً: ') + latin('/slots subdl,subsource,wyzie,any'));
   L.push(rtl('وللـ SRT: ') + latin('/srtslots subdl,subsource,os,com'));
-  L.push(rtl('المواقع: ') + latin(SRT_CHOICES.join(', ')));
+  L.push(rtl('المواقع: ') + latin(SRT_CHOICES.map(sourceLabel).join(', ')));
   return L.join('\n');
 }
 function settingsKeyboard() {
@@ -1411,7 +1412,7 @@ async function onSlotsCmd(chatId, arg, key = 'ass_slots') {
   } else {
     const r = await settings.set(key, arg);
     if (!r.ok) {
-      await tg('sendMessage', { chat_id: chatId, text: rtl('⚠️ أسماء غير معروفة: ') + latin((r.bad || []).join(', ') || arg) + '\n' + rtl('المسموح: ') + latin(choices.join(', ')) });
+      await tg('sendMessage', { chat_id: chatId, text: rtl('⚠️ أسماء غير معروفة: ') + latin((r.bad || []).join(', ') || arg) + '\n' + rtl('المسموح: ') + latin(choices.map(sourceLabel).join(', ')) });
       return;
     }
   }

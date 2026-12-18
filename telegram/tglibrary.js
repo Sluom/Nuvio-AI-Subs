@@ -1,4 +1,5 @@
 'use strict';
+const { TSUBDL, TSUBDL_LABEL, sourceId, sourceLabel } = require('../core/source-identity');
 const aiJobs = require('../core/core-support').aiJobs;
 const { parseVideoName, packNames, videoStemOf } = require('./telegram-support').videoNames;
 const { trackStyle } = require('./tgnotify');
@@ -594,7 +595,7 @@ const downloads = (() => {
   function fileNameOf(slug, targetId, site, ext) {
     const m = /^tt\d+:(\d+):(\d+)$/.exec(String(targetId));
     const se = m ? '.S' + pad2(m[1]) + 'E' + pad2(m[2]) : '';
-    const st = site === 'subdl-top' ? site : String(site || '').replace(/[^A-Za-z0-9.]+/g, '') || 'sub';
+    const st = String(sourceLabel(site) || '').replace(/[^A-Za-z0-9.]+/g, '') || 'sub';
     return slug + se + '.' + st + '.' + ext;
   }
 
@@ -608,7 +609,7 @@ const downloads = (() => {
         const [, kind, ext] = match;
         const track = Number(u.searchParams.get('track'));
         const number = kind === 'ai' ? (ext === 'ass' ? aiJobs.displayTrackNumber(ext, track, true) : Number(/-(\d+)$/.exec(sub.id)?.[1]) || track) : sub.siteNumber || track;
-        items.push({ kind, ext, track, number, site: sub.site, sourceLang: sub.sourceLang, sourceId: sub.sourceId, id: sub.id,
+        items.push({ kind, ext, track, number, site: sourceLabel(sub.site), sourceLang: sub.sourceLang, sourceId: sub.sourceId, id: sub.id,
           rel: kind === 'raw' ? String(sub.rel || '').trim() : '',
           srcUrl: u.searchParams.get('url'), path: u.pathname + u.search, ready: sub.ready === true });
       } catch {}
@@ -641,7 +642,7 @@ const downloads = (() => {
       g.items.forEach((it, i) => {
         if (it.kind + '-' + it.ext !== key) return;
         const status = it.kind === 'raw' ? (it.site === 'wyzie' ? ' 🔗' : '') : (it.ready ? ' ✅' : ' ⌛');
-        buttons.push([{ text: it.number + '.' + [it.site, it.sourceLang, it.sourceId].filter(Boolean).join('-') + status,
+        buttons.push([{ text: it.number + '.' + [sourceLabel(it.site), it.sourceLang, it.sourceId].filter(Boolean).join('-') + status,
           style, callback_data: 'gt:' + h + ':' + i }]);
       });
       if (buttons.length) rows.push([{ text: title, style, callback_data: 'gt:' + h + ':' + NOOP }], ...buttons);
@@ -840,7 +841,7 @@ const downloads = (() => {
     await H.tg('sendMessage', { chat_id: chatId, text: lines.join('\n'), disable_web_page_preview: true });
   }
 
-  const SITE_LABELS = { subdl: 'subdl', 'subdl-top': 'subdl-top', subsource: 'subsource', os_legacy: 'opensubtitles.org', os_mirror: 'opensubtitles', opensubtitles: 'opensubtitles', oscom: 'opensubtitles.com', wyzie: 'wyzie' };
+  const SITE_LABELS = { subdl: 'subdl', [TSUBDL]: TSUBDL_LABEL, subsource: 'subsource', os_legacy: 'opensubtitles.org', os_mirror: 'opensubtitles', opensubtitles: 'opensubtitles', oscom: 'opensubtitles.com', wyzie: 'wyzie' };
 
   async function onDlCallback(cq) {
     const m = /^dl:([sa]):(\d+):(.+)$/.exec(String(cq.data || ''));
@@ -864,7 +865,7 @@ const downloads = (() => {
         const it = pins && Array.isArray(pins[ext]) ? pins[ext][track - 1] : null;
         if (it) {
           const raw = it._site || it._source || '';
-          site = SITE_LABELS[raw] || raw;
+          site = SITE_LABELS[sourceId(raw)] || raw;
           rel = String(it.name || '').trim();
         }
       } catch (e) {}

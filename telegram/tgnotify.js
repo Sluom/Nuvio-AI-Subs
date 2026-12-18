@@ -1,4 +1,5 @@
 'use strict';
+const { TSUBDL, TSUBDL_LABEL, sourceId, sourceLabel, pinKeySite } = require('../core/source-identity');
 const { displayTrackNumber } = require('../core/core-support').aiJobs;
 
 const btnStyle = (() => {
@@ -263,7 +264,7 @@ const notify = (() => {
       host = u.toLowerCase().slice(0, 30);
     }
     const site = host.includes('subsource') ? 'subsource'
-      : host === 'subdl.strem.top' ? 'subdl-top'
+      : host === 'subdl.strem.top' ? TSUBDL
       : host.includes('subdl') ? 'subdl'
       : host.includes('opensubtitles') ? 'opensubtitles'
       : host.includes('wyzie') ? 'wyzie'
@@ -276,7 +277,7 @@ const notify = (() => {
       last = last.replace(/\.(zip|srt|ass|ssa|gz|rar|7z)$/i, '');
       pack = last.slice(0, 24);
     }
-    return site + (pack ? ' ' + pack : '');
+    return sourceLabel(site) + (pack ? ' ' + pack : '');
   }
 
   const LRI = '⁦';
@@ -409,7 +410,7 @@ const notify = (() => {
     const title = await titleOf(id, 'series').catch(() => null);
     enqueue([rtl('⚠️ مصدر AI المثبّت ما ظهر بعد إعادة البحث'),
       rtl('🎬 ' + latin((title ? title + ' · ' : '') + id)),
-      rtl('📌 ' + latin(pin.kind.toUpperCase() + ' ' + pin.track + ' · ' + pin.site + ' · ' + (pin.name || pin.pack)))].join('\n'), null, null, true);
+      rtl('📌 ' + latin(pin.kind.toUpperCase() + ' ' + pin.track + ' · ' + sourceLabel(pin.site) + ' · ' + (pin.name || pin.pack)))].join('\n'), null, null, true);
   }
   async function aiNoticeMarkup(ev, enabled = ENABLED) {
     if (!enabled || !ev.aiJob) return null;
@@ -495,11 +496,11 @@ const notify = (() => {
       if (pinSt.state === 'moved' && pinSt.pin) {
         warn = true; badge = '⚠️';
         const si = detail.indexOf('src');
-        detail.splice(si + 1, 0, '📌 المثبّت (' + latin(pinSt.pin.site + ' ' + (pinSt.pin.pack || pinSt.pin.name)) + ') وقع بتراك ' + pinSt.at + ' بدل تراك ' + pinSt.pin.track + ' لقلة الترجمات المختلفة بالحلقة');
+        detail.splice(si + 1, 0, '📌 المثبّت (' + latin(sourceLabel(pinSt.pin.site) + ' ' + (pinSt.pin.pack || pinSt.pin.name)) + ') وقع بتراك ' + pinSt.at + ' بدل تراك ' + pinSt.pin.track + ' لقلة الترجمات المختلفة بالحلقة');
       } else if (pinSt.state === 'missing' && pinSt.pin) {
         warn = true; badge = '⚠️';
         const si = detail.indexOf('src');
-        detail.splice(si + 1, 0, '📌 المثبّت (' + latin(pinSt.pin.site + ' ' + (pinSt.pin.pack || pinSt.pin.name)) + ') غير موجود بهالحلقة ⟵ استعملت ترتيب الخانات العادي');
+        detail.splice(si + 1, 0, '📌 المثبّت (' + latin(sourceLabel(pinSt.pin.site) + ' ' + (pinSt.pin.pack || pinSt.pin.name)) + ') غير موجود بهالحلقة ⟵ استعملت ترتيب الخانات العادي');
       }
     } else if (ev.kind === 'partial') {
       warn = true; badge = '⚠️';
@@ -699,6 +700,15 @@ const notify = (() => {
   let statsDirty = null;
   let statsTimer = null;
 
+  function canonicalSourceCounts(counts) {
+    const totals = new Map();
+    for (const [site, n] of Object.entries(counts || {})) {
+      const key = sourceId(site);
+      totals.set(key, (totals.get(key) || 0) + (Number(n) || 0));
+    }
+    return Object.fromEntries(totals);
+  }
+
   function statsFor(day) {
     if (statsPromise && statsPromiseDay === day) return statsPromise;
     statsPromiseDay = day;
@@ -707,7 +717,7 @@ const notify = (() => {
       try { const db = getDb(); data = db ? await db.loadDoc('dailystats', day) : null; } catch (e) { data = null; }
       const base = emptyStats(day);
       if (data && typeof data === 'object') {
-        Object.assign(base, data, { tracks: Object.assign(base.tracks, data.tracks || {}), src: Object.assign({}, data.src || {}), chokeBy: Object.assign({}, data.chokeBy || {}), eps: Array.isArray(data.eps) ? data.eps : [] });
+        Object.assign(base, data, { tracks: Object.assign(base.tracks, data.tracks || {}), src: canonicalSourceCounts(data.src), chokeBy: Object.assign({}, data.chokeBy || {}), eps: Array.isArray(data.eps) ? data.eps : [] });
       }
       return base;
     })();
@@ -750,7 +760,7 @@ const notify = (() => {
           s.lines += Number(ev.total) || 0;
           const id = String(ev.targetId || '');
           if (id && !s.eps.includes(id) && s.eps.length < STATS_MAX_EPS) s.eps.push(id);
-          const name = siteOfUrl(ev.url).split(' ')[0] || 'مصدر';
+          const name = sourceId(siteOfUrl(ev.url).split(' ')[0]) || 'مصدر';
           s.src[name] = (s.src[name] || 0) + 1;
         } else if (kind === 'partial') s.partial++;
         else if (kind === 'failed') s.failed++;
@@ -782,8 +792,8 @@ const notify = (() => {
       const by = Object.entries(s.chokeBy || {}).sort((a, b) => b[1] - a[1]).map(([m, c]) => latin(m) + ': ' + c).join(' · ');
       lines.push(rtl('🧠 اختناق الموديل: ' + s.choke + (by ? ' (' + by + ')' : '') + (s.bothFailed ? ' | فشل الموديلين: ' + s.bothFailed : '')));
     }
-    const top = Object.entries(s.src || {}).sort((a, b) => b[1] - a[1]).slice(0, 4);
-    if (top.length) lines.push(rtl('🏆 أكثر المصادر: ' + top.map(([n, c]) => latin(n) + ' (' + c + ')').join(' · ')));
+    const top = Object.entries(canonicalSourceCounts(s.src)).sort((a, b) => b[1] - a[1]).slice(0, 4);
+    if (top.length) lines.push(rtl('🏆 أكثر المصادر: ' + top.map(([n, c]) => latin(sourceLabel(n)) + ' (' + c + ')').join(' · ')));
     return lines.join('\n');
   }
 
@@ -827,7 +837,7 @@ const notify = (() => {
     arm();
   }
 
-  const SITE_ROWS = [['subdl', 'subdl'], ['subdl-top', 'subdl-top'], ['subsource', 'subs'], ['opensubtitles', 'os'], ['oscom', 'com'], ['os_legacy', 'org'], ['wyzie', 'wyzie']];
+  const SITE_ROWS = [['subdl', 'subdl'], [TSUBDL, TSUBDL_LABEL], ['subsource', 'subs'], ['opensubtitles', 'os'], ['oscom', 'com'], ['os_legacy', 'org'], ['wyzie', 'wyzie']];
   function sourcesText({ title, imdbId, season, episode, fetched, kept, isPrefetch, abs }) {
     const has = season != null && episode != null && season !== '' && episode !== '';
     const id = imdbId + (has ? ':' + season + ':' + episode : '');
@@ -836,7 +846,8 @@ const notify = (() => {
     if (isPrefetch) extras.push('bg');
     const tail = extras.length ? '| ' + extras.join(' | ') : '';
     const head = tail ? (main.length + tail.length > 46 ? main + '\n' + tail : main + ' ' + tail) : main;
-    const cell = ([k, label]) => label + ' ' + (fetched[k] || 0) + '=' + (kept[k] || 0);
+    const count = (values, k) => values[k] ?? values[pinKeySite(k)] ?? 0;
+    const cell = ([k, label]) => label + ' ' + count(fetched, k) + '=' + count(kept, k);
     const line = arr => arr.map(cell).join(' · ');
     return LRI + head + '\n' + line(SITE_ROWS.slice(0, 3)) + '\n' + line(SITE_ROWS.slice(3)) + PDI;
   }
@@ -931,7 +942,7 @@ const pins = (() => {
     const out = [];
     if (withTitle) out.push(rtl('🎬 ' + latin((pin.title ? pin.title + ' ' : '') + '(' + imdb + ')')));
     out.push(rtl('🔢 ' + latin(kindName(pin.kind)) + ' تراك ' + pin.track));
-    out.push(rtl('📦 ' + latin(pin.site + (pin.pack ? ' ' + pin.pack : ''))));
+    out.push(rtl('📦 ' + latin(sourceLabel(pin.site) + (pin.pack ? ' ' + pin.pack : ''))));
     if (pin.name) out.push(rtl('📝 ' + latin(pin.name)));
     return out;
   }
@@ -949,7 +960,7 @@ const pins = (() => {
       const n = KEYCAPS[i] || String(i + 1);
       lines.push('');
       lines.push(rtl(n + ' 🎬 ' + latin((x.pin.title || x.imdb) + ' (' + x.imdb + ')')));
-      lines.push(rtl('   ' + latin((x.engine === 'ai' ? 'AI ' : '') + kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(x.pin.site + (x.pin.pack ? ' ' + x.pin.pack : ''))));
+      lines.push(rtl('   ' + latin((x.engine === 'ai' ? 'AI ' : '') + kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(sourceLabel(x.pin.site) + (x.pin.pack ? ' ' + x.pin.pack : ''))));
       if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
       const short = String(x.pin.title || x.imdb).slice(0, 14);
       buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: trackStyle(x.pin.kind), callback_data: x.engine === 'ai' ? ['pa', x.imdb, slotOf(x.pin.kind), x.pin.track, aiPins.tokenOf(x.pin)].join(':') : deleteData(x.imdb, x.pin, 'l') });
@@ -1017,7 +1028,7 @@ const pins = (() => {
       await setRow(cq, slot, track, targetId, res.pin);
       return;
     }
-    console.log('[تثبيت 📌] ' + imdb + ' ' + kindName(kind) + ' تراك ' + track + ' ⟵ ' + pin.site + ' ' + (pin.pack || pin.name));
+    console.log('[تثبيت 📌] ' + imdb + ' ' + kindName(kind) + ' تراك ' + track + ' ⟵ ' + sourceLabel(pin.site) + ' ' + (pin.pack || pin.name));
     await H.answerCb(cq, '📌 تم التثبيت');
     await setRow(cq, slot, track, targetId, res.pin);
     const chatId = cq.message && cq.message.chat && cq.message.chat.id;
@@ -1518,7 +1529,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
       const rows = [];
       for (const ext of ['srt', 'ass']) {
-        const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + t.site, style: trackStyle(ext), callback_data: 'bi:' + session.token }));
+        const labels = tracks.filter(t => t.ext === ext).map(t => ({ text: ext.toUpperCase() + ' ' + t.track + ' · ' + sourceLabel(t.site), style: trackStyle(ext), callback_data: 'bi:' + session.token }));
         for (let i = 0; i < labels.length; i += 2) rows.push(labels.slice(i, i + 2));
       }
       rows.push([{ text: '🔍 ابحث عن الأفضل', callback_data: 'br:' + session.token }]);
@@ -1567,7 +1578,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         const rows = [];
         const { track, score, reason, reference, duplicateOf, failed } = result;
         const rating = failed ? 'تعذّر فحصه' : score != null ? score + '/100' : group.compared === 1 ? 'المتاح' : 'بدون درجة';
-        lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(track.site) + ' · ' + latin(rating) + (result.pinned ? ' 📌' : '')));
+        lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(sourceLabel(track.site)) + ' · ' + latin(rating) + (result.pinned ? ' 📌' : '')));
         if (score != null && !duplicateOf) lines.push(rtl(reference ? 'المعنى مفحوص مقابل مرجع ' + latin(reference) + (result.dub ? ' · ترجمة دبلجة، الدليل أضعف' : '') : 'دون تقييم دقة المعنى'));
         if (duplicateOf) lines.push(rtl('مطابق لمحتوى تراك ' + duplicateOf));
         if (track.name) lines.push(rtl('اسم الرفع: ') + latin(track.name));
@@ -1638,7 +1649,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   async function chooseCoverage(session) {
     session.stage = 'coverageMenu';
     const rows = coverageChoices(session).map(r => [{
-      text: r.track.ext.toUpperCase() + ' ' + r.track.track + ' · ' + r.track.site + (r.score != null ? ' · ' + r.score + '/100' : ''),
+      text: r.track.ext.toUpperCase() + ' ' + r.track.track + ' · ' + sourceLabel(r.track.site) + (r.score != null ? ' · ' + r.score + '/100' : ''),
       style: trackStyle(r.track.ext), callback_data: 'bsr:' + session.token + ':' + r.id
     }]);
     rows.push([{ text: '↩️ رجوع للنتائج', callback_data: 'bsb:' + session.token }]);
@@ -1648,7 +1659,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   async function showCoverage(session, page = 0) {
     const { result, seasons } = session.report;
     const label = result.track.ext.toUpperCase() + ' ' + result.track.track;
-    const lines = [session.head[0], rtl('📄 ' + latin(label + ' · ' + result.track.site)), rtl('اسم الرفع: ') + latin(result.track.name || '—'), ''];
+    const lines = [session.head[0], rtl('📄 ' + latin(label + ' · ' + sourceLabel(result.track.site))), rtl('اسم الرفع: ') + latin(result.track.name || '—'), ''];
     const buttons = [];
     if (seasons) {
       const size = 30;

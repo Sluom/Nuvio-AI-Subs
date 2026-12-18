@@ -1,4 +1,5 @@
 'use strict';
+const { sourceLabel } = require('../core/source-identity');
 
 // batch-state.js
 function initBatchState() {
@@ -1093,7 +1094,7 @@ function reasonOf(rep, rec, icon) {
   const r = rec.result;
   if (rec.kind === 'skip') return 'تخطيتها (' + (rec.why === 'list' ? 'تعذر جلب القائمة' : 'ما لقيت أي ' + rep.ext.toUpperCase()) + ')';
   if (!r) return icon === '❌' ? 'تعذر بدء التجهيز.' : 'ما وصلتني نتيجتها (يمكن لسا شغّالة، تابع إشعاراتها).';
-  const pinName = r.pinInfo ? latin((r.pinInfo.site + ' ' + r.pinInfo.pack).trim()) : '';
+  const pinName = r.pinInfo ? latin((sourceLabel(r.pinInfo.site) + ' ' + r.pinInfo.pack).trim()) : '';
   if (icon === '⚠️') {
     return r.pin === 'moved' && r.pinInfo
       ? 'المثبّت (' + pinName + ') وقع بتراك ' + r.at + ' بدل ' + r.pinInfo.track + '.'

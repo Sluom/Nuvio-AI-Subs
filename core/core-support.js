@@ -1,4 +1,5 @@
 'use strict';
+const { sourceId } = require('./source-identity');
 
 // ai-slots.js
 function initAiSlots() {
@@ -6,6 +7,8 @@ function initAiSlots() {
 function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, raceMs }) {
     const cache = new Map();
     const locks = new Map();
+    const sourceEntry = item => !item || (sourceId(item._site) === item._site && sourceId(item._source) === item._source)
+        ? item : { ...item, _site: sourceId(item._site), _source: sourceId(item._source) };
 
     async function withState(key, work) {
         const previous = locks.get(key) || Promise.resolve();
@@ -58,18 +61,18 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
             const seen = new Set();
             for (const { item, url } of eligible(candidates, unavailable, rejected)) {
                 seen.add(url);
-                pool.push({ url, lang: item.lang, _site: item._site, _source: item._source,
+                pool.push({ url, lang: item.lang, _site: sourceId(item._site), _source: sourceId(item._source),
                     _osFileId: item._osFileId, _sig: item._sig, name: item.name || item.fileName || item.subtitleFileName || item.title || item.origName });
                 if (pool.length >= maxCandidates + limit) break;
             }
             // Explicitly pinned hits may be past the normal backup-pool cap.
             for (const { item } of preferred) {
                 if (unavailable.has(item.url) || seen.has(item.url) || rejected?.has(item.url) || (ordered && item._bad)) continue;
-                pool.push({ url: item.url, lang: item.lang, _site: item._site, _source: item._source,
+                pool.push({ url: item.url, lang: item.lang, _site: sourceId(item._site), _source: sourceId(item._source),
                     _osFileId: item._osFileId, _sig: item._sig, name: item.name });
                 seen.add(item.url);
             }
-            const before = JSON.stringify([state.pool, state.slots]);
+            const before = JSON.stringify([state.pool.map(sourceEntry), state.slots]);
             state.pool = pool;
             const selected = pool.slice(0, limit);
             const reserved = new Set();
@@ -132,7 +135,7 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
                 state.slots[slot] = item.url;
                 state.rejected = [...banned].slice(-100);
                 await save(key, state);
-                return { item, text };
+                return { item: sourceEntry(item), text };
             }
             state.slots[slot] = null;
             state.rejected = [...banned].slice(-100);
@@ -144,11 +147,11 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
         return withState(key, state => {
             const repair = state.repairs[slot];
             if (repair?.original !== url || state.slots[slot] !== repair.url) return null;
-            return state.pool.find(item => item.url === repair.url);
+            return sourceEntry(state.pool.find(item => item.url === repair.url));
         });
     }
 
-  const describe = (key, url) => withState(key, state => state.pool.find(item => item.url === url) || null);
+  const describe = (key, url) => withState(key, state => sourceEntry(state.pool.find(item => item.url === url)) || null);
   async function findUsablePin(key, candidates, context, { unavailable, checked, deadline, retry }) {
     const rejected = await withState(key, state => new Set(state.rejected));
     const seen = new Set();
@@ -327,7 +330,7 @@ async function discover(db, ids) {
   for (const list of lists) {
     for (const track of list.value?.subs || []) {
       const d = fromPath(track.path);
-      if (d && target.has(d.id)) items.set(d.key, { ...d, site: track.source, name: track.rel, pinLang: track.player?.sourceLang });
+      if (d && target.has(d.id)) items.set(d.key, { ...d, site: sourceId(track.source), name: track.rel, pinLang: track.player?.sourceLang });
     }
     const slot = /^ai-slots:(.+):(srt|ass):[0-9a-f]{24}$/.exec(String(list.ep || ''));
     if (!slot || !target.has(slot[1])) continue;
@@ -343,13 +346,13 @@ async function discover(db, ids) {
         for (const lang of langs) {
           const track = i + (ext === 'ass' ? 7 : 1);
           const key = keyOf(ext, id, old, lang);
-          if (!items.has(key)) items.set(key, { id, ext, track, n: i + 1, url: old, lang, key, site: saved?._site || saved?._source || '', name: saved?.name || '' });
+          if (!items.has(key)) items.set(key, { id, ext, track, n: i + 1, url: old, lang, key, site: sourceId(saved?._site || saved?._source || ''), name: saved?.name || '' });
         }
       }
     }
   }
   for (const d of rows) {
-    if (d?.key && target.has(d.id) && labelOf(d.ext) && d.key === keyOf(d.ext, d.id, d.url, d.lang)) items.set(d.key, d);
+    if (d?.key && target.has(d.id) && labelOf(d.ext) && d.key === keyOf(d.ext, d.id, d.url, d.lang)) items.set(d.key, sourceId(d.site) === d.site ? d : { ...d, site: sourceId(d.site) });
   }
   return [...items.values()];
 }

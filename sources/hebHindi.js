@@ -1,5 +1,6 @@
+const { TSUBDL, sourceId } = require('../core/source-identity');
 const axios = require('axios');
-const { getSubDL, getSubDLTop } = require('./subdl');
+const { getSubDL, getTSubDL } = require('./subdl');
 const { getSubSource } = require('./subsource');
 const { settings } = require('../core/core');
 
@@ -54,7 +55,7 @@ async function stageAddon(base, type, targetId, code, src) {
 }
 
 async function stageSubdl(a, code, onlyTop = false) {
-  const list = await (onlyTop ? getSubDLTop : getSubDL)({
+  const list = await (onlyTop ? getTSubDL : getSubDL)({
     imdbId: a.imdbId, season: a.season, episode: a.episode,
     apiKey: a.subdlKey, languages: [LANGS[code].subdl]
   });
@@ -146,7 +147,7 @@ async function getHebHindiPinSources(args, site, lang, readOsList) {
   const code = lang === 'heb' ? 'he' : lang === 'hin' ? 'hi' : null;
   if (!code) return [];
   if (site === 'subdl') return stageSubdl(args, code);
-  if (site === 'subdl-top') return stageSubdl(args, code, true);
+  if (sourceId(site) === TSUBDL) return stageSubdl(args, code, true);
   if (site === 'subsource') return stageSubsource(args, code);
   if (site === 'opensubtitles') return stageOs(await readOsList(), code);
   const addon = ADDONS.find(([name]) => name.toLowerCase() === site);

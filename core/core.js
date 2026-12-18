@@ -1,4 +1,5 @@
 'use strict';
+const { TSUBDL, sourceId, pinKeySite } = require('./source-identity');
 
 const database = (() => {
   const { MongoClient } = require('mongodb');
@@ -754,21 +755,21 @@ const createSourcePins = (engine = 'ara') => {
 
   const normName = s => engine === 'ai' ? releaseName(s) : String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const nameOfItem = x => String((x && (x.name || x.fileName || x.title || x.origName)) || '').trim();
-  const siteOfItem = x => String((x && (x._site || x._source)) || '').toLowerCase();
-  const sameRelease = (a, b) => a.site === b.site && (engine !== 'ai' || a.lang === b.lang) && (a.pack && b.pack
+  const siteOfItem = x => sourceId(String((x && (x._site || x._source)) || '').toLowerCase());
+  const sameRelease = (a, b) => sourceId(a.site) === sourceId(b.site) && (engine !== 'ai' || a.lang === b.lang) && (a.pack && b.pack
     ? a.pack === b.pack
     : !!(a.name && b.name && normName(a.name) === normName(b.name)));
 
   function tokenOf(pin) {
     return crypto.createHash('sha256')
-      .update(JSON.stringify([pin.kind, pin.track, pin.site, pin.pack, pin.name, pin.at, pin.revision, ...(engine === 'ai' ? [pin.lang] : [])]))
+      .update(JSON.stringify([pin.kind, pin.track, pinKeySite(pin.site), pin.pack, pin.name, pin.at, pin.revision, ...(engine === 'ai' ? [pin.lang] : [])]))
       .digest('hex').slice(0, 16);
   }
 
   function matches(pin, item) {
     if (!pin || !item || !item.url) return false;
     const s = siteOfItem(item);
-    if (pin.site && s && pin.site !== s) return false;
+    if (pin.site && s && sourceId(pin.site) !== s) return false;
     if (engine === 'ai' && (!s || pin.lang !== item.lang)) return false;
     const pack = engine === 'ai' ? (item.pack || '') : packOf(item.url);
     if (pin.pack && pack) {
@@ -779,7 +780,7 @@ const createSourcePins = (engine = 'ara') => {
     return !!(pin.name && n && n === normName(pin.name));
   }
 
-  const sigOf = x => (x && x._sig && !/^wyzie:/.test(String(x._sig))) ? String(x._site) + '|' + String(x._sig) : '';
+  const sigOf = x => (x && x._sig && !/^wyzie:/.test(String(x._sig))) ? String(sourceId(x._site)) + '|' + String(x._sig) : '';
 
   function applyPins(list, pins, kind) {
     const mine = (pins || []).filter(p => p && p.kind === kind && p.track >= 1).sort((a, b) => a.track - b.track);
@@ -831,7 +832,8 @@ const createSourcePins = (engine = 'ara') => {
 
   const clean = v => {
     const arr = v && Array.isArray(v.pins) ? v.pins : [];
-    return arr.filter(p => p && kindOf(p.kind) && Number.isInteger(p.track) && p.track >= 1 && p.track <= 4);
+    return arr.filter(p => p && kindOf(p.kind) && Number.isInteger(p.track) && p.track >= 1 && p.track <= 4)
+      .map(p => sourceId(p.site) === p.site ? p : { ...p, site: sourceId(p.site) });
   };
 
   async function forSeries(id) {
@@ -906,6 +908,14 @@ const createSourcePins = (engine = 'ara') => {
     return true;
   }
 
+  function pinSnapshot(value) {
+    if (typeof value !== 'string') return value;
+    try {
+      const pin = JSON.parse(value);
+      return pin && sourceId(pin.site) !== pin.site ? JSON.stringify({ ...pin, site: sourceId(pin.site) }) : value;
+    } catch { return value; }
+  }
+
   async function add(id, pin, options = {}) {
     const imdb = imdbOf(id);
     const kind = kindOf(pin && pin.kind);
@@ -914,11 +924,11 @@ const createSourcePins = (engine = 'ara') => {
       const cur = await readFresh(imdb);
       if (cur === null) return { ok: false, reason: 'db' };
       const old = cur.find(p => p.kind === kind && p.track === pin.track) || null;
-      if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== options.expectedPin) {
+      if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== pinSnapshot(options.expectedPin)) {
         return { ok: false, reason: 'changed', current: old };
       }
       if (!options.moveToFirst) {
-        const identity = { ...pin, site: String(pin.site || '').toLowerCase(), name: String(pin.name || '').slice(0, 200) };
+        const identity = { ...pin, site: sourceId(String(pin.site || '').toLowerCase()), name: String(pin.name || '').slice(0, 200) };
         const existing = cur.find(p => p.kind === kind && sameRelease(p, identity));
         if (existing) {
           mem.set(imdb, { at: Date.now(), pins: cur });
@@ -932,7 +942,7 @@ const createSourcePins = (engine = 'ara') => {
       });
       const rec = {
         kind, track: pin.track,
-        site: String(pin.site || '').toLowerCase(),
+        site: sourceId(String(pin.site || '').toLowerCase()),
         pack: String(pin.pack || ''),
         name: String(pin.name || '').slice(0, 200),
         title: String(pin.title || '').slice(0, 80),
@@ -1000,8 +1010,8 @@ const settings = (() => {
   const KEY = 'settings';
   const TOUCH_MS = 7 * 24 * 60 * 60 * 1000;
 
-  const ASS_SLOT_CHOICES = ['subdl', 'subdl-top', 'subsource', 'wyzie', 'org', 'any'];
-  const SRT_SLOT_CHOICES = ['subdl', 'subdl-top', 'subsource', 'os', 'com', 'org', 'wyzie', 'any'];
+  const ASS_SLOT_CHOICES = ['subdl', TSUBDL, 'subsource', 'wyzie', 'org', 'any'];
+  const SRT_SLOT_CHOICES = ['subdl', TSUBDL, 'subsource', 'os', 'com', 'org', 'wyzie', 'any'];
   const ASS_SLOT_ALIASES = { subs: 'subsource', wyz: 'wyzie', wiz: 'wyzie', legacy: 'org', os_legacy: 'org', oscom: 'com', mirror: 'os', opensubtitles: 'os', '*': 'any' };
   const ASS_SLOTS_MAX = 4;
 
@@ -1028,7 +1038,7 @@ const settings = (() => {
     const bad = [];
     for (const t0 of toks.slice(0, ASS_SLOTS_MAX)) {
       const t = String(t0).toLowerCase();
-      const name = ASS_SLOT_ALIASES[t] || t;
+      const name = sourceId(ASS_SLOT_ALIASES[t] || t);
       if (choices.includes(name)) out.push(name); else bad.push(t0);
     }
     if (bad.length) return { ok: false, bad };

@@ -1,3 +1,4 @@
+const { TSUBDL, TSUBDL_LABEL } = require('../core/source-identity');
 const axios = require('axios');
 const { createHmac, randomBytes } = require('node:crypto');
 const { requestAioSubDL } = require('./subdl-aio');
@@ -105,7 +106,7 @@ function makeSub({ url, name, langCode, hi, format, route }) {
     langCode,
     hearingImpaired: !!hi,
     format,
-    _source: route === 'strem.top' ? 'subdl-top' : 'subdl',
+    _source: route === 'strem.top' ? TSUBDL : 'subdl',
     _route: route
   };
 }
@@ -350,11 +351,13 @@ async function fetchMirror({ imdbId, season, episode, isSeries, wanted, wantedSe
 async function getSubDL({ imdbId, season, episode, apiKey, languages, includePacks, keepPack, onlyTop = false }) {
   const key = String(apiKey || '').trim();
   if (!key) {
-    console.log('[SubDL] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت SubDL.');
+    const label = onlyTop ? TSUBDL_LABEL : 'SubDL';
+    console.log(`[${label}] لا يوجد مفتاح SubDL في إعدادات الإضافة، تخطيت ${label}.`);
     return [];
   }
   if (!imdbId || !/^tt\d+$/.test(imdbId)) {
-    console.log(`[SubDL] رقم IMDb غير صالح (${imdbId || 'فاضي'})، تخطيت SubDL.`);
+    const label = onlyTop ? TSUBDL_LABEL : 'SubDL';
+    console.log(`[${label}] رقم IMDb غير صالح (${imdbId || 'فاضي'})، تخطيت ${label}.`);
     return [];
   }
   const isSeries = season != null && episode != null;
@@ -371,7 +374,11 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   ].filter(([route]) => !onlyTop || route === 'strem.top');
   const settled = await Promise.allSettled(routes.map(([, fn]) => fn()));
   settled.forEach((r, i) => {
-    if (r.status === 'rejected') console.log(`[SubDL] مسار ${routes[i][0]} فشل لـ ${tag}: ${routes[i][0] === 'aio' ? safeAioErrorCode(r.reason?.code) || aioHttpStatus(r.reason?.response?.status) || 'unavailable' : errText(r.reason)}`);
+    if (r.status !== 'rejected') return;
+    const route = routes[i][0];
+    const label = route === 'strem.top' ? TSUBDL_LABEL : 'SubDL';
+    const reason = route === 'aio' ? safeAioErrorCode(r.reason?.code) || aioHttpStatus(r.reason?.response?.status) || 'unavailable' : errText(r.reason);
+    console.log(`[${label}] مسار ${route === 'strem.top' ? label : route} فشل لـ ${tag}: ${reason}`);
   });
   const unique = [];
   const seenRows = new Map();
@@ -395,5 +402,5 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
   unique.sort((a, b) => (+a.hearingImpaired - +b.hearingImpaired) || ((b.lang === 'eng') - (a.lang === 'eng')));
   return unique;
 }
-const getSubDLTop = opts => getSubDL({ ...opts, onlyTop: true });
-module.exports = { fetchOfficial, getSubDL, getSubDLTop, SUBDL_LANGS, FOREIGN_LANGS };
+const getTSubDL = opts => getSubDL({ ...opts, onlyTop: true });
+module.exports = { fetchOfficial, getSubDL, getTSubDL, SUBDL_LANGS, FOREIGN_LANGS };

@@ -1,9 +1,10 @@
+const { TSUBDL, TSUBDL_LABEL, sourceId, slotCacheKey, sourceTrackName, renameTopTrack } = require('./core/source-identity');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText, dropLineCaches } } = require('./ai/ai');
 const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
-const { getSubDL, getSubDLTop } = require('./sources/subdl');
+const { getSubDL, getTSubDL } = require('./sources/subdl');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
@@ -45,8 +46,8 @@ function nameOf(item) {
 function makePinEntry(item) {
   return {
     url: item.url,
-    _source: item._source || item._site || 'subdl',
-    _site: item._site || item._source || 'subdl',
+    _source: sourceId(item._source || item._site || 'subdl'),
+    _site: sourceId(item._site || item._source || 'subdl'),
     name: nameOf(item),
     playerSourceId: readyIdOf(item),
     uploader: sourceUploader(item) || undefined,
@@ -277,7 +278,7 @@ async function findAlternativeSource({ kind, targetId, trackNum, failedUrl, extr
     const pinned = (doc && Array.isArray(doc[kind])) ? doc[kind] : [];
     const skip = new Set([urlKey(failedUrl)]);
     pinned.forEach((p, i) => { if (i !== slot - 1 && p && p.url) skip.add(urlKey(p.url)); });
-    const siteOfItem = it => String((it && (it._site || it._source)) || '').toLowerCase();
+    const siteOfItem = it => sourceId(String((it && (it._site || it._source)) || '').toLowerCase());
     const failedPin = pinned[slot - 1];
     const failedSite = failedPin ? siteOfItem(failedPin) : '';
 
@@ -379,8 +380,8 @@ async function clearAiJobs(ids, onlyKey = null) {
 tgbot.registerAiClear(clearAiJobs);
 
 const aiPinLang = item => playerLabel(item, 'ai', 'srt', 1).sourceLang || 'eng';
-const aiSourceSite = item => item._site || item._source ||
-    (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : '');
+const aiSourceSite = item => sourceId(item._site || item._source ||
+    (/opensubtitles|stremio/i.test(String(item.url || '')) ? 'os_mirror' : ''));
 const aiPinItem = item => ({ ...item, _site: aiSourceSite(item), lang: aiPinLang(item), name: String(nameOf(item) || item.subtitleFileName || '').slice(0, 200) });
 function findUsableAiPin(pin, pool, id, config, checks) {
     return aiSlots.findUsablePin(aiSlotKey(id, pin.kind, config),
@@ -1126,7 +1127,7 @@ const LIST_READ_MS = 1500;
 const TARGET_LANGS = ['en', 'eng', 'ja', 'jpn', 'jap', 'tr', 'tur', 'fa', 'per', 'fas', 'ru', 'rus', 'ko', 'kor', 'fr', 'fre', 'fra', 'es', 'spa', 'hi', 'hin', 'pt', 'por', 'pob', 'pb', 'pt-br', 'zh', 'zho', 'chi', 'cht', 'chs', 'de', 'ger', 'it', 'ita', 'id', 'ind'];
 const SOURCE_LABELS = {
     subdl: 'subdl',
-    'subdl-top': 'subdl-top',
+    [TSUBDL]: TSUBDL_LABEL,
     subsource: 'subsource',
     os_legacy: 'opensubtitles.org',
     os_mirror: 'opensubtitles',
@@ -1134,7 +1135,7 @@ const SOURCE_LABELS = {
     oscom: 'opensubtitles.com',
     wyzie: 'wyzie'
 };
-const getSourceLabel = src => SOURCE_LABELS[src] || src || 'source';
+const getSourceLabel = src => SOURCE_LABELS[sourceId(src)] || src || 'source';
 
 function readyIdOf(sub) {
     const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -1159,15 +1160,15 @@ function araSourceIdentity(url, item) {
     try { parsed = subtitleUrl(url); } catch { return null; }
     const { hostname, pathname } = parsed;
     const under = domain => hostname === domain || hostname.endsWith('.' + domain);
-    const site = String(item?._site || item?._source ||
-        (hostname === 'subdl.strem.top' ? 'subdl-top' :
+    const site = sourceId(String(item?._site || item?._source ||
+        (hostname === 'subdl.strem.top' ? TSUBDL :
          under('subdl.com') || hostname === 'subdl-stremio.vercel.app' ? 'subdl' :
          under('subsource.net') || hostname === 'subsource.strem.top' ? 'subsource' :
          under('opensubtitles.org') ? 'os_legacy' : under('opensubtitles.com') ? 'oscom' :
-         under('wyzie.io') ? 'wyzie' : '')).trim().toLowerCase();
+         under('wyzie.io') ? 'wyzie' : '')).trim().toLowerCase());
     if (!/^[a-z0-9_.-]{1,48}$/.test(site)) return null;
     const numericId = /(?:^|\/)([0-9]+(?:-[0-9]+)?)(?=(?:\.(?:zip|srt|ass|ssa|gz))?\/?(?:download)?$)/i.exec(pathname)?.[1];
-    const supported = /^(subdl|subdl-top|subsource|os_legacy|oscom|opensubtitles|os_mirror|wyzie)$/.test(site);
+    const supported = site === TSUBDL || /^(subdl|subsource|os_legacy|oscom|opensubtitles|os_mirror|wyzie)$/.test(site);
     const id = String(item?.playerSourceId || (item && readyIdOf(item)) || (supported ? numericId : '') || '');
     const uploader = sourceUploader(item);
     return { site, ...(/^[a-z0-9_.-]{1,64}$/i.test(id) ? { sourceId: id } : {}), ...(uploader ? { uploader } : {}) };
@@ -1195,10 +1196,11 @@ function savedPlayerLabel(track, counts) {
     const stream = /\/stream-(ara|raw)\.(srt|ass)$/.exec(url.pathname);
     if (!stream) return track.player || {};
     const [, kind, fmt] = stream;
-    const site = kind === 'raw' ? (track.id.startsWith('subdl-top-') ? 'subdl-top' : track.id.split('-')[0]) : /^trans-(.+)-ara-/.exec(track.id)?.[1];
+    const trackId = sourceTrackName(track.id, TSUBDL);
+    const site = kind === 'raw' ? trackId.split('-')[0] : /^trans-(.+)-ara-/.exec(trackId)?.[1];
     if (!site) return {};
     const sub = { url: url.searchParams.get('url') };
-    const rawKey = kind === 'raw' && track.id.slice(site.length + 1).replace(/-(srt|ass)(-\d+)?$/, '');
+    const rawKey = kind === 'raw' && trackId.slice(site.length + 1).replace(/-(srt|ass)(-\d+)?$/, '');
     const label = track.player || playerLabel(sub, kind === 'ara' ? 'ar' : 'raw', fmt, url.searchParams.get('track'), site, rawKey);
     if (kind !== 'raw') return label;
     const group = site + '-' + fmt;
@@ -1211,7 +1213,7 @@ function savedPlayerLabel(track, counts) {
 function makeReadyNamer() {
     const used = new Set();
     return (sub, site, fmt, pos) => {
-        const base = site + '-' + (readyIdOf(sub) || String(pos)) + '-' + fmt;
+        const base = sourceId(site) + '-' + (readyIdOf(sub) || String(pos)) + '-' + fmt;
         let name = base;
         for (let n = 2; used.has(name); n++) name = base + '-' + n;
         used.add(name);
@@ -1219,7 +1221,7 @@ function makeReadyNamer() {
     };
 }
 const assExtRe = /\.(ass|ssa)$/i;
-const SITE_ORDER = ['subdl', 'subdl-top', 'subsource', 'opensubtitles', 'opensubtitles.org', 'opensubtitles.com', 'wyzie'];
+const SITE_ORDER = ['subdl', TSUBDL_LABEL, 'subsource', 'opensubtitles', 'opensubtitles.org', 'opensubtitles.com', 'wyzie'];
 const isAssSub = s => !!s && (
     [s.format, s.subFormat, s.SubFormat].some(f => assLegacyFormatRe.test(String(f || '').trim())) ||
     [s.subtitleFileName, s.SubFileName, s.fileName, s.title, s.name, s.url]
@@ -1380,7 +1382,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
         const araGenerations = new Map();
-        body.subtitles = await Promise.all(body.subtitles.map(async ({ player, ...track }) => {
+        body.subtitles = await Promise.all(body.subtitles.map(async entry => {
+            const { player, ...track } = renameTopTrack({ ...entry });
             if (!fromBot) {
                 delete track.rel;
                 delete track.source;
@@ -1461,7 +1464,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const aiAlways = showAiAlways();
         const legacyListHash = crypto.createHash('md5').update([addonCfg.subdlKey || '', addonCfg.subsourceKey || ''].join('|')).digest('hex').slice(0, 8);
         const listKeyHash = aiAlways ? legacyListHash + ':ai:' + crypto.createHash('sha256')
-            .update(JSON.stringify([addonCfg.oscomKey, addonCfg.wyzieKey, settings.get('ass_slots'), settings.get('srt_slots')]))
+            .update(JSON.stringify([addonCfg.oscomKey, addonCfg.wyzieKey, slotCacheKey(settings.get('ass_slots')), slotCacheKey(settings.get('srt_slots'))]))
             .digest('hex').slice(0, 16) : legacyListHash;
         const urlPrefix = baseUrl + (configParam ? '/' + configParam : '');
         const lookedUp = new Set();
@@ -1491,10 +1494,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 if (targetId !== finalTargetId && /^tt\d+:\d+:\d+$/.test(targetId) && path.includes('.ass?') && !path.includes('&ratingId=')) {
                     path += '&ratingId=' + encodeURIComponent(targetId);
                 }
-                const track = { id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player };
+                const track = renameTopTrack({ id: s.id, url: urlPrefix + path, lang: s.lang, title: s.title, player: s.player });
                 if (fromBot) {
                     if (s.rel) track.rel = s.rel;
-                    if (s.source) track.source = s.source;
+                    if (s.source) track.source = sourceId(s.source);
                 }
                 const corrected = /\/stream-ara\.(srt|ass)\?/.exec(path);
                 if (corrected && completionSlots) {
@@ -1657,10 +1660,10 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const extSubs = [];
         // Only clean English OS tracks and the selected Hebrew tracks satisfy the ordinary search.
         const needExternal = !skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS;
-        if (needExternal || pinnedEnglish('subdl') || pinnedEnglish('subdl-top') || pinnedEnglish('subsource')) {
+        if (needExternal || pinnedEnglish('subdl') || pinnedEnglish(TSUBDL) || pinnedEnglish('subsource')) {
             const safe = run => Promise.resolve().then(run).catch(() => { foreignLookupFailed = true; return []; });
             [subdlSubs, subsourceSubs] = await Promise.all([
-                !needExternal && !pinnedEnglish('subdl') && !pinnedEnglish('subdl-top') ? [] : safe(() => (!needExternal && !pinnedEnglish('subdl') ? getSubDLTop : getSubDL)({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey })),
+                !needExternal && !pinnedEnglish('subdl') && !pinnedEnglish(TSUBDL) ? [] : safe(() => (!needExternal && !pinnedEnglish('subdl') ? getTSubDL : getSubDL)({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subdlKey })),
                 !needExternal && !pinnedEnglish('subsource') ? [] : safe(() => getSubSource({ imdbId: assImdbId, season: assSeason, episode: assEpisode, apiKey: addonCfg.subsourceKey, language: 'english' }))
             ]);
         }
@@ -1705,7 +1708,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     player: playerLabel(sub, 'raw', 'ass', siteIdx, srcLabel),
                     url: baseUrl + streamRawAss + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
-                    title: readyName,
+                    title: sourceTrackName(readyName, TSUBDL_LABEL),
                     ...(fromBot ? { rel: nameOf(sub) } : {})
                 });
             }
@@ -1723,7 +1726,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     player: playerLabel(sub, 'raw', 'srt', siteIdx, srcLabel),
                     url: baseUrl + streamRawSrt + '?url=' + encodeURIComponent(sub.url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
-                    title: readyName,
+                    title: sourceTrackName(readyName, TSUBDL_LABEL),
                     ...(fromBot ? { rel: nameOf(sub) } : {})
                 });
             }
@@ -1746,13 +1749,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             for (let i = 0; i < maxAraSrt; i++) {
                 const corrName = 'trans-' + getSourceLabel(corrSrtList[i]._site || corrSrtList[i]._source) + '-ara-srt-' + (i + 1);
                 transSubs.push({
-                    id: corrName,
+                    id: sourceTrackName(corrName, TSUBDL),
                     player: playerLabel(corrSrtList[i], 'ar', 'srt', i + 1),
                     url: baseUrl + streamAraSrt + '?url=' + encodeURIComponent(corrSrtList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
                     ...(preview ? { sdhMeta: corrSrtList[i]._sdhMeta ?? corrSrtList[i].hearingImpaired === true, uploader: corrSrtList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrSrtList[i]) } : {}),
-                    rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: corrSrtList[i]._site || corrSrtList[i]._source,
+                    rel: nameOf(corrSrtList[i], preview ? 1000 : 200), source: sourceId(corrSrtList[i]._site || corrSrtList[i]._source),
                     ...(isPinnedForBot('srt', corrSrtList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.srt, corrSrtList[i]) ? { sourcePinned: true } : {})
                 });
@@ -1763,13 +1766,13 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             for (let i = 0; i < maxAraAss; i++) {
                 const corrName = 'trans-' + getSourceLabel(corrAssList[i]._site || corrAssList[i]._source) + '-ara-ass-' + (i + 1);
                 transSubs.push({
-                    id: corrName,
+                    id: sourceTrackName(corrName, TSUBDL),
                     player: playerLabel(corrAssList[i], 'ar', 'ass', i + 1),
                     url: baseUrl + streamAraAss + '?url=' + encodeURIComponent(corrAssList[i].url) + '&track=' + (i + 1) + extraParams,
                     lang: 'ara',
                     title: corrName,
                     ...(preview ? { sdhMeta: corrAssList[i]._sdhMeta ?? corrAssList[i].hearingImpaired === true, uploader: corrAssList[i].uploader } : fromBatch && req.query.complete === '1' ? { uploader: sourceUploader(corrAssList[i]) } : {}),
-                    rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: corrAssList[i]._site || corrAssList[i]._source,
+                    rel: nameOf(corrAssList[i], preview ? 1000 : 200), source: sourceId(corrAssList[i]._site || corrAssList[i]._source),
                     ...(isPinnedForBot('ass', corrAssList[i]) ? { pinned: true } : {}),
                     ...(isPrefetch && srcpins.matches(arabicSubs.preferred?.ass, corrAssList[i]) ? { sourcePinned: true } : {})
                 });
@@ -1806,7 +1809,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         }
         // Pin-only results must not fill ordinary slots or change the fallback order.
         const pinPools = { srt: pools.srt.slice(), ass: pools.ass.slice() };
-        if (pinnedEnglish('subdl') || pinnedEnglish('subdl-top') || pinnedEnglish('subsource')) {
+        if (pinnedEnglish('subdl') || pinnedEnglish(TSUBDL) || pinnedEnglish('subsource')) {
             const extra = englishAiPools(subdlSubs, subsourceSubs);
             pinPools.ass.push(...extra.ass);
             if (!needExternal) pinPools.srt.push(...extra.srt);
@@ -1858,7 +1861,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 for (const { site, lang } of new Map(wanted.map(p => [p.site + '|' + p.lang, p])).values()) {
                     if (lang === 'heb' || lang === 'hin') requests.push(getHebHindiPinSources(opts, site, lang, readOs));
                     else if (site === 'subdl') requests.push(getSubDL({ ...id, apiKey: addonCfg.subdlKey }));
-                    else if (site === 'subdl-top' && !wanted.some(p => p.site === 'subdl' && p.lang === lang)) requests.push(getSubDLTop({ ...id, apiKey: addonCfg.subdlKey }));
+                    else if (site === TSUBDL && !wanted.some(p => p.site === 'subdl' && p.lang === lang)) requests.push(getTSubDL({ ...id, apiKey: addonCfg.subdlKey }));
                     else if (site === 'subsource') requests.push(getSubSource({ ...id, apiKey: addonCfg.subsourceKey, language: 'english' }));
                     else if (site === 'os_legacy') {
                         const formats = new Set(wanted.filter(p => p.site === site && p.lang === lang).map(p => p.kind));
@@ -1925,7 +1928,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         logSiteSummary({ arabicSubs, corrSrtList, corrAssList, osClean, osHi,
-            assOnly: pools.ass.filter(s => !['subdl', 'subdl-top', 'subsource'].includes(aiSourceSite(s))), subdlSubs, subsourceSubs });
+            assOnly: pools.ass.filter(s => !['subdl', TSUBDL, 'subsource'].includes(aiSourceSite(s))), subdlSubs, subsourceSubs });
         const liveOpen = !isPrefetch && !fromBot;
         const pinGap = liveOpen && Array.isArray(arabicSubs.pinMissing) && arabicSubs.pinMissing.length > 0;
         const savesList = canReuseList && !pinGap && !(foreignLookupFailed && !hasArabic) && !aiMissing.length && (!aiAlways || transSubs.some(s => /^nuvio-ai-/.test(s.id)));

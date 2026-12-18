@@ -1,3 +1,4 @@
+const { TSUBDL, sourceId, sourceLabel } = require('../core/source-identity');
 const { markProfile } = require('./mark-profile');
 const axios = require('axios');
 const crypto = require('crypto');
@@ -39,10 +40,10 @@ const MAX_RESULT_CACHE = 100;
 const VERIFY_LEGACY = false;
 
 function slotSite(token) {
-    const t = String(token || '').trim().toLowerCase();
+    const t = sourceId(String(token || '').trim().toLowerCase());
     if (!t) return '';
     if (t === 'any' || t === '*') return 'any';
-    if (t === 'subdl' || t === 'subdl-top') return t;
+    if (t === 'subdl' || t === TSUBDL) return t;
     if (t === 'subsource' || t === 'subs') return 'subsource';
     if (t.startsWith('wyz') || t === 'wiz' || t === 'wyzie') return 'wyzie';
     if (t === 'org' || t === 'legacy' || t === 'os_legacy') return 'os_legacy';
@@ -70,7 +71,7 @@ function currentSlotsFor(key, label) {
     const p = parseAssSlots(raw, 4);
     const state = { slots: p.slots, sites: new Set(p.slots.filter(x => x !== 'any')), bad: p.bad };
     slotStates[key] = { raw, state };
-    if (p.slots.length) console.log('[ترتيب ' + label + ' 📌] ' + p.slots.join(','));
+    if (p.slots.length) console.log('[ترتيب ' + label + ' 📌] ' + p.slots.map(sourceLabel).join(','));
     if (p.bad.length) console.log('[ترتيب ' + label + ' ⚠️] أسماء غير معروفة اعتُبرت any: ' + p.bad.join(','));
     return state;
 }
@@ -144,7 +145,7 @@ function applySiteSlots(list, slots, label, signature) {
         }
     }
     const sk = Object.keys(skipped);
-    if (sk.length) console.log('[' + label + ' 🧩] خانات ' + label + ': تخطيت ترجمات مطابقة حرفياً لخانة سابقة (' + sk.map(k => k + ' ' + skipped[k]).join('، ') + ')');
+    if (sk.length) console.log('[' + label + ' 🧩] خانات ' + label + ': تخطيت ترجمات مطابقة حرفياً لخانة سابقة (' + sk.map(k => sourceLabel(k) + ' ' + skipped[k]).join('، ') + ')');
     const rest = [...pool.filter(x => !dups.has(x)), ...pool.filter(x => dups.has(x))];
     const final = [...out, ...rest];
     for (let i = 0; i < slots.length && i < final.length;) {
@@ -160,11 +161,11 @@ srcpins.onChange(() => resultCache.clear());
 function logPinResult(label, res, quietMissing = false) {
     for (const pl of res.placed) {
         const p = pl.pin;
-        console.log('[تثبيت 📌] ' + label + ' تراك ' + p.track + ' ⟵ ' + p.site + ' ' + (srcpins.packOf(pl.item && pl.item.url) || p.pack || p.name) + (pl.track !== p.track ? ' (وقع بتراك ' + pl.track + ' لقلة الترجمات)' : ''));
+        console.log('[تثبيت 📌] ' + label + ' تراك ' + p.track + ' ⟵ ' + sourceLabel(p.site) + ' ' + (srcpins.packOf(pl.item && pl.item.url) || p.pack || p.name) + (pl.track !== p.track ? ' (وقع بتراك ' + pl.track + ' لقلة الترجمات)' : ''));
     }
     if (quietMissing) return;
     for (const p of res.missing) {
-        console.log('[تثبيت ⚠️] ' + label + ' تراك ' + p.track + ': المثبّت (' + p.site + ' ' + (p.pack || p.name) + ') غير موجود بهالحلقة ⟵ ترتيب الخانات العادي');
+        console.log('[تثبيت ⚠️] ' + label + ' تراك ' + p.track + ': المثبّت (' + sourceLabel(p.site) + ' ' + (p.pack || p.name) + ') غير موجود بهالحلقة ⟵ ترتيب الخانات العادي');
     }
 }
 const MAX_RAW_CACHE = 150;
@@ -742,8 +743,8 @@ function lightweightPreFilter(list, siteKey, pins = []) {
             ...raw,
             hearingImpaired: isHi,
             _isSdh: isHi,
-            _source: raw._source || siteKey,
-            _site: siteKey === 'subdl' && raw._source === 'subdl-top' ? 'subdl-top' : siteKey
+            _source: sourceId(raw._source || siteKey),
+            _site: siteKey === 'subdl' && sourceId(raw._source) === TSUBDL ? TSUBDL : siteKey
         };
         const isAss = item.format === 'ass' || assFormatRe.test(item.subFormat || '') || assFileRe.test(item.fileName || item.title || urlStr);
         if (isAss) {
@@ -785,13 +786,13 @@ function preferVerifiedOfficialCopies(verifiedZipItems, ordinaryFormats) {
         official.get(item.format).add(item._sig);
     }
     if (!official.size) return verifiedZipItems;
-    return verifiedZipItems.filter(item => !(item?._site === 'subdl-top' && item._verified === true &&
+    return verifiedZipItems.filter(item => !(item?._site === TSUBDL && item._verified === true &&
         !item._bad && official.get(item.format)?.has(item._sig)));
 }
 
 function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false, preview = false }) {
-    const subdlTopSrtList = subdlPre.srtList.filter(x => x._site === 'subdl-top');
-    const subdlOfficialSrtList = subdlPre.srtList.filter(x => x._site !== 'subdl-top');
+    const tsubdlSrtList = subdlPre.srtList.filter(x => x._site === TSUBDL);
+    const subdlOfficialSrtList = subdlPre.srtList.filter(x => x._site !== TSUBDL);
     const verifiedUrls = new Set();
     for (const v of verifiedZipItems) {
         if (v && v.url) verifiedUrls.add(cleanPath(v.url));
@@ -841,7 +842,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         const unverifiedOut = [];
         const seenUrls = new Set();
         const siteVerifiedAss = sortByConsistentTemplate(
-            verifiedZipItems.filter(v => v && (v._site === siteKey || siteKey === 'subdl' && v._site === 'subdl-top') && v.format === 'ass' && !v._bad)
+            verifiedZipItems.filter(v => v && (v._site === siteKey || siteKey === 'subdl' && v._site === TSUBDL) && v.format === 'ass' && !v._bad)
         );
 
         const preferredCopies = preferMeasuredMarks(siteVerifiedAss, item => item._sig &&
@@ -876,7 +877,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
 
     const bestBySig = new Map();
     const srtGroupKey = item => srtSlots.length ? item._site + '|' + item._sig : item._sig;
-    for (const siteKey of ['subdl', 'subdl-top', 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
+    for (const siteKey of ['subdl', TSUBDL, 'subsource', 'opensubtitles', 'os_legacy', 'oscom']) {
         const arr = sortByConsistentTemplate(
             verifiedZipItems.filter(v => v && v._site === siteKey && v.format === 'srt' && !v._bad)
         );
@@ -906,8 +907,8 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
             const v = (v0._sig && bestBySig.get(srtGroupKey(v0))) || v0;
             // A preferred copy from the other SubDL lane belongs to its own
             // allowance, not both. Keep the existing signature winner.
-            if (v._site !== siteKey && ['subdl', 'subdl-top'].includes(siteKey) &&
-                ['subdl', 'subdl-top'].includes(v._site)) {
+            if (v._site !== siteKey && ['subdl', TSUBDL].includes(siteKey) &&
+                ['subdl', TSUBDL].includes(v._site)) {
                 continue;
             }
             const uKey = cleanPath(v.url);
@@ -971,14 +972,14 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     }
 
     const subdlSrt = collectSiteSrt('subdl', subdlOfficialSrtList);
-    const subdlTopSrt = collectSiteSrt('subdl-top', subdlTopSrtList);
+    const tsubdlSrt = collectSiteSrt(TSUBDL, tsubdlSrtList);
     const subsourceSrt = collectSiteSrt('subsource', subsourcePre.srtList);
     const osSrt = collectSiteSrt('opensubtitles', osPre.srtList);
     const legacySrt = collectSiteSrt('os_legacy', legacyPre.srtList);
     const oscomSrt = collectSiteSrt('oscom', oscomPre.srtList);
     const wyzieSrt = collectSiteSrt('wyzie', wyziePre.srtList || []);
     const readyCap = l => l.slice(0, READY_SRT_PER_SITE);
-    let readySrt = [...readyCap(subdlSrt), ...readyCap(subdlTopSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
+    let readySrt = [...readyCap(subdlSrt), ...readyCap(tsubdlSrt), ...readyCap(subsourceSrt), ...readyCap(osSrt), ...readyCap(legacySrt), ...readyCap(oscomSrt), ...readyCap(wyzieSrt)];
     if (srtSlots.length) {
         const rank = site => {
             const index = srtSlots.indexOf(site);
@@ -1028,7 +1029,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         }
     };
     const isStremLink = c => String(c.url || '').includes('strem.top');
-    pickInto([...subdlSrt.filter(c => !isStremLink(c)), ...subsourceSrt, ...subdlSrt.filter(isStremLink), ...subdlTopSrt]);
+    pickInto([...subdlSrt.filter(c => !isStremLink(c)), ...subsourceSrt, ...subdlSrt.filter(isStremLink), ...tsubdlSrt]);
     if (correctorSrt.length < poolLimit) pickInto([...osSrt, ...legacySrt, ...oscomSrt, ...wyzieSrt]);
     if (srtSlots.length || srtPins.length) {
         let picked = correctorSrt.slice();
@@ -1071,7 +1072,7 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
         counts: {
             ass: allAss.length,
             subdlSrt: subdlSrt.length,
-            subdlTopSrt: subdlTopSrt.length,
+            tsubdlSrt: tsubdlSrt.length,
             subsourceSrt: subsourceSrt.length,
             osSrt: osSrt.length,
             legacySrt: legacySrt.length,
@@ -1130,7 +1131,7 @@ function logPinDiag(missing, preLists) {
             if (found) break;
         }
         const why = !found ? 'ما كان بقائمة الجلب أصلاً' : (found._bad ? 'كان بالقائمة وفشل التحقق منه (ملف غير صالح)' : 'كان بالقائمة بس ما دخل التراكات (حدّ العدد أو الوقت)');
-        console.log('[تثبيت 🔍] ' + (p.kind === 'ass' ? 'ASS' : 'SRT') + ' تراك ' + p.track + ': المثبّت (' + p.site + ' ' + (p.pack || p.name) + ') ' + why);
+        console.log('[تثبيت 🔍] ' + (p.kind === 'ass' ? 'ASS' : 'SRT') + ' تراك ' + p.track + ': المثبّت (' + sourceLabel(p.site) + ' ' + (p.pack || p.name) + ') ' + why);
     }
 }
 
@@ -1195,29 +1196,29 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     const maxPerSite = isPrefetch ? BG_MAX_ZIPS_PER_SITE : 20;
     const zipCandidates = [];
-    const isSubdlTop = item => item._site === 'subdl-top' && item._source === 'subdl-top';
+    const isTSubDL = item => item._site === TSUBDL && item._source === TSUBDL;
     const isStremSrtLink = item => String(item.url).includes('strem.top');
-    const isTopSrtVerifiable = item => isSubdlTop(item) &&
+    const isTopSrtVerifiable = item => isTSubDL(item) &&
         /^https:\/\/subdl\.strem\.top\//i.test(String(item.url));
     // Independent candidate caps; all sources still share the existing workers and deadlines.
     const subdlZips = [
-        ...subdlPre.assList.filter(item => !isSubdlTop(item)),
-        ...subdlPre.srtList.filter(item => !isSubdlTop(item) && !isStremSrtLink(item))
+        ...subdlPre.assList.filter(item => !isTSubDL(item)),
+        ...subdlPre.srtList.filter(item => !isTSubDL(item) && !isStremSrtLink(item))
     ].slice(0, maxPerSite);
-    const subdlTopZips = [
-        ...subdlPre.assList.filter(isSubdlTop),
-        ...subdlPre.srtList.filter(item => isSubdlTop(item) &&
+    const tsubdlZips = [
+        ...subdlPre.assList.filter(isTSubDL),
+        ...subdlPre.srtList.filter(item => isTSubDL(item) &&
             (!isStremSrtLink(item) || isTopSrtVerifiable(item)))
     ].slice(0, maxPerSite);
     const subsourceZips = [...subsourcePre.assList, ...subsourcePre.srtList].slice(0, maxPerSite);
     const osZips = [...osPre.assList, ...osPre.srtList].slice(0, maxPerSite);
     const legacyZips = VERIFY_LEGACY ? [...legacyPre.assList, ...legacyPre.srtList].slice(0, maxPerSite) : [];
     const oscomZips = oscomIsBackup ? [...oscomPre.assList.slice(0, OSCOM_VERIFY_EACH), ...oscomPre.srtList.slice(0, OSCOM_VERIFY_EACH)] : [];
-    const maxZips = Math.max(subdlZips.length, subdlTopZips.length, subsourceZips.length, osZips.length, legacyZips.length, oscomZips.length);
+    const maxZips = Math.max(subdlZips.length, tsubdlZips.length, subsourceZips.length, osZips.length, legacyZips.length, oscomZips.length);
 
     for (let i = 0; i < maxZips; i++) {
         if (subdlZips[i]) zipCandidates.push(subdlZips[i]);
-        if (subdlTopZips[i]) zipCandidates.push(subdlTopZips[i]);
+        if (tsubdlZips[i]) zipCandidates.push(tsubdlZips[i]);
         if (subsourceZips[i]) zipCandidates.push(subsourceZips[i]);
         if (osZips[i]) zipCandidates.push(osZips[i]);
         if (legacyZips[i]) zipCandidates.push(legacyZips[i]);
@@ -1256,10 +1257,10 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     if (!preview && !noCache) try {
         const kept = {};
-        for (const x of [...value.ass, ...value.srt]) if (x && x._site) kept[x._site] = (kept[x._site] || 0) + 1;
+        for (const x of [...value.ass, ...value.srt]) if (x && x._site) kept[sourceId(x._site)] = (kept[sourceId(x._site)] || 0) + 1;
         require('../telegram/tgnotify').notify.sourcesEvent({
             imdbId, type, season, episode, isPrefetch, kept, abs: absUsedEp,
-            fetched: { os_legacy: osLegacyList.length, opensubtitles: osMirrorList.length, subdl: subdlRawList.filter(x => x._source !== 'subdl-top').length, 'subdl-top': subdlRawList.filter(x => x._source === 'subdl-top').length, subsource: subsourceRawList.length, oscom: oscomRawList.length, wyzie: wyzieRawList.length }
+            fetched: { os_legacy: osLegacyList.length, opensubtitles: osMirrorList.length, subdl: subdlRawList.filter(x => sourceId(x._source) !== TSUBDL).length, [TSUBDL]: subdlRawList.filter(x => sourceId(x._source) === TSUBDL).length, subsource: subsourceRawList.length, oscom: oscomRawList.length, wyzie: wyzieRawList.length }
         });
     } catch (_) {}
 

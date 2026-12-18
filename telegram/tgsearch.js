@@ -1,4 +1,5 @@
 'use strict';
+const { TSUBDL, sourceId } = require('../core/source-identity');
 const axios = require('axios');
 const crypto = require('crypto');
 const settings = require('../core/core').settings;
@@ -1527,7 +1528,7 @@ async function evaluateBestTracks(session, progress) {
     );
   async function currentText(track) {
     const hint = track.epInfo || config.epInfo || session.requested;
-    if (type === 'series' && hint && ['subdl', 'subdl-top', 'subsource'].includes(track.source)) {
+    if (type === 'series' && hint && ['subdl', TSUBDL, 'subsource'].includes(sourceId(track.source))) {
       const names = await archiveNames(track.url, downloadEnd);
       const actual = require('../sources/araFetch').resolveEpInfoForUrl(track.url, hint);
       const season = Number(actual.season),
@@ -1696,7 +1697,7 @@ async function evaluateBestTracks(session, progress) {
         const prepEnd = Math.min(deadline - 3000, Date.now() + 34000);
         const catalogs = await Promise.all(
           shortlist.map(async (r) => {
-            if (!['subdl', 'subdl-top', 'subsource'].includes(r.track.source)) return new Map();
+            if (!['subdl', TSUBDL, 'subsource'].includes(sourceId(r.track.source))) return new Map();
             const names = await archiveNames(r.track.url, prepEnd);
             const catalog = episodeCatalog(names || [], r.track, catalogContext);
             await addLinkedSeason(catalog, r.track, prepEnd);
@@ -1860,7 +1861,7 @@ async function evaluateBestTracks(session, progress) {
 const { packOf } = require('../core/core').sourcePins;
 function bestSourceKey(track) {
   const url = new URL(track.url);
-  return track.source + '|' + (packOf(url.href) || url.origin + url.pathname);
+  return sourceId(track.source) + '|' + (packOf(url.href) || url.origin + url.pathname);
 }
 
 function coverageAccount(value) {
@@ -1887,7 +1888,7 @@ function coverageFileMatches(path, ext, season, scoped) {
 }
 
 async function scanBestSeasons(session, result, active) {
-  const track = result.track, site = track.source, ext = track.ext;
+  const track = result.track, site = sourceId(track.source), ext = track.ext;
   const meta = await getMeta(session.imdb);
   if (!meta?.all.size) throw new Error('missing seasons');
   const keys = session.coverageKeys;
@@ -1899,9 +1900,9 @@ async function scanBestSeasons(session, result, active) {
     const k = season + ':' + episode;
     if (!pages.has(k)) pages.set(k, (async () => {
       switch (site) {
-        case 'subdl-top':
+        case TSUBDL:
           if (!keys.subdlKey) throw new Error('missing key');
-          return require('../sources/subdl').getSubDLTop({ ...args, apiKey: keys.subdlKey, languages: ['AR'] });
+          return require('../sources/subdl').getTSubDL({ ...args, apiKey: keys.subdlKey, languages: ['AR'] });
         case 'subdl':
           if (!keys.subdlKey) throw new Error('missing key');
           return require('../sources/subdl').fetchOfficial({ ...args, key: keys.subdlKey, wanted: ['AR'], includePacks: true });

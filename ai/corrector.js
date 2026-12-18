@@ -1,3 +1,4 @@
+const { TSUBDL, sourceId } = require('../core/source-identity');
 const {
   axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
   normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
@@ -1631,7 +1632,7 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
   return { content: optimized.content, ...(optimized.readingTiming ? { readingTiming: optimized.readingTiming } : {}), missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
 const voiceSourceSite = value => {
-  const site = String(value || '').trim().toLowerCase();
+  const site = sourceId(String(value || '').trim().toLowerCase());
   return ({ 'opensubtitles.org': 'os_legacy', org: 'os_legacy', 'opensubtitles.com': 'oscom', com: 'oscom',
     os: 'opensubtitles', os_mirror: 'opensubtitles', subs: 'subsource' })[site] || site;
 };
@@ -1645,12 +1646,12 @@ function voiceSourceUrl(source, item) {
   const itemSite = voiceSourceSite(item.site);
   // Earlier saved TOP rows used the mixed SubDL identity. Match that legacy
   // identity only on the actual TOP host, with the existing ID/uploader checks.
-  const legacyTop = host === 'subdl.strem.top' && ['subdl', 'subdl-top'].includes(site) &&
-    ['subdl', 'subdl-top'].includes(itemSite);
+  const legacyTop = host === 'subdl.strem.top' && ['subdl', TSUBDL].includes(site) &&
+    ['subdl', TSUBDL].includes(itemSite);
   if (site !== itemSite && !legacyTop) return null;
   const official = (site === 'subdl' && under('subdl.com')) || (site === 'subsource' && under('subsource.net'));
   const providerMatches = official ||
-    (site === 'subdl-top' && host === 'subdl.strem.top') ||
+    (site === TSUBDL && host === 'subdl.strem.top') ||
     (site === 'subdl' && ['subdl.strem.top', 'subdl-stremio.vercel.app'].includes(host)) ||
     (site === 'subsource' && host === 'subsource.strem.top') ||
     (site === 'os_legacy' && under('opensubtitles.org')) || (site === 'oscom' && under('opensubtitles.com')) ||
