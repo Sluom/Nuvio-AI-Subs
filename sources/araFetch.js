@@ -725,7 +725,8 @@ function lightweightPreFilter(list, siteKey, pins = []) {
     const srtList = [];
     const seenUrls = new Set();
     const seenFileIds = new Set();
-    const seenNames = new Set();
+    const seenNames = new Map();
+    const counts = new Map();
     const ordered = siteKey === 'subdl'
         ? [
             ...list.filter(x => x && x.url && !String(x.url).includes('strem.top')),
@@ -757,11 +758,15 @@ function lightweightPreFilter(list, siteKey, pins = []) {
         }
         seenUrls.add(cleanU);
         const nameKey = normalizeNameSig(item.fileName || item.title || '');
-        if (nameKey && nameKey.length > 6 && seenNames.has(nameKey) && srtList.length >= MAX_SRT_PER_SITE
+        if (!seenNames.has(item._site)) seenNames.set(item._site, new Set());
+        const names = seenNames.get(item._site);
+        const count = counts.get(item._site) || 0;
+        if (nameKey && nameKey.length > 6 && names.has(nameKey) && count >= MAX_SRT_PER_SITE
             && !pins.some(pin => pin.kind === 'srt' && srcpins.matches(pin, item))) {
             continue;
         }
-        if (nameKey) seenNames.add(nameKey);
+        if (nameKey) names.add(nameKey);
+        counts.set(item._site, count + 1);
         const uniqueSig = item._sig || item._osFileId || cleanU;
         srtList.push({ ...item, format: 'srt', _sig: uniqueSig });
     }
@@ -771,9 +776,20 @@ function lightweightPreFilter(list, siteKey, pins = []) {
     };
 }
 
-function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false }) {
-    // Keep the existing combined pre-filter and verification queue. Only the
-    // catalog lanes are independent, so the network and ZIP policies stay unchanged.
+// Ordinary competition only. Use the existing verified content signature.
+function preferVerifiedOfficialCopies(verifiedZipItems, ordinaryFormats) {
+    const official = new Map();
+    for (const item of verifiedZipItems) {
+        if (item?._site !== 'subdl' || item._verified !== true || item._bad || !item._sig || !ordinaryFormats.has(item.format)) continue;
+        if (!official.has(item.format)) official.set(item.format, new Set());
+        official.get(item.format).add(item._sig);
+    }
+    if (!official.size) return verifiedZipItems;
+    return verifiedZipItems.filter(item => !(item?._site === 'subdl-top' && item._verified === true &&
+        !item._bad && official.get(item.format)?.has(item._sig)));
+}
+
+function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscomPre, wyziePre = { assList: [], srtList: [] }, verifiedZipItems, strictDedupe = false, pins = [], quietPins = false, quietMissing = false, priorityPins = false, preview = false }) {
     const subdlTopSrtList = subdlPre.srtList.filter(x => x._site === 'subdl-top');
     const subdlOfficialSrtList = subdlPre.srtList.filter(x => x._site !== 'subdl-top');
     const verifiedUrls = new Set();
@@ -786,12 +802,23 @@ function buildFinalArabicLists({ legacyPre, osPre, subdlPre, subsourcePre, oscom
     const assPins = pins.filter(p => p && p.kind === 'ass');
     const srtPins = pins.filter(p => p && p.kind === 'srt');
     const srtSlots = currentSrtSlots().slots;
+    const assSlots = currentAssSlots();
+    // Keep all verified URLs above, so a duplicate cannot re-enter as unverified.
+    // Leave configured formats and BEST preview to their existing selection rules.
+    if (!preview) {
+        const ordinaryFormats = new Set();
+        if (!srtSlots.length && !srtPins.length) ordinaryFormats.add('srt');
+        if (!assSlots.slots.length && !assPins.length) ordinaryFormats.add('ass');
+        if (ordinaryFormats.size) {
+            verifiedZipItems = preferVerifiedOfficialCopies(verifiedZipItems, ordinaryFormats);
+        }
+    }
     const srtSignature = item => {
         if (item._verified && item._sig) return 'text:' + item._sig;
         const name = normalizeNameSig(item.fileName || item.title || '');
         return name.length > 8 ? 'name:' + name : 'url:' + cleanPath(item.url);
     };
-    const assSlotSites = new Set([...currentAssSlots().sites, ...assPins.map(p => p.site).filter(Boolean)]);
+    const assSlotSites = new Set([...assSlots.sites, ...assPins.map(p => p.site).filter(Boolean)]);
     const globalSeenSrtSigs = new Set();
     const pinnedCandidates = (kind, requests) => {
         if (!priorityPins || !requests.length) return [];
@@ -1219,7 +1246,8 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         strictDedupe: isPrefetch,
         pins: seriesPins,
         priorityPins,
-        quietMissing: retryPending
+        quietMissing: retryPending,
+        preview
     });
     if (timedOut) value.partial = true;
     if (value.pinMissing && value.pinMissing.length) {
