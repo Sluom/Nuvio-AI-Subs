@@ -1,5 +1,5 @@
-const pinPack = require('./sources/pin-pack');
 const pinContinuity = require('./sources/pin-continuity');
+const { pinPack } = pinContinuity;
 const { TSUBDL, TSUBDL_LABEL, sourceId, slotCacheKey, sourceTrackName, renameTopTrack } = require('./core/source-identity');
 const express = require('express');
 const cors = require('cors');

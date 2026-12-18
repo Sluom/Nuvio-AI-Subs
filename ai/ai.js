@@ -1,7 +1,52 @@
 'use strict';
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
-const { createKeyPool } = require('./gemini-work');
+function createKeyPool(keys, { acquireKey, deadKeys, keyCooldowns }) {
+  const leased = new Set(), waiters = new Set();
+  return async function lease(signal, maxWaitMs = Infinity) {
+    const deadline = Date.now() + maxWaitMs;
+    while (!signal?.aborted) {
+      let next = deadline, live = false;
+      const ready = [], now = Date.now();
+      for (const key of keys) {
+        if (deadKeys.has(key)) continue;
+        live = true;
+        if (leased.has(key)) continue;
+        const until = keyCooldowns.get(key) || 0;
+        if (until <= now) ready.push(key);
+        else next = Math.min(next, until);
+      }
+      if (!live || now > deadline) return null;
+      if (ready.length) {
+        const key = await acquireKey(ready, 0);
+        if (signal?.aborted || Date.now() > deadline) return null;
+        if (!key || leased.has(key) || deadKeys.has(key) || (keyCooldowns.get(key) || 0) > Date.now()) continue;
+        leased.add(key);
+        let held = true;
+        return { key, release() {
+          if (!held) return;
+          held = false;
+          leased.delete(key);
+          for (const wake of waiters) wake();
+        }};
+      }
+      if (now >= deadline) return null;
+      await new Promise(resolve => {
+        let timer;
+        const wake = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', wake);
+          waiters.delete(wake);
+          resolve();
+        };
+        waiters.add(wake);
+        signal?.addEventListener('abort', wake, { once: true });
+        if (Number.isFinite(next)) timer = setTimeout(wake, Math.max(1, next - now));
+      });
+    }
+    return null;
+  };
+}
 const { runNameGuard, prepareNameGuard } = require('./ai-name-guard');
 const { openGuardProgress, sourceFingerprint } = require('./ai-name-guard').progress;
 const { validateArabicTranslation, isSourceCredit, decodeSubtitleEntities } = require('./translation-engine').quality;
@@ -894,7 +939,7 @@ function unpackSubtitle(buffer, epInfo) {
       }
     }
     if (epInfo?.pinPack && (zipEpisodeOf(entry.entryName) !== Number(epInfo.episode) ||
-        !require('../sources/pin-pack').episodeAgrees(entry.entryName, epInfo) ||
+        !require('../sources/pin-continuity').pinPack.episodeAgrees(entry.entryName, epInfo) ||
         (epInfo.strictPinSeason && require('../sources/pin-continuity').scope(entry.entryName)?.season !== Number(epInfo.season)))) {
       throw new Error('Pinned archive: episode not confirmed');
     }

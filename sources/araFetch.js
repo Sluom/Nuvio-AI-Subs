@@ -1,5 +1,5 @@
-const pinPack = require('./pin-pack');
 const continuity = require('./pin-continuity');
+const { pinPack } = continuity;
 const matchesReceipt = (pin, item) => pinPack.matchesRescue(pin, item, srcpins) || continuity.matchesReceipt(pin, item, srcpins);
 const { TSUBDL, sourceId, sourceLabel } = require('../core/source-identity');
 const { markProfile } = require('./mark-profile');

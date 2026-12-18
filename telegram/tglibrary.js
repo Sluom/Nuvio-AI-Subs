@@ -892,7 +892,7 @@ const external = (() => {
   const iconv = require('iconv-lite');
   const { applyPins, applyNameExclusions, bookKey, makeBook, buildNameBook, mergeSeriesNames, markSplitNames, restoreWholeVoice, isolateNamePrefixes, restoreNestedVoice } = require('../ai/name-book');
   const corrector = require('../ai/corrector');
-  const readingTiming = require('../ai/reading-timing');
+  const { readingTiming } = corrector;
   const { shared } = require('../ai/ai');
   const settings = require('../core/core').settings;
   const LIMIT = 2 * 1024 * 1024;
