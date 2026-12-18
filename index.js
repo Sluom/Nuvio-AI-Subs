@@ -861,27 +861,30 @@ function mkOsSub(url, name, isAss, isHi, site = 'opensubtitles') {
     };
 }
 
-const osOrg = require('./sources/osorg');
+const LEGACY_AGENTS = ['TemporaryUserAgent', 'VLSub 0.10.3'];
+const LEGACY_AGENT_GAP_MS = 1000;
 const assLegacyFormatRe = /^(ass|ssa)$/i;
 const assLegacyFileRe = /\.(ass|ssa)/i;
 
 async function fetchLegacyData(url, formats) {
-    const results = [];
-    let combinedData;
-    try {
-        const res = await osOrg.search(url);
-        if (res?.status === 404) {
-            results._allowComplement = true;
-            return results;
+    const combinedData = [];
+    for (let i = 0; i < LEGACY_AGENTS.length; i++) {
+        if (i > 0) await sleep(LEGACY_AGENT_GAP_MS);
+        const ua = LEGACY_AGENTS[i];
+        try {
+            const response = await fetch(url, {
+                headers: { 'User-Agent': ua, 'X-User-Agent': ua, 'Accept': 'application/json' }
+            });
+            if (response && response.ok) {
+                const data = await response.json();
+                if (Array.isArray(data)) combinedData.push(...data);
+            }
+        } catch (e) {
+            console.log('[Legacy] خطأ (' + ua + '):', e.message);
         }
-        if (!res || res.status < 200 || res.status >= 300) return results;
-        combinedData = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-    } catch (e) {
-        console.log('[Legacy] خطأ:', e.code || e.name);
-        return results;
     }
-    if (!Array.isArray(combinedData)) return results;
-    results._allowComplement = true;
+    if (combinedData.length === 0) return [];
+    const results = [];
     const seenLinks = new Set();
     combinedData.forEach(entry => {
         if (!entry || !entry.SubDownloadLink) return;
@@ -907,7 +910,7 @@ async function fetchLegacyApiEnglish(imdbId, season, episode, formats = new Set(
         : 'https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-eng';
     let results = await fetchLegacyData(primaryUrl, formats);
     const missing = new Set([...formats].filter(ext => !results.some(r => r.format === ext)));
-    if (hasSE && results._allowComplement && missing.size) {
+    if (hasSE && missing.size) {
         const fallbackResults = await fetchLegacyData('https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-eng', missing);
         const filteredFallback = fallbackResults.filter(r => matchEpisode(r.fileName, episode));
         results = [...results, ...filteredFallback];
@@ -1406,7 +1409,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
     } catch { return res.sendStatus(503); }
 });
 
-app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], (req, res) => osOrg.withRequest(async () => {
+app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', '*');
     res.setHeader('Content-Type', 'application/json');
@@ -2108,7 +2111,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], (r
         console.error('[Subtitles Error] ' + targetId + ' - ' + err.message);
         return respond({ subtitles: [] });
     }
-}));
+});
 
 // When the badge shows. Default: 2 minutes, at minute 1 and at the middle of the file.
 // TV player: 4 minutes, at minute 1, at the middle and at 80% of the file.

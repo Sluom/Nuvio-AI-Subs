@@ -22,7 +22,7 @@ module.exports = { isHearingImpairedMeta, detectSdhInLines, forgetResults, fetch
 
 const cleanPath = p => String(p || '').split('?')[0];
 
-const osOrg = require('./osorg');
+const LEGACY_AGENTS = ['TemporaryUserAgent', 'VLSub 0.10.3'];
 
 const SOURCE_TIMEOUTS = { os_legacy: 4500, os_mirror: 3200, subdl: 3800, subsource: 3800, oscom: 3500, wyzie: 3500 };
 const FAST_VERIFY_WINDOW_MS = 2800;
@@ -415,33 +415,55 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false, 
         : 'https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-ara';
     const reqTimeout = isPrefetch ? 5500 : 2500;
 
-    async function fetchLegacyData(url, phase = '') {
-        const response = await osOrg.search(url, { timeout: reqTimeout });
-        if (!response || response.status < 200 || response.status >= 300) {
-            if (coverage) throw new Error('provider lookup unavailable');
-            console.log('[جلب عربي - opensubtitles.org' + phase + '] HTTP ' + (response ? response.status : 'بدون رد'));
-            const failed = [];
-            failed._allowComplement = response?.status === 404;
-            return failed;
-        }
-        let json = response.data;
-        if (typeof json === 'string') {
-            try { json = JSON.parse(json); } catch { json = null; }
-        }
-        if (!Array.isArray(json)) {
-            if (coverage) throw new Error('invalid provider response');
+    async function requestWithAgent(url, ua, phase = '', xOnly = false) {
+        const label = xOnly ? ua + ' - X فقط' : ua;
+        try {
+            const response = await axios.get(url, {
+                headers: xOnly ? { 'User-Agent': 'node', 'X-User-Agent': ua, 'Accept': 'application/json' } : { 'User-Agent': ua, 'X-User-Agent': ua, 'Accept': 'application/json' },
+                timeout: reqTimeout,
+                validateStatus: () => true
+            });
+            if (!response || response.status < 200 || response.status >= 300) {
+                if (coverage) throw new Error('provider lookup unavailable');
+                console.log('[جلب عربي - opensubtitles.org (' + label + ')' + phase + '] HTTP ' + (response ? response.status : 'بدون رد'));
+                const failed = [];
+                if (response && (response.status === 401 || response.status === 403)) failed._blocked = true;
+                return failed;
+            }
+            let json = response.data;
+            if (typeof json === 'string') {
+                try { json = JSON.parse(json); } catch { json = []; }
+            }
+            if (coverage && !Array.isArray(json)) throw new Error('invalid provider response');
+            const arr = Array.isArray(json) ? json : [];
+            return arr;
+        } catch (err) {
+            if (coverage) throw err;
+            console.log('[جلب عربي - opensubtitles.org (' + label + ')' + phase + '] خطأ طلب: ' + err.message);
             return [];
         }
-        const seenIds = new Set();
+    }
+
+    async function fetchLegacyData(url, phase = '', startIdx = 0) {
+        let usedIdx = startIdx;
+        let firstResults = await requestWithAgent(url, LEGACY_AGENTS[startIdx], phase);
+        if (firstResults._blocked) {
+            const otherIdx = startIdx === 0 ? 1 : 0;
+            const second = await requestWithAgent(url, LEGACY_AGENTS[otherIdx], phase + ' - وكيل ثاني');
+            firstResults = second;
+            if (!second._blocked) usedIdx = otherIdx;
+        }
         const combined = [];
-        for (const item of json) {
+        const seenIds = new Set();
+        for (const item of firstResults) {
             if (!item || !item.SubDownloadLink) continue;
             const key = String(item.IDSubtitleFile || item.SubDownloadLink);
             if (seenIds.has(key)) continue;
             seenIds.add(key);
             combined.push(item);
         }
-        combined._allowComplement = true;
+        if (firstResults._blocked) combined._blocked = true;
+        combined._idx = usedIdx;
         return combined;
     }
 
@@ -455,12 +477,9 @@ async function fetchOsLegacyArabic(imdbId, season, episode, isPrefetch = false, 
 
     try {
         let data = await fetchLegacyData(primaryUrl);
-        if (!coverage && hasSE && data._allowComplement && !data.some(r => legacyFormat(r) === 'ass')) {
+        if (!coverage && hasSE && !data._blocked && !data.some(r => legacyFormat(r) === 'ass')) {
             const fallbackUrl = 'https://rest.opensubtitles.org/search/imdbid-' + numericId + '/sublanguageid-ara';
-            const fallbackData = await fetchLegacyData(fallbackUrl, ' - بحث ثاني').catch(err => {
-                console.log('[جلب عربي - opensubtitles.org - بحث ثاني] ' + (err.code || err.name));
-                return [];
-            });
+            const fallbackData = await fetchLegacyData(fallbackUrl, ' - بحث ثاني', data._idx || 0);
             const epNum = parseInt(episode, 10);
             const epRe = new RegExp('(?:e|ep|episode)[._ -]*0*' + epNum + '(?:[^0-9]|$)', 'i');
             data = [...data, ...fallbackData.filter(r => legacyFormat(r) === 'ass' && epRe.test(r.SubFileName || ''))];
@@ -1426,11 +1445,7 @@ async function retryForPins(args, first, key, t0) {
     return best;
 }
 
-function getArabicSubsForCorrection(args) {
-    return osOrg.withRequest(() => runArabicSubsForCorrection(args));
-}
-
-async function runArabicSubsForCorrection(args) {
+async function getArabicSubsForCorrection(args) {
     const t0 = Date.now();
     const key = resultKeyOf(args);
     const canRetry = !args.preview && !!args.isPrefetch && !(pinRetryDone.get(key) && Date.now() - pinRetryDone.get(key) < PIN_RETRY_COOLDOWN_MS);
