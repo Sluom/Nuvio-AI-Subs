@@ -755,11 +755,22 @@ function lookupSubtitleHost(host, options, callback) {
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
+const SUBDL_DIRECT_UA = 'SubSense/2.0';
+// Only unsigned archives on the official CDN use the SubSense direct method.
+function isDirectSubdlArchive(url) {
+  return url.origin === 'https://dl.subdl.com' &&
+    /^\/subtitle\/\d+-\d+\.zip$/i.test(url.pathname) &&
+    [...url.searchParams.keys()].every(key => key === 'api_key');
+}
+
 async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, subdlKey = '') {
   let url = subtitleUrl(rawUrl, undefined, external);
+  const directSubdl = !external && isDirectSubdlArchive(url);
   // Only a direct official SubDL download may use the caller's key. Never put it in a URL.
   const sdKey = ''; // Temporary SubDL anonymous-download test.
-  let requestHeaders = { ...headers, 'Accept-Encoding': 'identity' };
+  let requestHeaders = directSubdl
+    ? { 'User-Agent': SUBDL_DIRECT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' }
+    : { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
     const started = Date.now();
     let response;
@@ -779,7 +790,7 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
         timeout, responseType: 'arraybuffer', decompress: false,
         proxy: false, maxRedirects: 0, maxContentLength: maxBytes,
         httpAgent: subtitleHttpAgent, httpsAgent: subtitleHttpsAgent,
-        validateStatus: status => status === 200 || [301, 302, 303, 307, 308].includes(status)
+        validateStatus: status => status === 200 || (!directSubdl && [301, 302, 303, 307, 308].includes(status))
       });
     } catch (e) {
       obs.http(url.href, null, e, { hop, started, ms: Date.now() - started, attempt: obs.current()?.attempt ?? null });
@@ -920,7 +931,10 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
-  const agents = isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
+  const directSubdl = isSubdl && isDirectSubdlArchive(new URL(decodedUrl));
+  // Do not rotate user agents or reattempt a refused anonymous archive request.
+  const agents = directSubdl ? [SUBDL_DIRECT_UA]
+    : isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
   const download = async () => {
     let res = null;
     let lastErr = null;
