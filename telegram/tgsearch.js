@@ -1859,12 +1859,14 @@ async function evaluateBestTracks(session, progress) {
 }
 
 const { packOf } = require('../core/core').sourcePins;
+const pinContinuity = require('../sources/pin-continuity');
 function bestSourceKey(track) {
   const url = new URL(track.url);
   return sourceId(track.source) + '|' + (packOf(url.href) || url.origin + url.pathname);
 }
 
-function coverageAccount(value) {
+// Legacy request eligibility only. It must not add downloads or uploader-detail requests.
+function coverageRequestAccount(value) {
   const id = value?.uploader_id ?? value?.userId ?? value?.user_id ?? value?.id;
   if (Number(id) > 0 && /^\d+$/.test(String(id))) return 'id:' + id;
   const name = typeof value === 'string' ? value : value?.username || value?.userName || value?.nickname;
@@ -1887,13 +1889,42 @@ function coverageFileMatches(path, ext, season, scoped) {
   return /(?:^|[\\/._ -])(?:ep(?:isode)?|e)[ ._-]*0*1(?=[._ -]|$)|(?:^|[\\/])0*1\.(?:ass|ssa|srt)$/i.test(path);
 }
 
+function coverageProvider(item, site) {
+  const provider = sourceId(item._site || item._source || item.source || site);
+  return ({ 'opensubtitles.com': 'oscom', 'opensubtitles.org': 'os_legacy', os_mirror: 'opensubtitles' })[provider] || provider;
+}
+
+function coverageRow(item, site, season, fileProof) {
+  if (!item?.url || item._bad || item._epOverride || coverageProvider(item, site) !== site) return null;
+  const lang = item.lang || item.langCode || item.language;
+  if (lang && !/^(?:ar(?:a|abic)?(?:[-_][a-z]{2,4})?|العربية)$/i.test(String(lang))) return null;
+  const seasons = [item.coverageSeason, item.season].map(Number).filter(value => value > 0);
+  if (seasons.some(value => value !== season)) return null;
+  const explicit = item._pinScope;
+  if (explicit && (Number(explicit.season) !== season || (explicit.from != null &&
+      !(Number(explicit.from) <= 1 && Number(explicit.to) >= 1)))) return null;
+  const declaredEpisode = Number(item.episode);
+  if (!explicit && declaredEpisode > 0 && declaredEpisode !== 1) return null;
+  const row = { ...item, _site: site };
+  if (!pinContinuity.strictEpisode(row, { season, episode: 1 })) return null;
+  if (!explicit && !pinContinuity.scope(row.fileName || row.name || row.subtitleFileName || row.title)) {
+    if (!fileProof && !(seasons.includes(season) && declaredEpisode === 1)) return null;
+    row._pinScope = { season, from: 1, to: 1 };
+  }
+  return row;
+}
+
+// BEST has the selected URL as its identity anchor even for older short numeric IDs.
+const coveragePack = url => packOf(url) || (/\/(\d+)\.(?:zip|srt|ass|ssa)(?:[?#]|$)/i.exec(url || '')?.[1] ?? '');
+const coveragePinStore = { packOf: coveragePack, tokenOf: () => 'best-coverage' };
+
 async function scanBestSeasons(session, result, active) {
   const track = result.track, site = sourceId(track.source), ext = track.ext;
   const meta = await getMeta(session.imdb);
   if (!meta?.all.size) throw new Error('missing seasons');
   const keys = session.coverageKeys;
   const src = require('../sources/araFetch');
-  const pages = new Map(), archives = new Map(), accounts = new Map();
+  const pages = new Map(), archives = new Map(), accounts = new Map(), accountDetails = new Map();
   let detailsAvailable = true;
   function catalog(season, episode) {
     const args = { imdbId: session.imdb, season, episode, isSeries: true, coverage: true };
@@ -1928,19 +1959,31 @@ async function scanBestSeasons(session, result, active) {
   const start = session.requested;
   const original = await catalog(start.season, start.episode).catch(() => []);
   const identity = original.find(same);
-  async function uploader(item) {
-    const known = coverageAccount(item?.uploader);
+  async function requestUploader(item) {
+    const known = coverageRequestAccount(item?.uploader);
     if (known || site !== 'subsource' || !item) return known;
     const id = packOf(item.url);
     if (!detailsAvailable) return '';
     if (!accounts.has(id)) accounts.set(id, require('../sources/subsource').coverageUploader(id, keys.subsourceKey)
-      .then(coverageAccount).catch(error => {
+      .then(value => {
+        accountDetails.set(id, value);
+        return coverageRequestAccount(value);
+      }).catch(error => {
         if ([401, 403, 429].includes(error.response?.status)) detailsAvailable = false;
         return '';
       }));
     return accounts.get(id);
   }
-  const owner = await uploader(identity || track);
+  const requestOwner = await requestUploader(identity || track);
+  const accountOf = item => pinContinuity.ownerOf(item) ||
+    pinContinuity.ownerOf({ uploader: accountDetails.get(packOf(item.url)) });
+  const originalOwners = new Set(original.filter(item => same(item) && coverageProvider(item, site) === site)
+    .map(accountOf).filter(Boolean));
+  const owner = originalOwners.size === 1 ? [...originalOwners][0] :
+    originalOwners.size ? '' : accountOf(track);
+  const originId = coveragePack(track.url);
+  const originPin = { site, kind: ext, pack: originId, name: track.name,
+    origin: { season: Number(start.season), episode: Number(start.episode), id: originId, owner } };
   const selectedFiles = zippedSite ? await files(track.url) : [];
   const release = coverageRelease(track.name);
   const rows = [];
@@ -1952,32 +1995,49 @@ async function scanBestSeasons(session, result, active) {
     } else {
       try {
         const list = await catalog(season, 1);
-
+        const candidates = [];
+        let uncertain = false, reportedSimilar = false;
         for (const item of list) {
           const exact = same(item);
           if (!active()) return null;
-          const account = owner && !exact ? await uploader(item) : '';
-          const author = owner && account === owner;
+          const requestAccount = requestOwner && !exact ? await requestUploader(item) : '';
+          const requestByOwner = requestOwner && requestAccount === requestOwner;
           const similar = release.length >= 6 && release === coverageRelease(item.fileName);
-          if (!exact && !author && !similar) {
-            if ((!owner || !account) && status === 'none') status = 'unknown';
-            continue;
-          }
-          let formatOK = item.format === ext;
+          const shouldInspect = exact || requestByOwner || similar;
+          let formatOK = item.format === ext, fileProof = false;
           if (zippedSite) {
-            const entries = await files(item.url);
-            if (!entries) { if (status === 'none') status = 'unknown'; continue; }
-            if (entries.length) {
-              formatOK = entries.some(p => coverageFileMatches(p, ext, season, item.coverageSeason === season));
-            } else {
-              formatOK = coverageFileMatches(item.fileName, ext, season, item.coverageSeason === season);
+            formatOK = false;
+            if (shouldInspect) {
+              const entries = await files(item.url);
+              if (entries) {
+                // Preserve BEST's archive/format verification and its existing request gate.
+                fileProof = entries.length ? entries.some(p => coverageFileMatches(p, ext, season, item.coverageSeason === season)) :
+                  coverageFileMatches(item.fileName, ext, season, item.coverageSeason === season);
+                formatOK = fileProof;
+              }
             }
-            if (!formatOK && (exact || author) && status === 'none') status = 'unknown';
           }
-          if (!formatOK) continue;
-          if (exact) { status = 'pack'; break; }
-          if (author) status = 'owner';
-          else if (status !== 'owner') status = 'similar';
+          const row = coverageRow(item, site, season, fileProof);
+          if (exact && formatOK) {
+            if (row) status = 'pack';
+            else uncertain = true;
+            // Historical request short-circuit, even when local matching rejects the row.
+            break;
+          }
+          const account = accountOf(item);
+          if (row && !exact) candidates.push({ ...row, _pinOwnerKey: account, bestFormatProven: formatOK });
+          if (row && similar && formatOK) reportedSimilar = true;
+          if (!owner || !account || (shouldInspect && !formatOK) || (owner && account === owner && !row)) uncertain = true;
+        }
+        if (status !== 'pack') {
+          // Use the exact continuity resolver, with observed metadata only: no provider callbacks.
+          const known = candidates.some(item => owner && item._pinOwnerKey === owner);
+          const resolution = owner && pinContinuity.createResolution(coveragePinStore, { season, episode: 1 });
+          const winner = resolution && await resolution.resolve(originPin, candidates);
+          if (winner?.bestFormatProven) status = 'owner';
+          else if (known || originalOwners.size > 1) status = 'unknown';
+          else if (reportedSimilar) status = 'similar';
+          else if (uncertain) status = 'unknown';
         }
       } catch { status = 'unknown'; }
     }
