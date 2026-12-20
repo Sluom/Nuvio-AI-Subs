@@ -114,6 +114,8 @@ function maskTags(text) {
   const masked = String(text).replace(TAG_RE, t => { tags.push(t); return '\uE000' + (tags.length - 1) + '\uE001'; });
   return { masked, tags };
 }
+const geminiMediumThinking = model => /^gemini(?:-|$)/i.test(model)
+  ? { thinkingConfig: { thinkingLevel: model === 'gemini-3.6-flash' ? 'MINIMAL' : 'MEDIUM' } } : {};
 async function callJson(prompt, keysArray, model, d) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const activeKey = await d.acquireKey(keysArray);
@@ -124,7 +126,7 @@ async function callJson(prompt, keysArray, model, d) {
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
           temperature: 0, responseMimeType: 'application/json',
-          ...(model === 'gemini-helium' ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } } : {})
+          ...geminiMediumThinking(model)
         },
         safetySettings: d.SAFETY_SETTINGS_OFF
       }, {
@@ -1624,7 +1626,7 @@ ${JSON.stringify(part)}`;
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
             temperature: 0, responseMimeType: 'application/json',
-            ...(model === 'gemini-helium' ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } } : {})
+            ...geminiMediumThinking(model)
           },
           safetySettings: SAFETY_SETTINGS_OFF
         }, {
@@ -1863,6 +1865,7 @@ function isolateNamePrefixes(original, corrected, book, blocked = new Set(), who
 }
 
 module.exports = {
+  geminiMediumThinking,
   isolateNamePrefixes, restoreNestedVoice, fixConfirmedVoiceParens, storedVoiceBook, regluePrefixMarks, markSplitNames, restoreWholeVoice, MAX_NAME_WORDS,
   applyPins, applyNameExclusions, keepSplitEntity, buildNameBook, applyNameBook, makeBook, bookKey, EXCLUDE_RAW, describeBook,
   updateSeriesMemory, mergeSeriesMemory, seriesInfoFromTarget, mergeSeriesNames,

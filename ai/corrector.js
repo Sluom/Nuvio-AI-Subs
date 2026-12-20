@@ -284,7 +284,7 @@ const {
   TRANSLATOR_MODE, translatorFlags, splitGluedPrefixes, wrapMaddaNames, collectNameCandidatesT,
   propagateNamesT, applyReplaceRules, buildNameBook, applyNameBook, makeBook,
   describeBook, mergeSeriesNames, applyPins, applyNameExclusions, keepSplitEntity, isolateNamePrefixes, restoreNestedVoice, regluePrefixMarks, restoreWholeVoice,
-  bookKey
+  bookKey, geminiMediumThinking
 } = require('./name-book');
 const { applySubtitleFixes, applyStoredAraFixes, fixStoredAssPunctuation, ASS_DLG_RE } = require('./subtitle-fixes');
 
@@ -1060,8 +1060,7 @@ function createCorrectionKeyPool(keys) {
 
 async function correctChunkStrict(items, keysArray, modelName, ctx = null, hook = null) {
   const cleanModel = isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
-  const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
-  if (cleanModel === 'gemini-helium') generationConfig.thinkingConfig = { thinkingLevel: 'MEDIUM' };
+  const generationConfig = { temperature: 0.1, responseMimeType: "application/json", ...geminiMediumThinking(cleanModel) };
   const ctxBlock = ctx && (ctx.before.length || ctx.after.length)
     ? `\nCONTEXT (READ-ONLY): Use these lines ONLY to understand if a sentence continues across entries.\ncontext_before: ${JSON.stringify(ctx.before)}\ncontext_after: ${JSON.stringify(ctx.after)}\n`
     : '';
