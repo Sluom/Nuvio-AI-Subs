@@ -122,7 +122,10 @@ async function callJson(prompt, keysArray, model, d) {
     try {
       const r = await d.axios.post(`${d.DEFAULT_GEMINI_API_URL}/models/${model}:generateContent`, {
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+        generationConfig: {
+          temperature: 0, responseMimeType: 'application/json',
+          ...(model === 'gemini-helium' ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } } : {})
+        },
         safetySettings: d.SAFETY_SETTINGS_OFF
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': d.GEMINI_CLIENT_HEADER },
@@ -1619,7 +1622,10 @@ ${JSON.stringify(part)}`;
       try {
         const r = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${model}:generateContent`, {
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+          generationConfig: {
+            temperature: 0, responseMimeType: 'application/json',
+            ...(model === 'gemini-helium' ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } } : {})
+          },
           safetySettings: SAFETY_SETTINGS_OFF
         }, {
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
