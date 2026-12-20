@@ -469,7 +469,7 @@ const ABSOLUTE_BATCH_LIMIT = 50;
 const GAP_SMALL_MS = 5 * 60 * 1000;
 const GAP_BIG_MS = 10 * 60 * 1000;
 function batchGapMs(count) { return (count || 0) <= 4 ? GAP_SMALL_MS : GAP_BIG_MS; }
-const GAP_CHOICES_MIN = [5, 10];
+const GAP_CHOICES_MIN = [3, 5, 10];
 const gapMinOf = (count, chosen) => chosen || (batchGapMs(count) / 60000);
 function batchLineText(count, chosen, allMode) {
   const boundary = allMode === 'series' ? 'إلى نهاية العمل' : allMode === 'absolute' ? 'بالترقيم المطلق' : 'تتوقف بنهاية الموسم';

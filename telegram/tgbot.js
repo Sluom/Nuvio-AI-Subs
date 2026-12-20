@@ -729,7 +729,9 @@ const BATCH_MODELS = [
   { code: 'd', model: '', label: 'الافتراضي' },
   { code: '1', model: 'gemini-3.1-flash-lite', label: '3.1 لايت' },
   { code: '5', model: 'gemini-3.5-flash-lite', label: '3.5 لايت' },
-  { code: 'm', model: 'mistral', label: 'Mistral' }
+  { code: 'h', model: 'gemini-helium', label: 'Gemini Helium' },
+  { code: '7', model: 'gemini-3.7-flash', label: '3.7 فلاش' },
+  { code: '6', model: 'gemini-3.6-flash', label: '3.6 فلاش' }
 ];
 
 const GET_BATCH_PICK = 'اختَر الموديل والفاصل، ثم ابدأ تصحيح الحلقات الناقصة.';
@@ -869,7 +871,7 @@ function trackRows(h, r) {
   if (!r.count && /^tt\d+(?::\d+:\d+)?$/.test(r.targetId)) rows.push([{ text: '🔁 إعادة الطلب', callback_data: 'rr:' + h }]);
   if (r.count) {
     const models = BATCH_MODELS.map(m => ({ text: ((r.model || '') === m.model ? '✅ ' : '') + '🧠 ' + m.label, callback_data: 'bm:' + h + ':' + m.code }));
-    rows.push(models.slice(0, 2), models.slice(2));
+    for (let k = 0; k < models.length; k += 2) rows.push(models.slice(k, k + 2));
   }
   if (r.count) rows.push(GAP_CHOICES_MIN.map(min => ({ text: (gapMinOf(r.count, r.gapMin) === min ? '✅ ' : '') + '⏱ ' + min + ' دقائق', callback_data: 'bg:' + h + ':' + min })));
   return rows;
@@ -926,7 +928,7 @@ async function onRerequestCallback(cq) {
 }
 
 async function onModelCallback(cq) {
-  const m = /^bm:([0-9a-f]{8}):([d15m])$/.exec(String(cq.data || ''));
+  const m = /^bm:([0-9a-f]{8}):([a-z0-9])$/.exec(String(cq.data || ''));
   const r = m && reqs.get(m[1]);
   const opt = m && BATCH_MODELS.find(x => x.code === m[2]);
   if (!r || !opt || !r.count) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
@@ -936,10 +938,11 @@ async function onModelCallback(cq) {
 }
 
 async function onGapCallback(cq) {
-  const m = /^bg:([0-9a-f]{8}):(5|10)$/.exec(String(cq.data || ''));
+  const m = /^bg:([0-9a-f]{8}):(\d{1,2})$/.exec(String(cq.data || ''));
   const r = m && reqs.get(m[1]);
-  if (!r || !r.count) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
-  r.gapMin = +m[2];
+  const min = m && GAP_CHOICES_MIN.find(option => String(option) === m[2]);
+  if (!r || !r.count || !min) { await answerCb(cq, 'انتهت صلاحية هذي القائمة، ابعث الرقم من جديد'); return; }
+  r.gapMin = min;
   await answerCb(cq, 'الفاصل: ' + r.gapMin + ' دقائق');
   if (r.lineIdx >= 0 && r.head[r.lineIdx] !== undefined) r.head[r.lineIdx] = rtl(batchLineText(r.count, r.gapMin, r.allMode));
   await editMsg(cq.message, r.head.concat(rtl(batchPickText(r))).join('\n'), { inline_keyboard: trackRows(m[1], r) });
