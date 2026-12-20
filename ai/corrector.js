@@ -301,7 +301,6 @@ function shortModel(m) {
 const CORRECTOR_STRIP_BRACKETS = true;
 const CORRECTOR_WRAP_AT = 42;
 const CORRECTOR_CHUNK = 120;
-const HELIUM_CORRECTOR_CHUNK = 500;
 const CORRECTOR_MAX_WORKERS = 16;
 const CORRECTOR_LAUNCH_GROUP = 8;
 const CORRECTOR_LAUNCH_DELAY_MS = 3000;
@@ -508,8 +507,7 @@ const mistralClient = createMistralProvider({
 const mistralAuthorized = keys => authorized(keys, MISTRAL_ALLOWED_GEMINI_KEY_HASHES);
 const mistralAvailable = keys => mistralAuthorized(keys) && mistralClient.enabled();
 const modelKeyCount = (keys, model) => isMistralModel(model) ? (mistralAuthorized(keys) ? mistralClient.alive() : 0) : aliveKeyCount(keys);
-const modelChunk = model => isMistralModel(model) ? MISTRAL_CORRECTOR_CHUNK
-  : normalizeGeminiModelId(model) === 'gemini-helium' ? HELIUM_CORRECTOR_CHUNK : CORRECTOR_CHUNK;
+const modelChunk = model => isMistralModel(model) ? MISTRAL_CORRECTOR_CHUNK : CORRECTOR_CHUNK;
 const modelWorkers = model => isMistralModel(model) ? MISTRAL_CORRECTOR_WORKERS : CORRECTOR_MAX_WORKERS;
 
 function correctorRoundPlan(keys, model) {
