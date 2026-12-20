@@ -1200,7 +1200,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     const guarded = { ...validator, accepted };
     const withTracking = hooks => ({ ...hooks, ...guarded, context, onAttempt: name => attemptedModels.add(name) });
     await scheduleTranslation(toDo, keysArray, primary, {
-      deadKeys, takeKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
+      deadKeys, takeKey, delay, round: guardOptions?.round, maxMissingRetries: MAX_MISSING_RETRIES,
       accepted, accept, context, event: modelEvent,
       recover: (batch, model, ctx, hooks) =>
         translateItemsWithRecovery(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks)),
@@ -1429,7 +1429,7 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
   }
   console.log(`[Nuvio] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)})`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 12, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
-    cast, keyWork: extraKeys.aiKeyWork, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
+    cast, keyWork: extraKeys.aiKeyWork, round: extraKeys.round, key: aiTrackKey('srt',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
     notifyCtx: targetId ? { label: 'SRT', trackNum: extraKeys.trackNum, targetId } : null,
     diagnostic: { targetId, format: 'SRT', trackNum: extraKeys.trackNum, sourceTexts }
   });
@@ -1473,7 +1473,7 @@ async function handleTranslationAssDetailed(subUrl, keysArray, modelName, userTm
   }
   console.log(`[Nuvio-ASS] ${cues.length} cues | Model=${normalizeGeminiModelId(modelName)} | مفاتيح=${keysArray.length} (حية ${aliveKeyCount(keysArray)}) | ملف ASS أصلي=${isRealAss}`);
   const { texts: finalTranslations, missing, translatable, lastModel, attemptedModels, removedIds } = await translateAllCues(cues, keysArray, modelName, 8, `${targetId}|${subUrl}`, castPromptBlock, extraKeys.srcLang, false, extraKeys.managedAi, {
-    cast, keyWork: extraKeys.aiKeyWork, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
+    cast, keyWork: extraKeys.aiKeyWork, round: extraKeys.round, key: aiTrackKey('ass',targetId,subUrl,extraKeys.srcLang), resume: extraKeys.resumeAi || extraKeys.round > 1,
     notifyCtx: targetId ? { label: 'ASS', trackNum: extraKeys.trackNum, targetId } : null,
     diagnostic: { targetId, format: 'ASS', trackNum: extraKeys.trackNum, sourceTexts }
   });

@@ -656,7 +656,10 @@ const notify = (() => {
       out.push('🚑 إنقاذ تلقائي');
       out.push('🧠 حوّلت الباقي من الموديل ' + latin(shortModelName(ev.model)) + ' إلى ' + latin(shortModelName(ev.other)));
     } else if (kind === 'both-failed') {
-      out.push((AI_KIND[ev.label] ? '❌ ترجمة AI: الموديلان ' : '❌ الموديلان ') + m1 + ' و' + m2 + ' فشلا');
+      if (Array.isArray(ev.models) && ev.models.length > 2) {
+        const msg = providerFailureText(ev.models);
+        if (msg) out.push(AI_KIND[ev.label] ? 'ترجمة AI: ' + msg : msg);
+      } else out.push((AI_KIND[ev.label] ? '❌ ترجمة AI: الموديلان ' : '❌ الموديلان ') + m1 + ' و' + m2 + ' فشلا');
     } else if (kind === 'rescue') {
       out.push('🚑 إنقاذ تلقائي');
       out.push('🧠 حوّلت الباقي من الموديل ' + m1 + ' إلى ' + m2);

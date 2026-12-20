@@ -23,7 +23,8 @@ const db = require('./core/core').database;
 const srcpins = require('./core/core').sourcePins;
 const aiPins = require('./core/core').aiSourcePins;
 const aiJobs = require('./core/core-support').aiJobs;
-const { AI_MODELS, selectAiModel, bothModelsFailed } = require('./ai/translation-engine').race;
+const { supported: aiModelSupported, selectAiModel } = require('./ai/translation-engine').race;
+const { geminiRescueOrder } = require('./ai/translation-engine');
 const aiGate = aiJobs.createJobGate();
 const araClear = require('./core/core-support').araClear;
 const aiLive = new Map();
@@ -574,9 +575,10 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (lastR.namesComplete === false && translationCache[cacheKey]?.complete === false) {
                     translationCache[cacheKey].retryAfter = Date.now() + ROUND_PAUSE_MS;
                 }
-                if (isAiLabel && bothModelsFailed(lastR, attemptedModels)) {
-                    notify.modelEvent({ kind: 'both-failed', label, trackNum: aiDoc?.n || trackNum, targetId,
-                        model: roundPlan[0].model, other: AI_MODELS.find(m => m !== roundPlan[0].model), models: AI_MODELS });
+                if (isAiLabel && !lastR.failed && lastR.missing > 0) {
+                    const models = geminiRescueOrder(roundPlan[0].model).filter(m => attemptedModels.has(m));
+                    if (models.length >= 2) notify.modelEvent({ kind: 'both-failed', label, trackNum: aiDoc?.n || trackNum, targetId,
+                        model: models[0], other: models[1], models });
                 }
                 note('partial', lastR);
             }
@@ -990,7 +992,7 @@ function parseConfig(raw, onError) {
         if (Array.isArray(d.keys)) cfg.keys = [...new Set(d.keys.filter(k => typeof k === 'string').map(k => k.trim()).filter(k => k && !/^(gsk_|mstrl_)/i.test(k)))];
         if (d.model) cfg.model = isMistralModel(d.model) ? 'mistral' : d.model;
         cfg.translationModel = isMistralModel(cfg.model) ? geminiModelFor(d.translationModel) : geminiModelFor(cfg.model);
-        if (CORRECTOR_MODEL_CHOICES.includes(d.batchCorrectorModel)) cfg.batchCorrectorModel = d.batchCorrectorModel;
+        if (CORRECTOR_MODEL_CHOICES.includes(d.batchCorrectorModel) || aiModelSupported(d.batchCorrectorModel)) cfg.batchCorrectorModel = d.batchCorrectorModel;
         if (d.tmdbKey) cfg.tmdbKey = d.tmdbKey;
         if (d.subdlKey) cfg.subdlKey = String(d.subdlKey).trim();
         if (d.subsourceKey) cfg.subsourceKey = String(d.subsourceKey).trim();
@@ -2471,7 +2473,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                         console.log('[بدء] ' + label + ' Track ' + trackNum + ' ' + targetId + (isPrefetch ? ' (خلفية)' : (exempt ? ' (بوت)' : '')) + ' ⟵ ' + burstSrc(req));
                     }
                     const aiEnabled = !isCorrector && showAiAlways();
-                    const resumeManaged = retryAi && AI_MODELS.includes(cfg.batchCorrectorModel);
+                    const resumeManaged = retryAi && aiModelSupported(cfg.batchCorrectorModel);
                     const managedAi = aiEnabled || resumeManaged;
                     // Off keeps the historical translation model; an existing
                     // managed notification may still resume its original model.

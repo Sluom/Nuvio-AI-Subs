@@ -1672,7 +1672,7 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   }
   if (track.ai && !settings.get('show_ai_always')) return;
   if (track.ai && model && !aiModelSupported(model)) {
-    if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('دفعات AI تدعم 3.1 Lite أو 3.5 Lite فقط. اختر واحداً منهما.') });
+    if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('دفعات AI تتطلب نموذج Gemini مدعوماً. اختر واحداً منها.') });
     return;
   }
   const pin = track.pinned ? { site: track.source, ...(track.ai ? { lang: track.sourceLang } : { pack: srcpins.packOf(track.url) }), name: track.name, strictPack: true } : null;

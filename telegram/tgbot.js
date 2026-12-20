@@ -976,7 +976,7 @@ async function onGoCallback(cq) {
   if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
   const label = t.ext.toUpperCase() + ' تراك ' + menuTrackNumber(t) + (t.sourceLang ? ' · ' + sourceLabel(t.site) + ' ' + t.sourceLang : '');
   if (t.ai && !settings.get('show_ai_always')) { await answerCb(cq, 'عرض AI مطفأ؛ اختَر تراك المصحح أو فعّل AI بالإعدادات'); return; }
-  if (r.count && t.ai && r.model && !aiModelSupported(r.model)) { await answerCb(cq, 'اختَر Gemini 3.1 Lite أو 3.5 Lite لدفعة AI'); return; }
+  if (r.count && t.ai && r.model && !aiModelSupported(r.model)) { await answerCb(cq, 'اختَر نموذج Gemini مدعوماً لدفعة AI'); return; }
   if (r.count) {
     await answerCb(cq, 'بدأت الدفعة');
     reqs.delete(m[1]);

@@ -310,7 +310,7 @@ const LONG_TRACK_LAUNCH_DELAY_MS = 5000;
 const LONG_TRACK_MISSING_CHUNK = 100;
 const LONG_TRACK_MISSING_WAIT_MS = 5000;
 const GEMINI_CORRECTION_ATTEMPTS = 4;
-const CORRECTOR_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const { geminiRescueOrder, geminiLineRound } = require('./translation-engine');
 const FALLBACK_WAIT_MS = 10000;
 const HEDGE_AFTER_FAILS = 2;
 const GEMINI_PROVIDER_ROUNDS = 3;
@@ -1205,7 +1205,7 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
   }
   return done;
 }
-const fallbackModelOf = m => (String(m || 'gemini-3.1-flash-lite').trim() === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL);
+const fallbackModelOf = m => geminiRescueOrder(m)[1];
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
 function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
   const fbModel = fallbackModelOf(primaryModel);
@@ -1653,14 +1653,17 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     })
     : runBatchWithModel(items, activeModel, hedge);
 
+  const lineRound = isMistralModel(modelName)
+    ? { active: modelName, hedge: true }
+    : geminiLineRound(modelName, opts.round);
   if (toDo.length > 0) {
-    await runCorrection(toDo, modelName, true);
+    await runCorrection(toDo, lineRound.active, lineRound.hedge);
   }
   
   let unprocessed = toDo.filter(it => results[it.id] == null);
   if (!isMistralModel(modelName) && unprocessed.length > 0 && !keysArray.every(k => deadKeys.has(k))) {
-    const primaryClean = String(modelName || 'gemini-3.1-flash-lite').trim();
-    const fallbackModel = primaryClean === CORRECTOR_FALLBACK_MODEL ? 'gemini-3.1-flash-lite' : CORRECTOR_FALLBACK_MODEL;
+    const primaryClean = lineRound.active;
+    const fallbackModel = lineRound.backup;
     console.log(`\u200F[إنقاذ تلقائي 🚑] بقى ${unprocessed.length} سطر باختناق (${shortModel(primaryClean)}) ⟵ أنتظر ${FALLBACK_WAIT_MS / 1000} ث وأحوّل إلى (${shortModel(fallbackModel)})`);
     notifyModel({ ...opts.notifyCtx, kind: 'rescue', model: shortModel(primaryClean), other: shortModel(fallbackModel) });
     await delay(FALLBACK_WAIT_MS);

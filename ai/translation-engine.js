@@ -1,10 +1,28 @@
 'use strict';
 
+const HELIUM = 'gemini-helium';
+const LITE_35 = 'gemini-3.5-flash-lite';
+const LITE_31 = 'gemini-3.1-flash-lite';
+const FLASH_RESCUE = 'gemini-3.6-flash';
+const normalizeRescueModel = model => String(model || '').trim().replace(/^models\//, '');
+function geminiRescueOrder(model) {
+  const primary = normalizeRescueModel(model) || LITE_31;
+  return [...new Set([primary, HELIUM, LITE_35, LITE_31, FLASH_RESCUE])].slice(0, 4);
+}
+// Only line processing changes models in round two; callers retain the selected
+// model for their existing names/gender work and outer provider round plan.
+function geminiLineRound(model, round) {
+  const order = geminiRescueOrder(model);
+  return round === 2
+    ? { active: order[2], backup: order[3], hedge: false }
+    : { active: order[0], backup: order[1], hedge: true };
+}
+
 // translation-scheduler.js
 function initScheduler() {
 'use strict';
 
-const { alternate, raceTranslation } = module.exports.race;
+const { raceTranslation } = module.exports.race;
 
 const CHUNK = 300;
 const MAX_WORKERS = 16;
@@ -23,14 +41,14 @@ async function scheduleTranslation(items, keys, model, deps) {
   if (!items.length) return;
   const long = items.length > LONG_THRESHOLD;
   const size = long ? LONG_CHUNK : CHUNK;
-  const backup = alternate(model);
+  const { active, backup, hedge } = geminiLineRound(model, deps.round);
   const { accepted, event, delay, takeKey } = deps;
   if (long) console.log(`[AI long] enabled | pending=${items.length} | base chunk=${size}`);
-  await phase(items, model, backup);
+  await phase(items, active, hedge ? backup : null);
   const missing = items.filter(it => !accepted(it.id));
   if (!backup || !missing.length || keys.every(k => deps.deadKeys.has(k))) return;
   console.log(`[AI rescue] ${backup} | ${missing.length} lines | ${RESCUE_WAIT_MS / 1000}s`);
-  event({ kind: 'rescue', model, other: backup });
+  event({ kind: 'rescue', model: active, other: backup });
   await delay(RESCUE_WAIT_MS);
   await phase(missing, backup, null);
 
@@ -61,7 +79,7 @@ async function scheduleTranslation(items, keys, model, deps) {
         takeKey, splitMin: 1
       });
       if (alternateModel) {
-        const map = await raceTranslation(batch, active, run, (a, b) => choke(batch, b), accept, true);
+        const map = await raceTranslation(batch, active, run, (a, b) => choke(batch, b), accept, true, alternateModel);
         if (map.size === batch.length && map.lastModel === alternateModel) won(batch, alternateModel);
       } else {
         await run(batch, active, { onProgress: delta => accept(delta, active) });
@@ -420,7 +438,9 @@ function initRace() {
 'use strict';
 
 const AI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
-const supported = model => AI_MODELS.includes(String(model || '').replace(/^models\//, '').trim());
+const supported = model => [LITE_31, LITE_35, HELIUM, FLASH_RESCUE,
+  'gemini-3.5-flash', 'gemini-3.7-flash', 'gemini-3.8-flash'].includes(normalizeRescueModel(model));
+// Retain the existing alternate for name verification and the library path.
 const alternate = model => model === AI_MODELS[0] ? AI_MODELS[1] : model === AI_MODELS[1] ? AI_MODELS[0] : null;
 function selectAiModel(enabled, original, selected, batch) {
   if (!enabled || !(batch || selected || original)) return { model: original };
@@ -429,8 +449,7 @@ function selectAiModel(enabled, original, selected, batch) {
 }
 
 // Only this coordinator passes accepted race results to the line-cache owner.
-async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}, detachTransport = false) {
-  const other = alternate(primary);
+async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}, detachTransport = false, other = alternate(primary)) {
   if (!other) return recover(items, primary, {});
   const controllers = [new AbortController(), new AbortController()];
   const wanted = new Set(items.map(it => it.id));
@@ -499,6 +518,7 @@ return { AI_MODELS, supported, bothModelsFailed, selectAiModel, alternate, raceT
 
 let quality, race, scheduler;
 module.exports = {
+  geminiRescueOrder, geminiLineRound,
   get quality() { return quality ??= initQuality(); },
   get race() { return race ??= initRace(); },
   get scheduler() { return scheduler ??= initScheduler(); }
