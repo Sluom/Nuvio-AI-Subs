@@ -117,7 +117,7 @@ function maskTags(text) {
 const geminiMediumThinking = model => {
   if (!/^gemini(?:-|$)/i.test(model)) return {};
   const isFlash = /^gemini-(?:\d+(?:\.\d+)*-)?flash(?:$|-(?!lite(?:-|$)))/i.test(model);
-  return { thinkingConfig: { thinkingLevel: isFlash ? 'LOW' : 'MEDIUM' } };
+  return { thinkingConfig: { thinkingLevel: isFlash || /^gemini-4-hydrogen$/i.test(model) ? 'LOW' : 'MEDIUM' } };
 };
 async function callJson(prompt, keysArray, model, d) {
   for (let attempt = 0; attempt < 3; attempt++) {
