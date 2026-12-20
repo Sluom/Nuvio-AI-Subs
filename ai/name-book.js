@@ -114,8 +114,11 @@ function maskTags(text) {
   const masked = String(text).replace(TAG_RE, t => { tags.push(t); return '\uE000' + (tags.length - 1) + '\uE001'; });
   return { masked, tags };
 }
-const geminiMediumThinking = model => /^gemini(?:-|$)/i.test(model)
-  ? { thinkingConfig: { thinkingLevel: model === 'gemini-3.6-flash' ? 'LOW' : 'MEDIUM' } } : {};
+const geminiMediumThinking = model => {
+  if (!/^gemini(?:-|$)/i.test(model)) return {};
+  const isFlash = /^gemini-(?:\d+(?:\.\d+)*-)?flash(?:$|-(?!lite(?:-|$)))/i.test(model);
+  return { thinkingConfig: { thinkingLevel: isFlash ? 'LOW' : 'MEDIUM' } };
+};
 async function callJson(prompt, keysArray, model, d) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const activeKey = await d.acquireKey(keysArray);
