@@ -1016,7 +1016,7 @@ const MODELS = [
     ['gemini-3.7-flash', 'Gemini 3.7 Flash'],
     ['gemini-3.6-flash', 'Gemini 3.6 Flash'],
     ['gemini-3.5-flash', 'Gemini 3.5 Flash'],
-    ['gemini-2.5-flash', 'Gemini 2.5 Flash']
+    ['gemini-helium', 'Gemini Helium']
 
 ];
 const attr = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
