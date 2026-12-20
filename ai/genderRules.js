@@ -455,11 +455,6 @@ function makeCoreRanges(n, size) {
   }
   return ranges;
 }
-function annotationConfig(model, baseModel, isGemini3Model) {
-  const cfg = { temperature: ANNOTATION_TEMPERATURE, responseMimeType: 'application/json' };
-  if (isGemini3Model(model)) cfg.thinkingConfig = { thinkingLevel: model === baseModel ? 'minimal' : 'low' };
-  return cfg;
-}
 function buildAnnotationPrompt(windowItems, mode, castPromptBlock) {
   const scope = mode === 'verify'
     ? 'Answer ONLY for items with "ask":1. Every other item is read-only context. "p" is the code an earlier pass gave. That pass said that ALL the "ask" lines are spoken between two women (FF). This is unusual, so check it carefully: work out who the two sides of this conversation are (names, forms of address, the other lines of the scene), and remember that the two sides can be a woman and a man. Do not assume the earlier pass is right or wrong. Use U for a side you cannot justify.'
@@ -488,7 +483,7 @@ async function callAnnotationLLM({ prompt, keysArray, modelName, deadline, deps,
   const baseModel = deps.normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   const model = baseModel;
   const call = m => deps.callGeminiText({
-    prompt, keysArray, modelName: m, generationConfig: annotationConfig(m, baseModel, deps.isGemini3Model),
+    prompt, keysArray, modelName: m, generationConfig: { temperature: ANNOTATION_TEMPERATURE, responseMimeType: 'application/json' },
     timeout, attempts, deadline, stopOn429
   });
   const res = await call(model);

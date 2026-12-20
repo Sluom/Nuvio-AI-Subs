@@ -1,4 +1,5 @@
 'use strict';
+const { geminiMediumThinking } = require('./name-book');
 const { alternate: alternateAiModel, raceTranslation } = require('./translation-engine').race;
 const { scheduleTranslation } = require('./translation-engine').scheduler;
 function createKeyPool(keys, { acquireKey, deadKeys, keyCooldowns }) {
@@ -517,7 +518,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
     try {
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig,
+        generationConfig: { ...generationConfig, ...geminiMediumThinking(cleanModel) },
         safetySettings: SAFETY_SETTINGS_OFF
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
@@ -559,9 +560,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
 }
 async function translateChunkStrict(items, keysArray, modelName, castPromptBlock = '', ctx = null, srcLang = '', hooks = {}) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
-  const isGemini3 = isGemini3Model(cleanModel);
-  const generationConfig = { temperature: 0.1, responseMimeType: "application/json" };
-  if (isGemini3) { generationConfig.thinkingConfig = { thinkingLevel: 'minimal' }; }
+  const generationConfig = { temperature: 0.1, responseMimeType: "application/json", ...geminiMediumThinking(cleanModel) };
   const srcName = srcLang === 'he' ? 'Hebrew' : srcLang === 'hi' ? 'Hindi' : '';
   const rule8b = srcName
     ? `8c. PUNCTUATION IN ARABIC ORDER: Hebrew subtitle files often store punctuation in visual order (a leading "?" or "." , a trailing dialogue dash "-"). Ignore where the source puts punctuation. In the Arabic output, a dialogue dash "-" always goes at the START of its line, and "؟" "!" "." always go at the END of the sentence.
@@ -1155,7 +1154,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       runConcurrentPool,
       aliveKeyCount,
       normalizeGeminiModelId,
-      isGemini3Model,
       needsTranslation,
       db,
       secs
@@ -1309,8 +1307,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
         verify: canVerify ? ({model,deadline,signal,prompt}) => withWorkKey({
           modelName:model, deadline, signal, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
-          generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192,
-            thinkingConfig:{thinkingLevel:'minimal'}}
+          generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192}
         }) : null
       }));
     } catch {

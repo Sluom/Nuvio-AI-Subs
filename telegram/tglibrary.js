@@ -1497,7 +1497,7 @@ const names = (() => {
     const r = await H.searchGemini({
       prompt: GEMINI_PROMPT + '\nالجملة:\n"""\n' + text + '\n"""',
       deadline: Date.now() + GEMINI_DEADLINE_MS,
-      wantJson: true, grounding: false, temperature: 0, thinking: 'minimal'
+      wantJson: true, grounding: false, temperature: 0, fewerConfigRetries: true
     });
     if (!r || !r.text) return null;
     const j = H.extractJson(r.text);

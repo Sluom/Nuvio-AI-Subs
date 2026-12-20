@@ -1,4 +1,5 @@
 'use strict';
+const { geminiMediumThinking } = require('../ai/name-book');
 const { TSUBDL, sourceId } = require('../core/source-identity');
 const axios = require('axios');
 const crypto = require('crypto');
@@ -393,29 +394,25 @@ function extractJson(text) {
 
 const isGemini3Id = m => /^gemini-3/i.test(m) || /^gemini-(flash|flash-lite|pro)-latest$/i.test(m);
 
-function genVariants(model, wantJson, grounded, temperature) {
-  const base = { temperature };
-  if (wantJson && !grounded) base.responseMimeType = 'application/json';
-  if (!isGemini3Id(model)) return [base];
-  return [
-    Object.assign({}, base, { thinkingConfig: { thinkingLevel: 'low' } }),
-    Object.assign({}, base, { thinkingConfig: { thinkingLevel: 'minimal' } }),
-    base
-  ];
+function searchGenerationConfig(model, wantJson, grounded, temperature) {
+  const cfg = { temperature, ...geminiMediumThinking(model) };
+  if (wantJson && !grounded) cfg.responseMimeType = 'application/json';
+  return cfg;
 }
 
 const GROUNDING_QUOTA_COOLDOWN_MS = 20 * 60 * 1000;
 let groundingBlockedUntil = 0;
 const groundingBlockedMin = () => Math.max(0, Math.ceil((groundingBlockedUntil - Date.now()) / 60000));
 
-async function searchGemini({ prompt, deadline, wantJson, grounding, temperature, thinking, image, singleRequest = false, onRequest }) {
+async function searchGemini({ prompt, deadline, wantJson, grounding, temperature, fewerConfigRetries = false, image, singleRequest = false, onRequest }) {
   const S = shared;
   if (!S || !S.acquireKey || !S.axios) return { err: 'nocfg' };
   const ks = await searchKeys();
   if (!ks.keys.length) return { err: ks.err || 'nokeys' };
   const model = S.normalizeGeminiModelId(ks.model);
   const url = S.DEFAULT_GEMINI_API_URL + '/models/' + model + ':generateContent';
-  let vi = thinking === 'minimal' ? 1 : 0;
+  // Retain the existing ungrounded HTTP 400 retry budget without changing thinking levels.
+  let configRetries = isGemini3Id(model) ? (fewerConfigRetries ? 1 : 2) : 0;
   let grounded = !!grounding && groundingBlockedMin() === 0;
   let why = '';
   for (let attempt = 0; attempt < (singleRequest ? 1 : 6); attempt++) {
@@ -424,10 +421,10 @@ async function searchGemini({ prompt, deadline, wantJson, grounding, temperature
     const key = await S.acquireKey(ks.keys, Math.min(8000, remaining));
     if (!key) return { err: 'busy', why };
     if (singleRequest && Date.now() >= deadline) return { err: 'busy' };
-    const variants = genVariants(model, wantJson, grounded, temperature == null ? 0.2 : temperature);
+    const generationConfig = searchGenerationConfig(model, wantJson, grounded, temperature == null ? 0.2 : temperature);
     const parts = [{ text: prompt }];
     if (image && image.data) parts.push({ inlineData: { mimeType: image.mime || 'image/jpeg', data: image.data } });
-    const body = { contents: [{ parts }], generationConfig: variants[Math.min(vi, variants.length - 1)], safetySettings: S.SAFETY_SETTINGS_OFF };
+    const body = { contents: [{ parts }], generationConfig, safetySettings: S.SAFETY_SETTINGS_OFF };
     if (grounded) body.tools = [{ google_search: {} }];
     try {
       if (onRequest) onRequest();
@@ -457,7 +454,7 @@ async function searchGemini({ prompt, deadline, wantJson, grounding, temperature
       console.log('[بحث ذكي] ' + why);
       if (st === 404) return { err: 'config' };
       if (st === 400) {
-        if (vi < variants.length - 1) { vi++; continue; }
+        if (configRetries > 0) { configRetries--; continue; }
         return { err: 'config' };
       }
       S.keyCooldowns.set(key, Date.now() + S.cooldownForStatus(st));
@@ -536,7 +533,7 @@ async function understand(raw, p, deadline) {
     'User message: <<<' + raw + '>>>'
   ].filter(Boolean).join('\n');
   const descLike = DESC_CUE.test(raw) || String(raw).split(/\s+/).filter(Boolean).length >= 7;
-  const r = await searchGemini({ prompt, deadline, wantJson: true, grounding: env.grounding, temperature: 0.2, thinking: descLike ? '' : 'minimal' });
+  const r = await searchGemini({ prompt, deadline, wantJson: true, grounding: env.grounding, temperature: 0.2, fewerConfigRetries: !descLike });
   if (!r.text) return { err: r.err || 'empty', why: r.why || '' };
   const j = extractJson(r.text);
   if (!j || typeof j !== 'object') return { err: 'empty' };
@@ -901,7 +898,7 @@ async function onImage(chatId, m) {
     let gerr = '';
     if (canSmart) {
       const prompt = imageSearch.buildPrompt({ caption, lens: ev.lens, trace: ev.trace, maxCands: SMART_MAX, today: new Date().toISOString().slice(0, 10) });
-      const r = await searchGemini({ prompt, deadline: Date.now() + IMAGE_GEMINI_BUDGET_MS, wantJson: true, grounding: true, temperature: 0.2, thinking: '', image: { mime: im.mime, data: main.toString('base64') } });
+      const r = await searchGemini({ prompt, deadline: Date.now() + IMAGE_GEMINI_BUDGET_MS, wantJson: true, grounding: true, temperature: 0.2, image: { mime: im.mime, data: main.toString('base64') } });
       const j = r.text ? extractJson(r.text) : null;
       if (j && typeof j === 'object') gCands = candsFromJson(j);
       else gerr = r.err || 'empty';
