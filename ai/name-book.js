@@ -119,30 +119,40 @@ const geminiMediumThinking = model => {
   const isFlash = /^gemini-(?:\d+(?:\.\d+)*-)?flash(?:$|-(?!lite(?:-|$)))/i.test(model);
   return { thinkingConfig: { thinkingLevel: isFlash || /^gemini-4-hydrogen$/i.test(model) ? 'LOW' : 'MEDIUM' } };
 };
+// ARA opts in to the shared rescue order; other name-book callers keep one model.
+const nameModels = (model, deps) => deps.nameRescueModels || [model];
+const validNameBookReply = value => !!value && ['persons', 'entities', 'ambiguous'].every(field => Array.isArray(value[field]));
 async function callJson(prompt, keysArray, model, d) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const activeKey = await d.acquireKey(keysArray);
-    if (!activeKey) return null;
-    const key = String(activeKey).trim();
-    try {
-      const r = await d.axios.post(`${d.DEFAULT_GEMINI_API_URL}/models/${model}:generateContent`, {
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0, responseMimeType: 'application/json',
-          ...geminiMediumThinking(model)
-        },
-        safetySettings: d.SAFETY_SETTINGS_OFF
-      }, {
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': d.GEMINI_CLIENT_HEADER },
-        timeout: 90000, httpAgent: d.httpAgent, httpsAgent: d.httpsAgent, maxContentLength: d.MAX_AI_RESPONSE_BYTES
-      });
-      const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
-      return JSON.parse(txt.replace(/```json|```/g, '').trim());
-    } catch (e) {
-      const status = e.response?.status || 0;
-      if (d.isGeminiAuthFailure(e)) { d.deadKeys.add(activeKey); continue; }
-      if (status) d.keyCooldowns.set(activeKey, Date.now() + d.cooldownForStatus(status));
-      if (attempt < 2) await d.delay(1500 + Math.random() * 1500);
+  let previous;
+  for (const activeModel of nameModels(model, d)) {
+    if (previous) console.log(`[Names rescue] ${previous} -> ${activeModel}`);
+    previous = activeModel;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const activeKey = await d.acquireKey(keysArray);
+      if (!activeKey) return null;
+      const key = String(activeKey).trim();
+      try {
+        const r = await d.axios.post(`${d.DEFAULT_GEMINI_API_URL}/models/${activeModel}:generateContent`, {
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0, responseMimeType: 'application/json',
+            ...geminiMediumThinking(activeModel)
+          },
+          safetySettings: d.SAFETY_SETTINGS_OFF
+        }, {
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'x-goog-api-client': d.GEMINI_CLIENT_HEADER },
+          timeout: 90000, httpAgent: d.httpAgent, httpsAgent: d.httpsAgent, maxContentLength: d.MAX_AI_RESPONSE_BYTES
+        });
+        const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
+        const value = JSON.parse(txt.replace(/```json|```/g, '').trim());
+        if (validNameBookReply(value)) return value;
+        break;
+      } catch (e) {
+        const status = e.response?.status || 0;
+        if (d.isGeminiAuthFailure(e)) { d.deadKeys.add(activeKey); continue; }
+        if (status) d.keyCooldowns.set(activeKey, Date.now() + d.cooldownForStatus(status));
+        if (attempt < 2) await d.delay(1500 + Math.random() * 1500);
+      }
     }
   }
   return null;
@@ -384,7 +394,7 @@ async function buildNameBook(lines, keysArray, modelName, deps, hints = [], conc
       const tSlice = Date.now();
       const mistralResult = deps.mistralText ? await callMistralNames(part, hints, deps) : null;
       const r = mistralResult ? mistralResult.value : await callJson(namesPrompt(part, hints), keysArray, model, deps);
-      if (!r || !['persons', 'entities', 'ambiguous'].every(field => Array.isArray(r[field])) || (mistralResult && !mistralResult.complete)) {
+      if (!validNameBookReply(r) || (mistralResult && !mistralResult.complete)) {
         console.log(`\u200F[قاموس الأسماء ⚠] دفعة ${sliceNo}/${plannedSlices} فشلت بعد ${((Date.now() - tSlice) / 1000).toFixed(1)} ثانية`);
         return;
       }
@@ -1620,33 +1630,39 @@ ${JSON.stringify(part)}`;
       return false;
     }
     let partOk = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const activeKey = await acquireKey(keysArray);
-      if (!activeKey) { noKeys = true; return; }
-      const cleanKey = String(activeKey).trim();
-      try {
-        const r = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${model}:generateContent`, {
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0, responseMimeType: 'application/json',
-            ...geminiMediumThinking(model)
-          },
-          safetySettings: SAFETY_SETTINGS_OFF
-        }, {
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
-          timeout: 60000, httpAgent, httpsAgent, maxContentLength: MAX_AI_RESPONSE_BYTES
-        });
-        const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
-        const arr = JSON.parse(txt.replace(/```json|```/g, '').trim());
-        if (!acceptLabels(arr)) continue;
-        partOk = true;
-        break;
-      } catch (e) {
-        const status = e.response?.status || 0;
-        if (isGeminiAuthFailure(e)) { deadKeys.add(activeKey); continue; }
-        if (status) keyCooldowns.set(activeKey, Date.now() + cooldownForStatus(status));
-        if (attempt < 2) await delay(1500 + Math.random() * 1500);
+    let previous;
+    for (const activeModel of nameModels(model, deps)) {
+      if (previous) console.log(`[Classify rescue] ${previous} -> ${activeModel} | ${part.length} words`);
+      previous = activeModel;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const activeKey = await acquireKey(keysArray);
+        if (!activeKey) { noKeys = true; return; }
+        const cleanKey = String(activeKey).trim();
+        try {
+          const r = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${activeModel}:generateContent`, {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0, responseMimeType: 'application/json',
+              ...geminiMediumThinking(activeModel)
+            },
+            safetySettings: SAFETY_SETTINGS_OFF
+          }, {
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
+            timeout: 60000, httpAgent, httpsAgent, maxContentLength: MAX_AI_RESPONSE_BYTES
+          });
+          const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
+          const arr = JSON.parse(txt.replace(/```json|```/g, '').trim());
+          if (!acceptLabels(arr)) continue;
+          partOk = true;
+          break;
+        } catch (e) {
+          const status = e.response?.status || 0;
+          if (isGeminiAuthFailure(e)) { deadKeys.add(activeKey); continue; }
+          if (status) keyCooldowns.set(activeKey, Date.now() + cooldownForStatus(status));
+          if (attempt < 2) await delay(1500 + Math.random() * 1500);
+        }
       }
+      if (partOk) break;
     }
     if (partOk) okParts++;
     else console.log(`\u200F[تصنيف الأسماء ⚠] دفعة فشلت (${part.length} كلمة)`);
