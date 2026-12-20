@@ -1360,7 +1360,7 @@ function settingsKeyboard() {
   rows.push([{ text: 'موديل المصحح الأساسي 🧠', callback_data: 'st:cmh' }]);
   const cm = String(settings.get('corrector_model') || '').trim();
   const cp = CORRECTOR_PRESETS.map((m, i) => ({ text: (m.id === cm ? '✅ ' : '') + m.label, callback_data: 'st:cm:' + (m.id ? i : 'd') }));
-  rows.push(cp.slice(0, 2), cp.slice(2, 4), cp.slice(4));
+  rows.push([cp[0], cp[1]], [cp[2], cp[4]], [cp[3], cp[5]]);
   rows.push([withStyle(tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a'), 'primary')]);
   return { inline_keyboard: rows };
 }
