@@ -954,6 +954,10 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
+  // Match the original provider host, not the User-Agent or a redirect target.
+  const logHost = new URL(decodedUrl).hostname;
+  const quietDownloadLog = logHost === 'subdl.com' || logHost.endsWith('.subdl.com') ||
+    logHost === 'subdl.strem.top' || logHost === 'subdl-stremio.vercel.app';
   const directSubdl = isSubdl && isDirectSubdlArchive(new URL(decodedUrl));
   // Do not rotate user agents or reattempt a refused anonymous archive request.
   const agents = directSubdl ? [SUBDL_DIRECT_UA]
@@ -973,8 +977,10 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
         break;
       } catch (e) {
         lastErr = e;
-        const st = e.response?.status || e.code || 'ERR';
-        console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${isSubdl ? decodedUrl.split('?')[0] : decodedUrl}`);
+        if (!quietDownloadLog) {
+          const st = e.response?.status || e.code || 'ERR';
+          console.log(st === 429 ? `[Download] 429 (${ua.slice(0, 18)})` : `[Download] ${st} (${ua.slice(0, 18)}) <- ${isSubdl ? decodedUrl.split('?')[0] : decodedUrl}`);
+        }
         if (!(e.response?.status === 403 && i < agents.length - 1)) break;
       }
     }
