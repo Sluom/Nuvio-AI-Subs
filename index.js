@@ -1016,6 +1016,7 @@ const MODELS = [
     ['gemini-3.7-flash', 'Gemini 3.7 Flash'],
     ['gemini-3.6-flash', 'Gemini 3.6 Flash'],
     ['gemini-3.5-flash', 'Gemini 3.5 Flash'],
+    ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
     ['gemini-helium', 'Gemini Helium']
 
 ];
