@@ -1325,7 +1325,7 @@ function logPinDiag(missing, preLists) {
     }
 }
 
-async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false, pinResolution, languageRequest }) {
+async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, subdlKey, subsourceKey, isPrefetch = false, noCache = false, retryPending = false, preview = false, priorityPins = false, pinResolution, languageRequest, retryPins }) {
     const cacheKey = resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins });
     const hit = resultCache.get(cacheKey);
 
@@ -1338,6 +1338,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
         try { seriesPins = await srcpins.forSeries(imdbId); } catch (_) {}
     }
     if (priorityPins) seriesPins = srcpins.firstSlots(seriesPins);
+    retryPins?.push(...seriesPins);
     const pins = priorityPins ? seriesPins : [];
 
     let { osLegacyList, osMirrorList, subdlRawList, subsourceRawList, oscomRawList, wyzieRawList, timedOut } = await fetchAllSourcesOnce({
@@ -1598,35 +1599,53 @@ async function retryForPins(args, first, key, t0) {
     const tag = args.imdbId + ' ' + args.season + ':' + args.episode;
     const names = first.pinMissing.map(p => (p.kind === 'ass' ? 'ASS' : 'SRT') + ' تراك ' + p.track).join('، ');
     let best = first;
-    let ok = false;
     let attempts = 0;
+    const oppositeFirst = !!args.subdlKey && args.season != null && args.episode != null &&
+        first.pinMissing.some(pinPack.opposite);
+    const carried = [];
+    if (oppositeFirst && (args.priorityPins || Date.now() - t0 + pinPack.WAIT_MS <= PIN_RETRY_BUDGET_MS)) {
+        attempts++;
+        try { best = await recoverPinnedPacks(args, first); } catch { /* preserve ordinary fallback */ }
+        const remaining = new Set(best.pinMissing.map(srcpins.tokenOf));
+        for (const pin of first.pinMissing) {
+            if (remaining.has(srcpins.tokenOf(pin))) continue;
+            const list = pin.kind === 'ass' ? best.pinnedAss || best.ass : best.correctorSrt;
+            const item = list.find(candidate => matchesReceipt(pin, candidate));
+            if (item) carried.push({ pin, item });
+        }
+    }
+    let ok = !best.pinMissing.length;
+    const total = PIN_RETRY_WAITS_MS.length + Number(oppositeFirst);
     for (let i = 0; i < PIN_RETRY_WAITS_MS.length && !ok; i++) {
         const last = i === PIN_RETRY_WAITS_MS.length - 1;
         if (!args.priorityPins && Date.now() - t0 + PIN_RETRY_WAITS_MS[i] > PIN_RETRY_BUDGET_MS) break;
-        console.log('[تثبيت 🔁] ' + tag + ': المثبّت (' + names + ') ما نزل ⟵ أعيد الجلب بعد ' + (PIN_RETRY_WAITS_MS[i] / 1000) + ' ث (محاولة ' + (i + 1) + ' من ' + PIN_RETRY_WAITS_MS.length + ')');
+        console.log('[تثبيت 🔁] ' + tag + ': المثبّت (' + names + ') ما نزل ⟵ أعيد الجلب بعد ' + (PIN_RETRY_WAITS_MS[i] / 1000) + ' ث (محاولة ' + (attempts + 1) + ' من ' + total + ')');
         await pinRetrySleep(PIN_RETRY_WAITS_MS[i]);
         attempts++;
         let v = null;
-        try { v = await getArabicSubsForCorrectionOnce({ ...args, noCache: true, retryPending: !last }); } catch (e) { v = null; }
+        const retryPins = carried.length ? [] : undefined;
+        try { v = await getArabicSubsForCorrectionOnce({ ...args, noCache: true, retryPending: oppositeFirst ? last : !last, retryPins }); } catch (e) { v = null; }
         if (!v) continue;
         markRetryRecovered(first.pinMissing, v);
+        if (retryPins && v.pinMissing?.length) {
+            // Carry only still-missing active pins; an ordinary hit keeps its existing precedence.
+            const missing = new Set(v.pinMissing.map(srcpins.tokenOf));
+            v = placePinReceipts(v, retryPins, carried.filter(hit => missing.has(srcpins.tokenOf(hit.pin))),
+                { season: args.season, episode: args.episode });
+        }
         if (!v.pinMissing || !v.pinMissing.length) {
             best = v;
             ok = true;
-            console.log('[تثبيت ✅🔁] ' + tag + ': رجع المثبّت بالمحاولة ' + (i + 1));
+            console.log('[تثبيت ✅🔁] ' + tag + ': رجع المثبّت بالمحاولة ' + attempts);
         } else {
             const recoveredMore = args.priorityPins && v.pinMissing.length < best.pinMissing.length;
             const sameMissing = !args.priorityPins || v.pinMissing.length === best.pinMissing.length;
             if (recoveredMore || (sameMissing && readyCount(v) >= readyCount(best))) best = v;
         }
     }
-    if (!ok && attempts === PIN_RETRY_WAITS_MS.length) {
-        try { best = await recoverPinnedPacks(args, best); } catch { /* preserve ordinary fallback */ }
-        ok = !best.pinMissing.length;
-    }
     if (!ok) {
         pinRetryDone.set(key, Date.now());
-        console.log('[تثبيت ❌🔁] ' + tag + ': المثبّت ما رجع بعد ' + PIN_RETRY_WAITS_MS.length + ' محاولات ⟵ ترتيب الخانات العادي');
+        console.log('[تثبيت ❌🔁] ' + tag + ': المثبّت ما رجع بعد ' + total + ' محاولات ⟵ ترتيب الخانات العادي');
     }
     if (readyCount(best) > 0) setResultCache(key, best, true);
     return best;

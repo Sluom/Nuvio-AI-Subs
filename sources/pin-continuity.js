@@ -1,7 +1,7 @@
 // Series pins only. The pack identifies a release, the provider account identifies its uploader.
 const { sourceId, TSUBDL } = require('../core/source-identity');
 const pinPack = (() => {
-// Used only by the final retry of a user's series pin.
+// Used only by the opposite-provider retry of a user's series pin.
 const { TSUBDL, sourceId } = require('../core/source-identity');
 
 const WAIT_MS = 3000;

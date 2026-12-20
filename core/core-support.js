@@ -388,7 +388,7 @@ return { labelOf, numberOf, displayTrackNumber, validId, keyOf, fromPath, digest
 function initAiPinRetry() {
 'use strict';
 
-function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
+function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now, recoverFirstWait = 0 }) {
   const active = new Map(), recent = new Map();
   return function find(key, pins, fetch, matches, { start = now(), priority = false, recover } = {}) {
     if (!pins.length) return Promise.resolve([]);
@@ -398,7 +398,20 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
       let remaining = pins.slice();
       const found = [];
       let attempts = 0;
+      const recoverRemaining = async () => {
+        let rescued = [];
+        try { rescued = await recover(remaining, sleep); } catch { /* keep the normal fallback */ }
+        for (const { pin, item } of rescued) {
+          if (!remaining.includes(pin)) continue;
+          remaining = remaining.filter(p => p !== pin);
+          if (!found.some(old => old.url === item.url && old.ext === item.ext)) found.push(item);
+        }
+      };
+      if (recoverFirstWait && recover && (priority || now() - start + recoverFirstWait <= budget)) {
+        await recoverRemaining();
+      }
       for (const ms of waits) {
+        if (!remaining.length) break;
         if (!priority && now() - start + ms > budget) break;
         await sleep(ms);
         attempts++;
@@ -414,14 +427,8 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now }) {
         });
         if (!remaining.length) break;
       }
-      if (remaining.length && attempts === waits.length && recover) {
-        let rescued = [];
-        try { rescued = await recover(remaining, sleep); } catch { /* keep the normal fallback */ }
-        for (const { pin, item } of rescued) {
-          if (!remaining.includes(pin)) continue;
-          remaining = remaining.filter(p => p !== pin);
-          if (!found.some(old => old.url === item.url && old.ext === item.ext)) found.push(item);
-        }
+      if (!recoverFirstWait && remaining.length && attempts === waits.length && recover) {
+        await recoverRemaining();
       }
       if (remaining.length) {
         recent.set(key, now());

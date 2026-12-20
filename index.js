@@ -400,7 +400,7 @@ function findUsableAiPin(pin, pool, id, config, checks) {
         { subsourceKey: config.subsourceKey, subdlKey: config.subdlKey, targetId: id, label: pin.kind.toUpperCase() }, checks);
 }
 const retryAiPin = require('./core/core-support').aiPinRetry.createPinRetry({
-    waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep
+    waits: [10000, 20000], cooldown: 30 * 60000, budget: 60000, sleep, recoverFirstWait: pinPack.WAIT_MS
 });
 function aiTrackMeta(item) {
     const d = item ? aiPinItem(item) : {};
@@ -2042,10 +2042,16 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                             return hit && { ...hit, ext: pin.kind };
                         }
                     });
-                    if (!hits.some(hit => hit.item._packPin?.startsWith('season:'))) return hits;
-                    if (!showAiAlways()) return [];
-                    const active = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
-                    return hits.filter(hit => active.has(aiPins.tokenOf(hit.pin)));
+                    let accepted = hits;
+                    if (hits.some(hit => hit.item._packPin?.startsWith('season:'))) {
+                        if (!showAiAlways()) return [];
+                        const active = new Set(aiPins.firstSlots(await aiPins.forSeries(finalTargetId)).map(aiPins.tokenOf));
+                        accepted = hits.filter(hit => active.has(aiPins.tokenOf(hit.pin)));
+                    }
+                    const items = accepted.map(hit => hit.item);
+                    appendRecovered(items);
+                    recovered.push(...items);
+                    return accepted;
                 }
             });
             appendRecovered(candidates);
