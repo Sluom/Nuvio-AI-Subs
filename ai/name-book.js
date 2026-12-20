@@ -115,7 +115,7 @@ function maskTags(text) {
   return { masked, tags };
 }
 const geminiMediumThinking = model => /^gemini(?:-|$)/i.test(model)
-  ? { thinkingConfig: { thinkingLevel: model === 'gemini-3.6-flash' ? 'MINIMAL' : 'MEDIUM' } } : {};
+  ? { thinkingConfig: { thinkingLevel: model === 'gemini-3.6-flash' ? 'LOW' : 'MEDIUM' } } : {};
 async function callJson(prompt, keysArray, model, d) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const activeKey = await d.acquireKey(keysArray);
