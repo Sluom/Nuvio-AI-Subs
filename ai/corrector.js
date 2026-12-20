@@ -495,7 +495,7 @@ const isMistralModel = m => {
   return s === 'mistral' || s === 'groq' || s === MISTRAL_MODEL.toLowerCase() || /^(mistral|ministral|open-mistral|magistral|codestral)[-\w.]*$/.test(s);
 };
 const geminiModelFor = m => isMistralModel(m) ? MISTRAL_GEMINI_RESCUE_MODEL : (m || MISTRAL_GEMINI_RESCUE_MODEL);
-const CORRECTOR_MODEL_CHOICES = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'mistral'];
+const CORRECTOR_MODEL_CHOICES = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'mistral', 'gemini-helium', 'gemini-3.7-flash'];
 const selectCorrectorModel = (siteModel, savedModel, batchModel) => CORRECTOR_MODEL_CHOICES.includes(batchModel) ? batchModel : (CORRECTOR_MODEL_CHOICES.includes(savedModel) ? savedModel : (siteModel || MISTRAL_GEMINI_RESCUE_MODEL));
 const mistralClient = createMistralProvider({
   axios, model: MISTRAL_MODEL, keys: process.env.MISTRAL_KEYS,

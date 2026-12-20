@@ -1288,7 +1288,9 @@ const CORRECTOR_PRESETS = [
   { id: 'gemini-3.1-flash-lite', label: '3.1 لايت' },
   { id: 'gemini-3.5-flash-lite', label: '3.5 لايت' },
   { id: 'gemini-3.6-flash', label: '3.6 فلاش' },
-  { id: '', label: 'الافتراضي: اختيار الإضافة' }
+  { id: '', label: 'الافتراضي: اختيار الإضافة' },
+  { id: 'gemini-helium', label: 'Gemini Helium' },
+  { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash' }
 ];
 function currentCorrectorModel() {
   const saved = String(settings.get('corrector_model') || '').trim();
@@ -1355,7 +1357,7 @@ function settingsKeyboard() {
   rows.push([{ text: 'موديل المصحح الأساسي 🧠', callback_data: 'st:cmh' }]);
   const cm = String(settings.get('corrector_model') || '').trim();
   const cp = CORRECTOR_PRESETS.map((m, i) => ({ text: (m.id === cm ? '✅ ' : '') + m.label, callback_data: 'st:cm:' + (m.id ? i : 'd') }));
-  rows.push(cp.slice(0, 2), cp.slice(2));
+  rows.push(cp.slice(0, 2), cp.slice(2, 4), cp.slice(4));
   rows.push([withStyle(tgl('🤖 AI دائماً', settings.get('show_ai_always'), 'a'), 'primary')]);
   return { inline_keyboard: rows };
 }
@@ -1396,8 +1398,9 @@ async function onSettingsCallback(cq) {
   } else if (op === 'cm') {
     if (arg === 'd') r = await settings.clear('corrector_model');
     else {
-      if (!/^[0-2]$/.test(String(arg))) { await answerCb(cq); return; }
-      r = await settings.set('corrector_model', CORRECTOR_PRESETS[Number(arg)].id);
+      const preset = /^[0-9]$/.test(String(arg)) ? CORRECTOR_PRESETS[Number(arg)] : null;
+      if (!preset?.id) { await answerCb(cq); return; }
+      r = await settings.set('corrector_model', preset.id);
     }
   } else if (op === 'a') {
     r = await settings.set('show_ai_always', !settings.get('show_ai_always'));
