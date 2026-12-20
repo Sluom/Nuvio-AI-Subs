@@ -1571,7 +1571,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       if (!group.entries.length) { append([rtl(ext + ' · ما متوفر'), '']); continue; }
       const winner = group.entries.find(r => r.track.track === group.winner && !r.duplicateOf);
       if (winner) {
-        append([rtl((session.type === 'movie' ? 'أفضل ترجمة للفيلم: ' : 'أفضل ترجمة للحلقة بين التراكات المفحوصة: ') + ext + ' ' + winner.track.track + (winner.reason ? ' · ' + winner.reason : ''))]);
+        append([rtl((session.type === 'movie' ? 'أفضل ترجمة للفيلم: ' : 'أفضل ترجمة للحلقة بين التراكات المفحوصة: ') + ext + ' ' + winner.track.track + (Number.isFinite(winner.score) ? ' · ' + latin(winner.score + '/100') : '') + (winner.reason ? ' · ' + winner.reason : ''))]);
       } else {
         append([rtl(ext + (group.compared === 1 ? ' · تراك فريد واحد متاح' : ' · ما انحسم ترشيح الحلقة'))]);
       }
