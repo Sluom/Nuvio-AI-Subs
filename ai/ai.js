@@ -492,7 +492,7 @@ const SAFETY_SETTINGS_OFF = [
   { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' }
 ];
-async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false, signal, takeKey }) {
+async function callGeminiText({ prompt, keysArray, modelName, generationConfig, timeout = 120000, attempts = 4, deadline = Infinity, stopOn429 = false, quiet = false, signal, takeKey, autoThinking = false }) {
   const cleanModel = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   for (let attempt = 0; attempt < attempts; attempt++) {
     const remaining = deadline - Date.now();
@@ -517,7 +517,7 @@ async function callGeminiText({ prompt, keysArray, modelName, generationConfig, 
     try {
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { ...generationConfig, ...geminiMediumThinking(cleanModel) },
+        generationConfig: { ...generationConfig, ...(autoThinking ? {} : geminiMediumThinking(cleanModel)) },
         safetySettings: SAFETY_SETTINGS_OFF
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
@@ -1307,6 +1307,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
         maxAttempts: AI_NAME_GUARD_MAX_ATTEMPTS, budgetMs: AI_NAME_GUARD_BUDGET_MS,
         verify: canVerify ? ({model,deadline,signal,prompt}) => withWorkKey({
           modelName:model, deadline, signal, prompt, keysArray, attempts:1, timeout:20000, stopOn429:true, quiet:true,
+          autoThinking: model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite',
           generationConfig:{temperature:0, responseMimeType:'application/json', maxOutputTokens:8192}
         }) : null
       }));
