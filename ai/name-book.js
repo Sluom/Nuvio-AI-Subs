@@ -111,6 +111,11 @@ const geminiMediumThinking = model => {
   const isFlash = /^gemini-(?:\d+(?:\.\d+)*-)?flash(?:$|-(?!lite(?:-|$)))/i.test(model);
   return { thinkingConfig: { thinkingLevel: isFlash || /^gemini-4-hydrogen$/i.test(model) ? 'LOW' : 'MEDIUM' } };
 };
+const geminiNamesThinking = model => {
+  if (/^gemini-(?:\d+(?:\.\d+)*-)?flash-lite(?:-|$)/i.test(model)) return {};
+  if (/^gemini-helium$/i.test(model)) return { thinkingConfig: { thinkingLevel: 'MINIMAL' } };
+  return geminiMediumThinking(model);
+};
 const nameModels = (model, deps) => deps.nameRescueModels || [model];
 const validNameBookReply = value => !!value && ['persons', 'entities', 'ambiguous'].every(field => Array.isArray(value[field]));
 async function callJson(prompt, keysArray, model, d, sliceLabel) {
@@ -129,7 +134,7 @@ async function callJson(prompt, keysArray, model, d, sliceLabel) {
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
             temperature: 0, responseMimeType: 'application/json',
-            ...geminiMediumThinking(activeModel)
+            ...geminiNamesThinking(activeModel)
           },
           safetySettings: d.SAFETY_SETTINGS_OFF
         }, {
@@ -1595,7 +1600,7 @@ ${JSON.stringify(part)}`;
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
             temperature: 0, responseMimeType: 'application/json',
-            ...geminiMediumThinking(model)
+            ...geminiNamesThinking(model)
           },
           safetySettings: SAFETY_SETTINGS_OFF
         }, {
