@@ -15,6 +15,8 @@ const SLICE_SMALL = 100;
 const SLICE_BIG = 300;
 const SMALL_MAX_LINES = 600;
 const CONC = 3;
+const NAME_RESCUE_ROUNDS = 3;
+const NAME_RESCUE_PAUSE_MS = 10000;
 const STRONG_MIN_MARKED = 3;
 const STRONG_MIN_RATIO = 0.5;
 const MEM_MIN_EPS = 2;
@@ -118,8 +120,13 @@ const geminiNamesThinking = model => {
 };
 const nameModels = (model, deps) => deps.nameRescueModels || [model];
 const validNameBookReply = value => !!value && ['persons', 'entities', 'ambiguous'].every(field => Array.isArray(value[field]));
-async function callJson(prompt, keysArray, model, d, sliceLabel) {
+async function callJson(prompt, keysArray, model, d, sliceLabel, round = 1) {
   const rescue = Array.isArray(d.nameRescueModels) && d.nameRescueModels.length > 0;
+  if (rescue) {
+    if (d.nameSliceRounds) round = (d.nameSliceRounds.get(sliceLabel) || 0) + 1;
+    if (round > NAME_RESCUE_ROUNDS) return null;
+    d.nameSliceRounds?.set(sliceLabel, round);
+  }
   const attempts = rescue ? 1 : 3;
   let previous;
   for (const activeModel of nameModels(model, d)) {
@@ -157,6 +164,11 @@ async function callJson(prompt, keysArray, model, d, sliceLabel) {
         if (attempt + 1 < attempts) await d.delay(1500 + Math.random() * 1500);
       }
     }
+  }
+  if (rescue && round < NAME_RESCUE_ROUNDS) {
+    console.log(`[Names retry] batch=${sliceLabel} | round=${round + 1}/${NAME_RESCUE_ROUNDS} | wait=${NAME_RESCUE_PAUSE_MS / 1000}s`);
+    await d.delay(NAME_RESCUE_PAUSE_MS);
+    return callJson(prompt, keysArray, model, d, sliceLabel, round + 1);
   }
   return null;
 }

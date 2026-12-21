@@ -1508,12 +1508,13 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       const sourceKey = JSON.stringify([cacheKey, cues.map(c => c.text)]);
       let work = opts.correctionKeyWork.nameBook;
       if (!work || work.sourceKey !== sourceKey) {
-        work = opts.correctionKeyWork.nameBook = { sourceKey, texts, results: new Map() };
-      } else if (!work.results.size) {
+        work = opts.correctionKeyWork.nameBook = { sourceKey, texts, results: new Map(), rounds: new Map() };
+      } else if (!work.results.size && !work.rounds.size) {
         work.texts = texts;
       }
       texts = work.texts;
       namesDeps.nameSliceResults = work.results;
+      namesDeps.nameSliceRounds = work.rounds;
     }
     return buildNameBook(texts, keysArray, namesModel, namesDeps, [], Math.min(namesWorkers, Math.max(1, modelKeyCount(keysArray, namesModel))))
       .catch(e => { console.log(`[مصحح] تعذر بناء قاموس الأسماء: ${e && e.message}`); return null; });
