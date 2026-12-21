@@ -235,7 +235,6 @@ async function loadPinsDoc(targetId) {
     return { pinKey, doc: doc || null };
 }
 
-// Compare the real requested URL, never the track number or a path on another provider.
 async function araRequestedSource(targetId, kind, url) {
     const { doc } = await raceMs(loadPinsDoc(targetId), ALT_ITEM_TIMEOUT_MS);
     const matches = (Array.isArray(doc?.[kind]) ? doc[kind] : []).filter(item => {
@@ -590,8 +589,6 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         } finally {
             if (aiTask) aiGate.end(aiTask);
             if (isAra) {
-                // Keep queued/running correction and its asynchronous writes
-                // inside the same deletion fence.
                 await Promise.all(araWrites);
                 araClear.end(targetId);
             }
@@ -605,7 +602,6 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
     return queued;
 }
 
-// Only the explicitly rescued slot may take precedence over a frozen episode order.
 function applyRescuedSlots(frozen, fresh) {
     if (!fresh.some(item => item?._packPin)) return frozen;
     const result = frozen.slice();
@@ -1244,7 +1240,6 @@ function playerLabel(sub, kind, fmt, number, site, sourceId) {
     return { id, title, site: PLAYER_SITES[provider] || provider, sourceId: key || '', sourceLang, number };
 }
 
-// Older batch lists contain stream paths and pre-existing track names.
 function savedPlayerLabel(track, counts) {
     const url = new URL(track.url);
     const stream = /\/stream-(ara|raw)\.(srt|ass)$/.exec(url.pathname);
@@ -1295,7 +1290,6 @@ function englishAiPools(...providers) {
             try { url = subtitleUrl(sub.url).href; } catch { continue; }
             group.push({ ...sub, url, ext });
         }
-        // Keep the clean/SDH order within each provider, not across providers.
         group.sort((a, b) => Number(isHearingImpairedSub(a)) - Number(isHearingImpairedSub(b)));
         for (const sub of group) {
             if (!pools[sub.ext].some(existing => existing.url === sub.url)) pools[sub.ext].push(sub);
@@ -1432,7 +1426,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     targetId = targetId.replace(/[.\s]+$/, '');
     const baseUrl = getBaseUrl(req);
     let finalTargetId = targetId;
-    // Episode ratings load while the list is built, so the badge is ready when a track is opened.
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
         const araGenerations = new Map();
@@ -1510,7 +1503,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                         url: baseUrl + '/' + req.shortId + '/external-sub/' + t._id + '.' + t.value.ext
                     })));
                 }
-            } catch { /* Keep public tracks available during a library outage. */ }
+            } catch {  }
         }
         return res.json(body);
     }
@@ -1722,7 +1715,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const pinnedEnglish = site => managedPins.some(pin => pin.site === site && pin.lang === 'eng');
         let subdlSubs = [], subsourceSubs = [];
         const extSubs = [];
-        // Only clean English OS tracks and the selected Hebrew tracks satisfy the ordinary search.
         const needExternal = !skipForeignExt && hebrewSubs.length + osClean.filter(isEng).length < WANTED_TRACKS;
         if (needExternal || pinnedEnglish('subdl') || pinnedEnglish(TSUBDL) || pinnedEnglish('subsource')) {
             const safe = run => Promise.resolve().then(run).catch(() => { foreignLookupFailed = true; return []; });
@@ -1941,7 +1933,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
             return { selected, missing };
         }
-        // Pin-only results must not fill ordinary slots or change the fallback order.
         const pinPools = { srt: pools.srt.slice(), ass: pools.ass.slice() };
         if (pinnedEnglish('subdl') || pinnedEnglish(TSUBDL) || pinnedEnglish('subsource')) {
             const extra = englishAiPools(subdlSubs, subsourceSubs);
@@ -1954,7 +1945,6 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const formats = new Set((await Promise.all(['srt', 'ass'].map(async ext => {
                 const inputs = ext === 'srt' ? [...hebrewSubs, ...english.srt] : english.ass;
                 const count = await aiSlots.availableCount(aiSlotKey(finalTargetId, ext, addonCfg), inputs, unavailable[ext]);
-                // An explicitly pinned legacy release still needs its own lookup.
                 const legacyPin = managedPins.some(pin => pin.kind === ext && pin.site === 'os_legacy' &&
                     !verified.some(item => item.ext === ext && aiPins.matches(pin, item)));
                 return count < WANTED_TRACKS || legacyPin ? ext : null;
@@ -2122,12 +2112,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     }
 });
 
-// When the badge shows. Default: 2 minutes, at minute 1 and at the middle of the file.
-// TV player: 4 minutes, at minute 1, at the middle and at 80% of the file.
 const BADGE_DEFAULT = { len: 120, fractions: [.5] };
 const BADGE_TV = { len: 240, fractions: [.5, .8] };
-// The TV fetches subtitles with a desktop Chrome User-Agent, the phone app with "Nuvio/<version>".
-// EPISODE_RATING_TV_UA replaces the pattern (a regular expression); "off" gives everybody the default schedule.
 const TV_UA = /Windows NT 10\.0.*Chrome\/\d+/i;
 function isTvPlayer(req) {
     const ua = String(req && req.headers && req.headers['user-agent'] || '');
@@ -2137,13 +2123,11 @@ function isTvPlayer(req) {
     if (!raw) return TV_UA.test(ua);
     try { return new RegExp(raw, 'i').test(ua); } catch { return false; }
 }
-// Only windows that fit inside the file and do not run into the next one are kept.
 function badgeStarts(duration, plan) {
     const fit = [60, ...plan.fractions.map(f => Math.floor(duration * f))].filter(t => t + plan.len <= duration);
     return fit.filter((t, i) => i === fit.length - 1 || t + plan.len <= fit[i + 1]);
 }
 
-// Insert the badge only in the playback copy, in the script's own coordinate system.
 function addEpisodeBadge(body, info, trace, plan = BADGE_DEFAULT) {
     if (!info || typeof body !== 'string' || body.includes(',NuvioIMDb,')) return body;
     const section = /^\[Events\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/im.exec(body);
@@ -2172,8 +2156,6 @@ function addEpisodeBadge(body, info, trace, plan = BADGE_DEFAULT) {
     const base = '\\r\\fnArial\\fscx100\\fscy100\\fsp0\\frz0\\i0\\u0\\s0\\alpha&H00&';
     const shade = '\\3c&H000000&\\4c&H000000&\\bord' + (size * .035).toFixed(2) + '\\shad' + (size * .055).toFixed(2);
     const votes = info.votes >= 1e6 ? Math.floor(info.votes / 1e6) + 'm' : info.votes >= 1000 ? Math.floor(info.votes / 1000) + 'k' : String(info.votes);
-    // Default: one plain text line. Players without libass strip the {tags} and still show "IMDb 8.5",
-    // while a vector box (\p1) would be printed as raw text there. EPISODE_RATING_BOX=1 opts into the box.
     const texts = process.env.EPISODE_RATING_BOX === '1' ? [
         '{' + base + pos(0,0) + '\\bord0\\shad0\\1c&H18C8F5&\\p1}m 0 0 l ' + boxW + ' 0 ' + boxW + ' ' + size + ' 0 ' + size,
         '{' + base + pos(size*.17,0) + '\\b1\\bord0\\shad0\\1c&H000000&\\fs' + size + '}IMDb',
@@ -2199,17 +2181,12 @@ function addEpisodeBadge(body, info, trace, plan = BADGE_DEFAULT) {
 
 const SRT_BADGE_MARK = '<font color="#F5C818"><b>IMDb</b></font>';
 
-// Experiment: a libass-based player honours the ASS scale tag inside an SRT cue and draws the badge smaller, while a
-// player with its own renderer simply drops the tag. The tag must sit in its own {} group after {\an7}: merged into
-// one group it breaks the top-left position. EPISODE_RATING_SRT_SCALE=100 (or off) gives exactly the previous output.
 function srtBadgeScale() {
     const raw = process.env.EPISODE_RATING_SRT_SCALE;
     const n = raw === undefined || raw === '' ? 67 : Number(raw);
     return Number.isFinite(n) && n >= 30 && n < 100 ? Math.round(n) : 0;
 }
 
-// SRT has no coordinates of its own, so the badge is a cue pinned to the top-left with the widespread {\an7} tag;
-// colors come from <font>. Cues are kept in time order and renumbered.
 function addEpisodeBadgeSrt(body, info, trace, plan = BADGE_DEFAULT) {
     if (!info || typeof body !== 'string' || body.includes(SRT_BADGE_MARK)) return body;
     const bom = body.startsWith('\uFEFF') ? '\uFEFF' : '';
@@ -2263,7 +2240,6 @@ async function playbackAss(body, target, tmdbKey, srt, req, context) {
         trace.delivery = 'badge_processing_failed';
         return body;
     } finally {
-        // The player's own User-Agent, to learn from real logs which app and device fetched the track.
         const ua = req && req.headers && req.headers['user-agent'];
         if (ua) trace.ua = String(ua).replace(/\s+/g, ' ').slice(0, 120);
         console.log('[IMDb] ' + JSON.stringify(trace));
@@ -2402,7 +2378,6 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         cached = undefined;
     }
     if (!isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version())) return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
-    // /get completion resumes ARA's existing line maps, not a finished job.
     const resumeAra = isCorrector && req.query.nopf === '1' && req.query.araresume === '1' &&
         /^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(req.socket?.remoteAddress || '');
     if (resumeAra && cached?.complete === false) {
@@ -2415,8 +2390,6 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         }
     }
     const retryAi = !isCorrector && req.query.nopf === '1' && req.query.airetry === '1';
-    // A retry after a failed download is not a resumed translation. After
-    // restart, the handler detects prior work from durable state/cached rows.
     const resumeFromPartial = retryAi && cached?.complete === false;
     if (retryAi && (cached?.status === 'failed' || (cached?.complete === false && !aiGate.active.has(primaryCacheKey)))) {
         delete translationCache[primaryCacheKey];
@@ -2444,14 +2417,12 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
             if (dispatchOwner) {
                 if (typeof dispatchOwner !== 'string' || !await tgbot.batchDispatch(dispatchOwner)) return batchPaused();
                 batchEpisode = await tgbot.holdBatchEpisode([label, targetId, trackNum].join('|'));
-                if (!batchEpisode) return wait(); // a previous server still owns this exact episode/track
+                if (!batchEpisode) return wait();
             }
             let storedKey = primaryCacheKey;
             let stored = await db.loadDoc('job', primaryCacheKey);
             if (araGeneration && stored?.ara?.generation !== araGeneration) stored = null;
             if (!araBlocked() && araGeneration && primaryCacheKey !== legacyUrlCacheKey && !stored?.content) {
-                // This is the first opportunity to identify a legacy URL-keyed
-                // result that was not discoverable when /clear ran.
                 const deleted = await db.deleteDoc('job', legacyUrlCacheKey);
                 if (deleted < 0) console.log('[ARA clear] could not remove a legacy result | ' + targetId);
             }
@@ -2481,8 +2452,6 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                     const aiEnabled = !isCorrector && showAiAlways();
                     const resumeManaged = retryAi && aiModelSupported(cfg.batchCorrectorModel);
                     const managedAi = aiEnabled || resumeManaged;
-                    // Off keeps the historical translation model; an existing
-                    // managed notification may still resume its original model.
                     const selection = selectAiModel(managedAi, cfg.translationModel,
                         aiEnabled ? settings.get('corrector_model') : '', managedAi ? cfg.batchCorrectorModel : '');
                     if (!isCorrector) console.log('[AI model] ' + selection.model + (selection.unsupported ? ' (إعداد AI غير مدعوم، استخدمت 3.1 Lite)' : ''));
@@ -2494,8 +2463,6 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                         url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item) } : null;
                     const batchDispatch = dispatchOwner ? await tgbot.batchDispatch(dispatchOwner) : null;
                     if (dispatchOwner && !batchDispatch) return batchPaused();
-                    // The database/cache lookup above can overlap another request.
-                    // Retain the original in-process gate for all streams.
                     if (dispatchOwner && (translationCache[primaryCacheKey] || araBlocked() ||
                         !isCorrector && (aiGate.blocked(targetId) || aiEpoch !== aiGate.version()))) return wait();
                     const queued = startTranslationJob({
@@ -2506,7 +2473,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                     });
                     if (queued && batchEpisode) {
                         const ticket = batchEpisode;
-                        batchEpisode = null; // keep ticket while queued or running, including across a Deploy overlap
+                        batchEpisode = null;
                         void queued.finally(() => ticket.release()).catch(() => {});
                     }
                 }

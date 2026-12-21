@@ -15,7 +15,6 @@ const { performance } = require('node:perf_hooks');
 
 const timestamp = '[0-9]{2,}:[0-5][0-9]:[0-5][0-9][,.][0-9]{3}';
 const timeLine = new RegExp('^(\uFEFF?[ \\t]*)(' + timestamp + ')([ \\t]*-->[ \\t]*)(' + timestamp + ')([ \\t]*(?:X1:[0-9]+[ \\t]+X2:[0-9]+[ \\t]+Y1:[0-9]+[ \\t]+Y2:[0-9]+[ \\t]*)?)$');
-// Split using captured EOLs so offsets refer to the untouched string.
 function scan(text, collectText = false) {
   const lines = text.split(/(\r\n|\n|\r)/);
   const rows = [];
@@ -34,7 +33,6 @@ function scan(text, collectText = false) {
     const first = offset;
     let last = first;
     while (i < lines.length && lines[i].trim()) {
-      // A missing separator makes the next time boundary ambiguous.
       if (/^[ \t]*[0-9]+:[0-9]+:[0-9]+.*-->/.test(lines[i])) return null;
       last = offset + lines[i].length;
       advance();
@@ -69,8 +67,6 @@ function visibleCount(text) {
     .replace(ignored, c => /[\n\t\r\u0085\u200c\u200d\ufe0e\ufe0f\u{e0020}-\u{e007f}]/u.test(c) ? c : '')
     .replace(/[\p{White_Space}\uFEFF]/gu, c => c === '\n' ? c : ' ')
     .replace(/ +/g, ' ').replace(/ *\n */g, '\n').trim();
-  // In this restricted ASCII/Arabic set every non-mark is one grapheme.
-  // Keep the general path for joining scripts, emoji and other clusters.
   if (/^[\x20-\x7e\n،؛؟\u0620-\u063f\u0641-\u065f\u0660-\u066f\u0670-\u06d3]*$/u.test(visible)) {
     return visible.replace(/\p{M}/gu, '').length;
   }
@@ -84,7 +80,6 @@ function compute(charCount, duration, gap) {
   const rounded = charCount - mod + (mod >= 3 ? 5 : 0);
   const target = Math.min(rounded * 50, 7000);
   const needed = Math.max(0, target - duration);
-  // ceil(gap * 2/5) without binary rounding or overflow from multiplying gap.
   const relative = Math.floor(gap / 5) * 2 + Math.ceil((gap % 5) * 2 / 5);
   const reserve = Math.min(rounded * 6, relative);
   return { rounded, target, needed, reserve, extension: Math.max(0, Math.min(needed, gap - reserve)) };
@@ -106,8 +101,6 @@ function nextLimits(rows) {
     const next = right < order.length ? rows[order[right]].start : null;
     for (let i = left; i < right; i++) {
       const id = order[i], own = rows[id].end;
-      // Extending underneath a longer cue enlarges its original overlap.
-      // A tied simultaneous end could also grow both cues' overlap.
       limits[id] = next !== null && own >= earlierEnd && own === end && peers === 1 ? next : null;
     }
     earlierEnd = Math.max(earlierEnd, end);
@@ -185,8 +178,6 @@ function replaceEnds(text, rows, edits) {
   return pieces.join('');
 }
 
-// Independent output check: parse again and walk original/candidate spans,
-// including everything outside the authorized end tokens, byte for byte.
 function verifyEnds(base, candidate, rows, edits, limits) {
   const output = scan(candidate);
   if (!output || output.length !== rows.length) return false;
@@ -219,8 +210,6 @@ function applyReading(base, plan, ids) {
     const id = ids[i], source = plan.rows[id], row = rows[i];
     if (!source || id <= previous) return fallback;
     previous = id;
-    // The historical renderer may truncate both timestamps to centiseconds.
-    // Preserve its start and never manufacture a different timing alignment.
     const agrees = (a, b) => a === b || a - a % 10 === b;
     if (!agrees(source.start, row.start) || !agrees(source.end, row.end)) return fallback;
     const { needed, extension } = plan.changes[id];
@@ -246,7 +235,6 @@ function applyReading(base, plan, ids) {
     ms: { ...plan.ms, apply, verify } } };
 }
 
-// Restore the exact pre-optimizer SRT from its saved record; no correction or source download.
 function restoreReadingTiming(content, metadata, { originalEnds = false } = {}) {
   if (metadata?.v !== 1 || !Array.isArray(metadata.ends) || digest(content) !== metadata.optimized) return null;
   const rows = scan(content);
@@ -316,7 +304,6 @@ const HEDGE_AFTER_FAILS = 2;
 const GEMINI_PROVIDER_ROUNDS = 3;
 const GEMINI_RESCUE_ROUNDS = 3;
 
-// Mistral requests, key rotation and rate limits.
 const { createHash } = require('crypto');
 
 const parseKeys = raw => [...new Set(String(raw || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean))];
@@ -337,7 +324,6 @@ function retryAfterMs(headers, now = Date.now()) {
   return Number.isFinite(date) ? Math.max(0, date - now) : null;
 }
 
-// Mistral may return the answer as a string or as an array of chunks (text / thinking).
 function contentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return null;
@@ -345,8 +331,6 @@ function contentText(content) {
   return parts.length ? parts.map(c => (typeof c === 'string' ? c : c.text)).join('') : null;
 }
 
-// Fallback for replies whose inner quotation marks were not escaped (invalid JSON). Every line still goes
-// through the corrector's normal word-preservation checks afterwards.
 function lenientIdTexts(raw) {
   const text = String(raw || '').replace(/```(?:json)?/gi, '');
   const re = /\{\s*"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"([\s\S]*?)"\s*\}(?=\s*(?:,\s*\{\s*"id"|\]|$))/g;
@@ -531,10 +515,9 @@ const TRACKS_REV = String(process.env.TRACKS_REV || '').trim();
 const TRACKS_TAG = (TRACKS_REV && TRACKS_REV !== '0') ? '_t' + TRACKS_REV : '';
 const ELLIPSIS_AUTO = true;
 const DROP_DRAWINGS = true;
-// ===== إزاحة ASS (غيّر الرقم من هنا) =====
 const ASS_MARGIN_V_PCT = 10;         // رفع الترجمة عن الحافة السفلية = PlayResY × هذي النسبة %. (القيمة هي المسافة من أسفل الشاشة لأسفل النص). 0 = ما ينلمس. جرّب بين 10 و20
-const ASS_FALLBACK_PLAYRESY = 288;   // إذا الملف ما فيه PlayResY
-const ASS_MAIN_MIN_SHARE = 0.5;      // أقل حصة من أسطر الحوار لازم تغطيها مجموعة الستايلات ذات الحجم الواحد حتى تنرفع الترجمة (0.5 = 50%). الحجم هنا يُقرأ فقط لتمييز ستايلات الحوار ولا يتغيّر
+const ASS_FALLBACK_PLAYRESY = 288;
+const ASS_MAIN_MIN_SHARE = 0.5;
 const TERM_CHARS = '.…!؟?،,؛:';
 const HAS_ARABIC = /[\u0600-\u06FF]/;
 const DASH_RE = /^[-–—]/;
@@ -732,7 +715,6 @@ function prepareForModel(rawText) {
   }
   return out.join('\\N');
 }
-// ASS line/space controls and tatweel do not count as dialogue.
 const hasCorrectionContent = text => /[\p{L}\p{N}]/u.test(text.replace(/\\[Nnh]|ـ/g, ''));
 const prepareCorrectionContext = lines => lines.map(prepareForModel).filter(hasCorrectionContent);
 const QUOTE_CH = /["“”]/g;
@@ -816,8 +798,6 @@ function fixLineParens(line) {
   for (const p of strays.slice().reverse()) {
     const end = wordEndAfter(out, p);
     if (end > p + 1) {
-      // In "(name( word", keep the existing word separator outside the
-      // second pair; tidyParens trims it if it stays just inside the opener.
       const gap = opens === 2 && closes === 0 && strays.length === 2 && p === strays[1] &&
         /^[\p{Script=Arabic}\p{M}]+$/u.test(out.slice(strays[0] + 1, p))
         ? /^[ \t]+(?=\p{Script=Arabic})/u.exec(out.slice(p + 1)) : null;
@@ -1012,8 +992,6 @@ function analyzeEllipsis(cues) {
   const reversed = total >= ELL_MIN_LINES && (countRev || pairsRev) && !(countOk || pairsOk);
   return { total, startN, endN, pairOk, pairRev, reversed };
 }
-// One lease per Gemini request in this correction, including name requests
-// and hedges. A losing hedge keeps its lease until the HTTP request settles.
 function createCorrectionKeyPool(keys) {
   const leased = new Set(), waiters = new Set();
   function release(key) {
@@ -1254,8 +1232,6 @@ function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attem
       .then(m => { priMap = m; check(); });
   });
 }
-// A long phase uses the same Gemini request parser, cooldowns and alternate
-// model. Corrections and follow-ups share slots; a line has one owner at a time.
 async function runLongCorrection(items, keysArray, model, hedge, { context, accept, attempted, notifyCtx, pool }) {
   model = normalizeGeminiModelId(model || 'gemini-3.1-flash-lite');
   const live = keysArray.filter(k => !deadKeys.has(k));
@@ -1274,8 +1250,6 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
         attempted, pool, attemptLimit: 1, onFail: () => { failures++; }
       });
       if (reply.status !== 'api_exhausted') return { ...reply, model: activeModel };
-      // The fast path used to race two models with identical IDs. On long
-      // tracks transfer ownership after the same choke threshold, never race.
       if (hedge && activeModel === model && failures === HEDGE_AFTER_FAILS) {
         activeModel = fallbackModelOf(model);
         console.log(`[Corrector long] sequential fallback ${shortModel(model)} -> ${shortModel(activeModel)} | ${batch.length} lines`);
@@ -1497,14 +1471,10 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
 
   if (fromCache > 0) console.log(`\u200F[كاش الأسطر] ${fromCache} جاهز ⟵ أصحح الباقي (${toDo.length})`);
   
-  // The caller owns this state for the whole track, including outer retries.
-  // Standalone corrections still get an isolated pool.
   const pool = opts.correctionKeyWork
     ? (opts.correctionKeyWork.pool ??= createCorrectionKeyPool(keysArray))
     : createCorrectionKeyPool(keysArray);
   const namesDeps = {
-    // Only ARA's parallel name requests share this lease pool. Let their
-    // existing catch handlers record auth/cooldown before waking other workers.
     axios: {
       post(url, body, config) {
         const key = config.headers['x-goog-api-key'];
@@ -1753,7 +1723,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
           }
         } catch (e) { namesComplete = false; console.log(`[مصحح - حفظ الأسماء] تعذر تصنيف/حفظ الأسماء: ${e && e.message}`); }
       }
-      // No dictionary: still honour the translator's own marks (an empty, incomplete book never unwraps or adds marks).
       if (!book) { book = makeBook(new Map()); book.complete = false; }
       book = applyPins(book, pins);
       outTexts = applyNameBook(propagateNamesT(finalTexts, eligible, kinds, book, tflags), eligible, book, tflags, cues, blocked);
@@ -1786,8 +1755,6 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
       return lines.map((line, n) => {
         if (hint[n] === 'whole') return restoreWholeVoice(sourceLines[n], line, book, true);
         if (words(sourceLines[n]) !== words(line)) return line;
-        // The dash and existing hint establish separate speakers; keep the ordinary
-        // line on the same historical name path without requesting a second classification.
         const source = sourceLines[n], prepared = splitGluedPrefixes(source, line);
         const flags = [translatorFlags(source, prepared, book)];
         const marked = propagateNamesT([prepared], [true], kinds, book, flags);
@@ -1851,7 +1818,6 @@ async function loadSavedOrFetch(url, subsourceKey, targetId, trackNum, sourceWor
     const saved = await db.loadDoc('rawsrt', targetId + '_track' + trackNum + TRACKS_TAG);
     if (saved && saved.text && (!await sourceWork?.pinContinuation ||
         require('../sources/pin-continuity').sameStoredSource(saved.source, await sourceWork.requested))) {
-      // Legacy raw text may belong to an earlier occupant of this slot.
       if (sourceWork) sourceWork.actual = saved.source || null;
       console.log(`\u200F[مصحح] Track ${trackNum}: المصدر من التخزين الدائم`);
       return saved.text;
@@ -1873,7 +1839,7 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
   try {
     reading = work?.source === originalText ? work.plan : await readingTiming.streamPlan(originalText, cues);
     if (work) { work.source = originalText; work.plan = reading; }
-  } catch { /* Timing optimization must not interfere with correction. */ }
+  } catch {  }
   console.log(startLineOf('SRT', extraKeys, cues, keysArray, modelName));
   const { texts: finalCorrections, localCues, missing, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels } = await correctAllCues(cues, keysArray, modelName, `${targetId}|${subUrl}`, { round: extraKeys.round, namesModel: extraKeys.namesModel, correctionKeyWork: extraKeys.correctionKeyWork, araGeneration: extraKeys.araGeneration, araWrites: extraKeys.araWrites, notifyCtx: { label: 'ARA-SRT', trackNum: extraKeys.trackNum, targetId } });
   let srtOutput = '';
@@ -1899,7 +1865,7 @@ async function handleCorrectionSrt(subUrl, keysArray, modelName, userTmdbKey, ta
     try {
       optimized = readingTiming.applyReading(srtOutput, reading.plan, readingIds);
       readingTiming.logReading(optimized.stats);
-    } catch { /* Keep the normal rebuild if verification cannot complete. */ }
+    } catch {  }
   }
   return { content: optimized.content, ...(optimized.readingTiming ? { readingTiming: optimized.readingTiming } : {}), missing, total: cues.length, failed: false, rejected, failInfo, spellInfo, namesComplete, lastModel, attemptedModels };
 }
@@ -1916,8 +1882,6 @@ function voiceSourceUrl(source, item) {
   try { parsed = subtitleUrl(item.url); } catch { return null; }
   const host = parsed.hostname, under = domain => host === domain || host.endsWith('.' + domain);
   const itemSite = voiceSourceSite(item.site);
-  // Earlier saved TOP rows used the mixed SubDL identity. Match that legacy
-  // identity only on the actual TOP host, with the existing ID/uploader checks.
   const legacyTop = host === 'subdl.strem.top' && ['subdl', TSUBDL].includes(site) &&
     ['subdl', TSUBDL].includes(itemSite);
   if (site !== itemSite && !legacyTop) return null;
@@ -1930,8 +1894,6 @@ function voiceSourceUrl(source, item) {
     (site === 'opensubtitles' && /^(?:dl|subs\d*)\.strem\.io$/.test(host)) ||
     (site === 'wyzie' && under('wyzie.io'));
   if (!providerMatches) return null;
-  // Old official rows can lack playerSourceId. Use the complete numeric
-  // archive ID from a known provider path, never only the first half of a ZIP ID.
   const archive = official && /(?:^|\/)(\d+(?:-\d+)?)(?=(?:\.(?:zip|srt|ass|ssa|gz))?\/?(?:download)?$)/i.exec(parsed.pathname)?.[1];
   if (archive && /^\d+(?:-\d+)?$/.test(id) && archive !== id) return null;
   if (String(item.id || archive || '') !== id) return null;
@@ -1947,7 +1909,6 @@ async function readStoredVoiceBook(targetId, ara, jobKey, ext) {
     const book = await readRef(ara.voiceBook);
     if (book) return book;
   }
-  // Only a URL-keyed legacy result identifies its name map without guessing a track slot.
   const start = 'ARA-' + ext.toUpperCase() + '_' + targetId + '_', end = '_' + CORRECTOR_REV + TRACKS_TAG;
   if (jobKey?.startsWith(start) && jobKey.endsWith(end)) {
     const url = jobKey.slice(start.length, -end.length);
@@ -1974,13 +1935,11 @@ async function readStoredVoiceBook(targetId, ara, jobKey, ext) {
     return [{ url: params.get('url') || '', site: item.source || item.player?.site,
       id: item.player?.sourceId, uploader: item.player?.uploader }];
   }));
-  // Multiple different URLs with the same metadata are not evidence of the exact name map.
   if (historyUrls.size !== 1) return null;
   const url = historyUrls.values().next().value;
   return pinUrls.has(url) ? null : fromUrl(url);
 }
 
-// Keep the historical public API and read-only lookup in the corrector.
 function renderStoredAra(content, ext, targetId, ara, jobKey, context = {}) {
   return applyStoredAraFixes(content, { ...context, format: ext, targetId, ara, jobKey },
     { db, validAraId, readStoredVoiceBook });

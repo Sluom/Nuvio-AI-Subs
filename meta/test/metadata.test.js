@@ -55,7 +55,6 @@ test('same seasons on both sides: ratings are matched by season and episode numb
 });
 
 test('different season layouts are aligned by order of aired episodes, like Nuvio', () => {
-    // The addon splits the show in two seasons; the rating service keeps one long season.
     const external = [1, 2, 3, 4].map(e => ep(1, e, 5 + e, '2020-01-0' + e));
     const addon = [{ season: 1, episode: 1, released: '2020-01-01T00:00:00.000Z' }, { season: 1, episode: 2, released: '2020-01-02T00:00:00.000Z' },
         { season: 2, episode: 1, released: '2020-01-03T00:00:00.000Z' }, { season: 2, episode: 2, released: '2020-01-04T00:00:00.000Z' }];
@@ -212,7 +211,6 @@ test('the service address can be overridden but must be a web address', () => {
 });
 
 test('anime asked by absolute number is mapped back to the numbering Nuvio shows', async () => {
-    // Nuvio shows 3 seasons (3 + 3 + 2 episodes); the addon asks "tt:1:N" with N counted over all seasons.
     const addon = [];
     for (const [s, n] of [[1, 3], [2, 3], [3, 2]]) for (let e = 1; e <= n; e++) addon.push({ season: s, episode: e, released: '2020-0' + s + '-0' + e });
     const layout = _test.layoutOf(addon);
@@ -222,7 +220,6 @@ test('anime asked by absolute number is mapped back to the numbering Nuvio shows
     assert.equal(_test.fromAbsolute(9, layout), null);
     assert.equal(_test.fromAbsolute(2, layout), null, 'a real season-one number is never remapped');
 
-    // The rating service keeps one long season of 8 episodes, rated 1..8 in order.
     const ratings = [{ season_number: 1, episodes: Array.from({ length: 8 }, (_, i) => ({ season_number: 1, episode_number: i + 1, vote_average: 6 + i / 10, air_date: '2020-01-0' + (i + 1) })) }];
     mockHttp({ ratings, addon });
     const nuvio = {};

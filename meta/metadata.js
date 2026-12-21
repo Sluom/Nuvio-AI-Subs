@@ -809,7 +809,6 @@ const tmdb = (() => {
     } catch (e) { return ''; }
   }
   const showIds = new Map();
-  // IMDb series id -> TMDB show id (the mapping does not depend on whose key asked).
   async function findShowId(imdbId, userKey) {
     if (!/^tt\d{5,12}$/.test(imdbId || '')) return null;
     const hit = showIds.get(imdbId);
@@ -839,21 +838,17 @@ if (require.main === module) {
   })();
 }
 
-// episodeRating.js
 function initEpisodeRating() {
 'use strict';
-// Episode ratings the way Nuvio gets them: a SeriesGraph-style service keyed by the TMDB show id,
-// GET {base}/shows/{tmdbId}/season-ratings, aligned to the addon's own episode list by air date
-// when the two numbering schemes differ (port of Nuvio's alignEpisodeRatings).
 const axios = require('axios');
 const { tmdb } = module.exports;
 
 const TARGET = /^(tt\d{5,12}):(\d{1,3}):(\d{1,4})$/;
 const DAY_MS = 86400000;
-let waitMs = 2800;               // the longest a player request waits for a cold lookup
+let waitMs = 2800;
 const TTL_OK_MS = 2 * 3600000;
-const TTL_EMPTY_MS = 15 * 60000; // the service answered but has nothing usable for this show
-const TTL_FAIL_MS = 90000;       // the service could not be reached
+const TTL_EMPTY_MS = 15 * 60000;
+const TTL_FAIL_MS = 90000;
 const BREAKER_AFTER = 3;
 const BREAKER_MS = 3 * 60000;
 const MAX_SHOWS = 200;
@@ -878,7 +873,6 @@ const int = v => {
 };
 const key = (s, e) => s + ':' + e;
 
-// "YYYY-MM-DD" (or a longer ISO stamp) -> whole days since 1970, or null.
 function airDay(value) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || '').trim().slice(0, 10));
     if (!m) return null;
@@ -887,8 +881,6 @@ function airDay(value) {
     return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3] ? Math.floor(t / DAY_MS) : null;
 }
 
-// The service answers [{season_number, episodes:[{episode_number, vote_average, air_date?, num_votes?}]}].
-// Zero or absent rating means "not rated yet". Field names are read tolerantly.
 function parseSeasons(data) {
     const seasons = Array.isArray(data) ? data : Array.isArray(data?.seasons) ? data.seasons : null;
     if (!seasons) return null;
@@ -919,8 +911,6 @@ function groupByDay(list) {
     return map;
 }
 
-// addonEpisodes: [{season, episode, released}] from the addon's own episode list (Cinemeta, what Nuvio shows).
-// externalEpisodes: parseSeasons() output. Returns { map: "s:e" -> {score, votes}, mode }.
 function align(addonEpisodes, externalEpisodes, today) {
     const byNumber = new Map();
     for (const ep of externalEpisodes) if (ep.score != null) byNumber.set(key(ep.season, ep.episode), { score: ep.score, votes: ep.votes });
@@ -959,7 +949,6 @@ function align(addonEpisodes, externalEpisodes, today) {
     return build(pairs, 'air_date');
 }
 
-// Season -> { count, eps } from the addon's own episode list.
 function layoutOf(addon) {
     const layout = new Map();
     for (const a of addon || []) {
@@ -970,8 +959,6 @@ function layoutOf(addon) {
     return layout;
 }
 
-// Anime requests arrive as "tt:1:N" with N counted across all seasons. This is the exact inverse of the
-// addon's own season -> absolute conversion (episodes of earlier seasons + episode), back to Nuvio's numbering.
 function fromAbsolute(n, layout) {
     let before = 0;
     for (const season of [...layout.keys()].sort((a, b) => a - b)) {
@@ -1012,7 +999,6 @@ function failure(trace, e) {
     if (!e?.response || e.response.status >= 500) { if (++failures >= BREAKER_AFTER) breakerUntil = deps.now() + BREAKER_MS; }
 }
 
-// Loads one show once: TMDB id, the whole season-ratings list and the addon's episode list.
 async function loadShow(imdb, tmdbKey, trace) {
     const started = deps.now();
     const done = (map, ttl, extra) => { trace.ms = deps.now() - started; return { map, ttl, ...extra }; };
@@ -1053,16 +1039,14 @@ function fresh(imdb) {
     return entry && entry.until > deps.now() ? entry : null;
 }
 
-// Start (or reuse) the lookup without waiting, so it is ready by the time a track is opened.
 function warm(target, tmdbKey) {
     try {
         const m = typeof target === 'string' && TARGET.exec(target);
         if (!m || fresh(m[1]) || !String(tmdbKey || '').trim() || deps.now() < breakerUntil) return;
         start(m[1], tmdbKey).promise.catch(() => {});
-    } catch { /* best effort */ }
+    } catch {  }
 }
 
-// -> { score, votes } or null; `diagnostic` receives a plain object for the log line.
 async function getEpisodeRating(target, tmdbKey, diagnostic) {
     const m = typeof target === 'string' && TARGET.exec(target);
     if (!m) return null;

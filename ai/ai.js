@@ -93,7 +93,6 @@ const GEMINI_CLIENT_HEADER = 'stremio-submaker/1.4.94';
 const MAX_AI_RESPONSE_BYTES = 20 * 1024 * 1024;
 const MAX_MISSING_RETRIES = 3;
 const MAX_RETRY_PASSES = 4;
-// Temporary: rejected cues include full subtitle dialogue in server logs.
 const AI_LOG_REJECTED_LINES = true;
 const AI_NAME_GUARD_ENABLED = true;
 const AI_NAME_GUARD_BATCH_SIZE = 80;
@@ -614,8 +613,6 @@ ${JSON.stringify(items)}`;
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
     try {
-      // Nothing may yield between this snapshot and dispatch. Only these IDs
-      // may be accepted, even if a provider returns earlier rows too.
       const sent = hooks.accepted ? items.filter(it => !hooks.accepted(it.id)) : items;
       if (!sent.length) return { status: 'aborted', map: new Map() };
       const actualContext = hooks.context ? hooks.context(sent) : ctx;
@@ -742,7 +739,6 @@ const MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 1024;
 
-// Provider-owned domains may use regional download hosts. Shared hosting uses exact names only.
 const subtitleDomains = ['opensubtitles.org', 'opensubtitles.com', 'subdl.com', 'subsource.net', 'wyzie.io'];
 const subtitleHosts = new Set([
   'opensubtitles-v3.strem.io', 'dl.strem.io', 'subs.strem.io',
@@ -753,7 +749,6 @@ const subtitleHosts = new Set([
 
 function subtitleUrl(raw, base, external = false) {
   if (typeof raw !== 'string' || !raw.trim()) throw new Error('عنوان ترجمة غير صالح');
-  // Some older clients escaped the entire URL in addition to query-string encoding.
   if (!base && /^https?%3a%2f%2f/i.test(raw)) raw = decodeURIComponent(raw);
   const url = new URL(raw, base);
   const host = url.hostname;
@@ -793,12 +788,10 @@ function lookupSubtitleHost(host, options, callback) {
   });
 }
 
-// The DNS check is the lookup used by the socket for each new connection.
 const subtitleHttpAgent = new (require('node:http').Agent)({ lookup: lookupSubtitleHost });
 const subtitleHttpsAgent = new (require('node:https').Agent)({ lookup: lookupSubtitleHost });
 
 const SUBDL_DIRECT_UA = 'SubSense/2.0';
-// Only unsigned archives on the official CDN use the SubSense direct method.
 function isDirectSubdlArchive(url) {
   return url.origin === 'https://dl.subdl.com' &&
     /^\/subtitle\/\d+-\d+\.zip$/i.test(url.pathname) &&
@@ -808,13 +801,11 @@ function isDirectSubdlArchive(url) {
 async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes = MAX_DOWNLOAD_BYTES, external = false, subdlKey = '') {
   let url = subtitleUrl(rawUrl, undefined, external);
   const directSubdl = !external && isDirectSubdlArchive(url);
-  // Only a direct official SubDL download may use the caller's key. Never put it in a URL.
-  const sdKey = ''; // Temporary SubDL anonymous-download test.
+  const sdKey = '';
   let requestHeaders = directSubdl
     ? { 'User-Agent': SUBDL_DIRECT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' }
     : { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
-    // Use the official anonymous download route; keep every non-key query parameter intact.
     if (url.origin === 'https://dl.subdl.com' && url.searchParams.has('api_key')) {
       url.search = url.search.slice(1).split('&').filter(part => !new URLSearchParams(part).has('api_key')).join('&');
     }
@@ -949,17 +940,14 @@ function unpackSubtitle(buffer, epInfo) {
 async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey = '') {
   const ssKey = String(subsourceKey || '').trim();
   const sdKey = /^https:\/\/dl\.subdl\.com\//i.test(decodedUrl) ? String(subdlKey || '').trim() : '';
-  // Account-specific in-flight requests and 429s must not be reused with another key.
   const cacheKey = sdKey ? JSON.stringify([decodedUrl, createHash('sha256').update(sdKey).digest('hex')]) : decodedUrl;
   const isOsOrg = /^https?:\/\/dl\.opensubtitles\.org\//i.test(decodedUrl);
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
-  // Match the original provider host, not the User-Agent or a redirect target.
   const logHost = new URL(decodedUrl).hostname;
   const quietDownloadLog = logHost === 'subdl.com' || logHost.endsWith('.subdl.com') ||
     logHost === 'subdl.strem.top' || logHost === 'subdl-stremio.vercel.app';
   const directSubdl = isSubdl && isDirectSubdlArchive(new URL(decodedUrl));
-  // Do not rotate user agents or reattempt a refused anonymous archive request.
   const agents = directSubdl ? [SUBDL_DIRECT_UA]
     : isOsOrg ? ['VLSub 0.10.3', 'TemporaryUserAgent'] : [BROWSER_UA, 'Mozilla/5.0'];
   const download = async () => {
@@ -985,7 +973,6 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
       }
     }
     if (!res) { throw lastErr; }
-    // An HTTP 200 error page must not occupy the success cache.
     if (isSubdl && (!res.length || /^\s*(?:<!doctype\s+html|<html\b|\{\s*"(?:error|status|message)")/i.test(res.subarray(0, 512).toString('utf8')))) {
       throw new Error('Invalid SubDL response');
     }
@@ -1035,7 +1022,6 @@ function getLineCache(key) {
   }
   return lineCaches.get(key);
 }
-// Used by the Arabic corrector's episode clear; normal AI never calls it.
 function dropLineCaches(matches) {
   const dropped = [];
   for (const [key, cache] of lineCaches) if (matches(key)) {
@@ -1064,8 +1050,6 @@ function needsTranslation(text, anyScript = false) {
   const t = raw.replace(/<[^>]*>|\{[^}]*\}|\\N|\\n/g, '');
   const visible = decodeSubtitleEntities(t.replace(/\\h/g,''));
   if (anyScript) return /\p{L}/u.test(visible);
-  // Script blocks include punctuation, digits and vowel marks. Test the
-  // visible letters in those same blocks, not the raw Unicode range.
   const letters = visible.replace(/[^\p{L}]|[ـー]/gu, '');
   return /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0900-\u097F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(letters);
 }
@@ -1102,8 +1086,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   let fromCache = 0;
   cues.forEach((c, i) => {
     if (!translatable[i]) { results[i] = c.text; return; }
-    // The existing SDH predicate is deterministic on the original. Re-run
-    // this cheap test instead of storing a blank in the translation cache.
     if (stripSdhCue(c.text).removed) { results[i] = ''; removed.add(i); return; }
     const credit = isSourceCredit(c.text);
     if (credit) sourceCreditIds.add(i);
@@ -1118,8 +1100,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
       cache.delete(i);
     }
     if (credit) {
-      // Keep credits as delivered by the source, outside the AI work queue.
-      // Previously accepted cache rows above retain their existing priority.
       results[i] = c.text;
       translatable[i] = false;
       return;
@@ -1130,7 +1110,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   if (fromCache > 0) console.log(`[كاش الأسطر] ${fromCache} سطر جاهز من قبل، أترجم الباقي (${toDo.length}) فقط.`);
   console.log(`[AI recovery] ${state?.rebuild ? 'rebuild' : resume ? 'resume' : 'new'} | missingBefore=${toDo.length} sdh=${removed.size} invalidCache=${invalidCached.size}`);
   const primary = normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
-  // Keep the external-library any-script entry outside this AI scheduler.
   const scheduled = !anyScript && /^gemini(?:-|$)/i.test(primary);
   let takeKey;
   const modelEvent = ev => {
@@ -1143,8 +1122,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     takeKey = work.takeKey ??= createKeyPool(keysArray, { acquireKey, deadKeys, keyCooldowns });
   }
   const withWorkKey = args => callGeminiText({ ...args, takeKey });
-  // Keep indices and the display cues intact, but do not send credits even
-  // indirectly as neighbouring context, registry evidence or guard context.
   const workCues = sourceCreditIds.size ? cues.map((c,id) => sourceCreditIds.has(id) ? { ...c, text: '' } : c) : cues;
   const { enhancedCastPrompt, annotationSummary, regIndex, sdhRemovedIds } = await analyzeSubtitlesGender({
     cues: workCues,
@@ -1166,7 +1143,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     }
   });
   for (const id of sdhRemovedIds || []) { results[id] = ''; removed.add(id); }
-  // Keep SDH out of model context and the guard, but preserve the cue indices.
   for (const id of removed) cues[id].text = '';
   const formatTranslated = text => {
     let t = normalizeLineBreakArtifacts(text);
@@ -1176,7 +1152,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   let preparation=null;
   if (state && toDo.length) {
     try { preparation=prepareNameGuard(workCues,guardOptions.cast,formatTranslated); }
-    catch { /* optional preparation must not interrupt translation */ }
+    catch {  }
   }
   const lineWrites = [];
   const tTrans = Date.now();
@@ -1263,8 +1239,6 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
   }
   console.log(`[ملخص] أسطر=${cues.length} | للترجمة=${toDo.length} | ناقص=${missing} | تحليل الضمائر: ${annotationSummary} | زمن الترجمة=${secs(Date.now() - tTrans)} | الكلي=${secs(Date.now() - tStart)}`);
   console.log(`[AI recovery] missingAfter=${missing} sdh=${removed.size} rejectedLanguage=${languageRejected.size} invalidCache=${invalidCached.size} fresh=${freshIds.size}`);
-  // The guard checkpoint can only outlive this process safely if its
-  // underlying successful line writes have completed first.
   await Promise.all(lineWrites);
   let texts = cues.map((c, i) => {
     if (removed.has(i)) return '';
@@ -1281,15 +1255,12 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     let restored = 0, referenceOnly = 0;
     const targets = eligible.map((e,id) => {
       if (!e) {
-        // Reuse any existing formatted checkpoint for a cached credit, but
-        // do not put that credit back into local or remote name verification.
         if (translatable[id] && results[id] != null && sourceCreditIds.has(id)) {
           const prior = state.read(id,base[id]);
           if (prior) { texts[id] = prior.text; restored++; }
         }
         return false;
       }
-      // A raw line cache hit is not evidence that this cue reached the guard.
       const prior = state.read(id,base[id]);
       if (!prior) return true;
       texts[id] = prior.text;
@@ -1451,8 +1422,6 @@ async function handleTranslationSrtDetailed(subUrl, keysArray, modelName, userTm
     srtOutput += `${counter}\n${sTime} --> ${eTime}\n${text.trim()}\n\n`;
     counter++;
   });
-  // An SDH-only source has no events left, but must still be served as
-  // a completed result after restart. Do not add a synthetic subtitle cue.
   if (!srtOutput && !missing && removedIds.size) srtOutput = '\n';
   return { content: srtOutput, missing, translatable, lastModel, attemptedModels, total: cues.length, failed: false };
 }

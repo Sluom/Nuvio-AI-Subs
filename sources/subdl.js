@@ -6,8 +6,6 @@ const { requestAioSubDL } = (() => {
 const axios = require('axios');
 const API = 'https://api.subdl.com/api/v1/subtitles';
 
-// AIOsubs-style IMDb search. No alternate account, proxy, challenge handling,
-// download replay or token acquisition. Keep the same caller-owned API key.
 async function requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted }) {
     const params = {
         imdb_id: imdbId,
@@ -29,8 +27,6 @@ async function requestAioSubDL({ key, imdbId, season, episode, isSeries, wanted 
         const data = response.data || {};
         const rows = Array.isArray(data.subtitles) ? data.subtitles : Array.isArray(data.results) ? data.results : [];
         if (!data.status && !rows.length) return [];
-        // AIOsubs accepts a nonempty list without a status flag. Only actual
-        // subtitle rows proceed to the common language/episode/pack filters.
         if (data.status === false) return [];
         return rows;
     } finally {
@@ -91,9 +87,8 @@ function guessFormat(item, url) {
 }
 const cleanPath = p => String(p).split('?')[0];
 const errText = e => `${e?.response?.status || e?.code || ''} ${e?.message || ''}`.trim();
-// Used only by the existing operational AIO failure line.
 let aioErrorSalt;
-try { aioErrorSalt = randomBytes(32); } catch { /* Unrecognized codes stay redacted. */ }
+try { aioErrorSalt = randomBytes(32); } catch {  }
 const codes = new Set(['download_token_required', 'download_limit_exceeded', 'invalid_api_key', 'rate_limit_exceeded', 'too_many_requests',
     'unauthorized', 'forbidden', 'not_found', 'account_suspended', 'invalid_request', 'link_expired',
     'timeout', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
@@ -116,7 +111,6 @@ const knownText = new Map([
 function safeAioErrorCode(v) {
     if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') return null;
     const value = String(v);
-    // Never expose a raw provider error code in the operational log.
     if (codes.has(value)) return value;
     const fixed = knownText.get(value.trim().toLowerCase());
     if (fixed) return fixed;
@@ -436,8 +430,6 @@ async function getSubDL({ imdbId, season, episode, apiKey, languages, includePac
     if (!k) { continue; }
     const previous = seenRows.get(k);
     if (previous) {
-      // Same archive: never download both. Prefer a provider-issued download
-      // token over an unsigned link only when the independent search supplied it.
       if (s._route === 'aio' && previous._route !== 'aio' &&
           s.langCode === previous.langCode && s.hearingImpaired === previous.hearingImpaired && hasDownloadToken(s.url) && !hasDownloadToken(previous.url)) {
         unique[unique.indexOf(previous)] = s;

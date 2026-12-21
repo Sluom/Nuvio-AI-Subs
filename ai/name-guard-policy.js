@@ -1,6 +1,5 @@
 'use strict';
 
-// Read-only AI Name Guard and BEST helpers, preserved from e146eab before ARA rollback.
 
 const AR = '\\u0621-\\u065F\\u0670-\\u06D3';
 
@@ -60,12 +59,8 @@ function splits(k) {
   }
   return out;
 }
-// A confirmed person name that carries a glued prefix is written PREFIX + "name", never "PREFIXname".
-// Kashida (U+0640) joins the prefix to the opening quote, except after a lone و or أ.
 const MARK_CHARS = /[ً-ٰٟـ]/;
-// Whole words that are names or ordinary words by themselves: a prefix is never peeled off these on a guess.
 const standsAlone = (k, raw = null) => DENY_COMBINED.has(k) || (raw == null ? ALWAYS_AMBIG.has(k) : AMBIG_RAW_FORMS.has(rawNorm(raw)));
-// Length of the first n letters of a raw token, with the marks and kashida that belong to them.
 function rawPrefixLength(raw, n) {
   let letters = 0, i = 0;
   for (; i < raw.length; i++) {
@@ -89,8 +84,6 @@ function nameMarkSpans(text, groupQuoteRuns = false) {
     visible += part[0];
     for (let i = 0; i < part[0].length; i++) offsets.push(part.index + i);
   }
-  // Non-Arabic words and numbers anchor quote bounds too; they are never edited.
-  // Replace ASS line separators with same-width blanks only for token discovery.
   const tokenText = groupQuoteRuns ? visible.replace(/\\[Nn]/g, '  ') : visible;
   const tokenPattern = groupQuoteRuns ? /[\p{L}\p{M}]+|[\p{N}]+/gu : TOKEN_RE;
   const words = [...tokenText.matchAll(tokenPattern)].map(m => ({
@@ -110,11 +103,8 @@ function nameMarkSpans(text, groupQuoteRuns = false) {
   const between = (a, b) => /[\p{L}\p{N}]/u.test(tokenText.slice(a.at + a.len, b.at));
   const canShare = (r, i) => r.len >= 2 && i > 0 && i + 1 < runs.length &&
     between(runs[i - 1], r) && between(r, runs[i + 1]);
-  // A closing glyph immediately followed by an opening glyph is a shared boundary.
   const shared = new Set(runs.filter((r, i) => canShare(r, i) &&
     /[”»][“„«]/u.test(visible.slice(r.at, r.at + r.len))).map(r => r.at));
-  // Straight quotes carry no orientation. If collapsing every run leaves an orphan,
-  // a doubled inner boundary between nonempty spans can close one and open the next.
   if ((runs.length + shared.size) % 2) {
     let delimiters = 0;
     for (const [i, r] of runs.entries()) {
@@ -165,8 +155,6 @@ function needsSourceNameMark(raw, book) {
   const entries = book?.map;
   const direct = entries?.get(key);
   if (rawNorm(raw) === 'الآن' || NO_BARE.has(key) || HARD.has(nameKey(raw)) || direct?.ambig) return true;
-  // A stale direct classification is not proof that a glued prefix belongs to the name.
-  // The explicit whole-spelling protections still take precedence over peeling a shorter name.
   if (direct && DENY_COMBINED.has(key)) return false;
   const parts = key.split(' ');
   for (const p of splits(parts[0])) {
@@ -174,12 +162,11 @@ function needsSourceNameMark(raw, book) {
     const base = [p.base, ...parts.slice(1)].join(' ');
     const e = entries?.get(base);
     if (NO_BARE.has(base) || e?.ambig) return true;
-    if (e && DENY_COMBINED.has(p.base)) return false; // a full approved stem beats a shorter inferred one
+    if (e && DENY_COMBINED.has(p.base)) return false;
   }
   return raw[0] === 'أ' && (NO_BARE.has(key.slice(1)) || entries?.get(key.slice(1))?.ambig === true);
 }
 
-// /best receives an exact name span, rather than generating candidate splits.
 const evidenceFunctionWords = new Set(EXCLUDE_EXTRA_RAW.split(/\s+/).map(rawNorm));
 function acceptsNamePrefix(prefix, word, before, after) {
   const bare = rawNorm(prefix);
@@ -197,8 +184,6 @@ function acceptsNamePrefix(prefix, word, before, after) {
   return true;
 }
 
-// Read-only name policy for the additive AI guard; ARA's book and source flags
-// retain their own author-mark policy, including its interrogative-alef rule.
 const AI_NAME_HARD = new Set(EXCLUDE_EXTRA_RAW.split(/\s+/).map(bookKey));
 function nameGuardForms(raw) {
   const key = bookKey(raw);
@@ -215,7 +200,6 @@ function nameGuardForms(raw) {
     const offset = rawPrefixLength(firstRaw, sp.n);
     const prefix = firstRaw.slice(0, offset);
     const shaped = shapePrefix(prefix);
-    // Add only the missing kashida; the guard is not allowed to delete existing glyphs.
     out.push({ key: base, offset, glue: shaped === prefix + 'ـ' ? 'ـ' : '' });
   }
   if (firstRaw[0] === 'أ' && first.length >= 5 && !standsAlone(first, firstRaw) &&

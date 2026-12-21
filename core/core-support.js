@@ -1,9 +1,7 @@
 'use strict';
 const { sourceId } = require('./source-identity');
 
-// ai-slots.js
 function initAiSlots() {
-// Keep backup sources with the same episode, format and provider configuration.
 function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, raceMs }) {
     const cache = new Map();
     const locks = new Map();
@@ -54,8 +52,6 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
 
     async function list(key, candidates, preferred = [], unavailable = new Set(), { ordered = false } = {}) {
         return withState(key, async state => {
-            // Ordered search and its sufficiency check use the same filter.
-            // Rejected candidates must not consume any part of the pool cap.
             const rejected = ordered ? new Set(state.rejected) : null;
             const pool = [];
             const seen = new Set();
@@ -65,7 +61,6 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
                     _osFileId: item._osFileId, _sig: item._sig, name: item.name || item.fileName || item.subtitleFileName || item.title || item.origName });
                 if (pool.length >= maxCandidates + limit) break;
             }
-            // Explicitly pinned hits may be past the normal backup-pool cap.
             for (const { item } of preferred) {
                 if (unavailable.has(item.url) || seen.has(item.url) || rejected?.has(item.url) || (ordered && item._bad)) continue;
                 pool.push({ url: item.url, lang: item.lang, _site: sourceId(item._site), _source: sourceId(item._source),
@@ -181,7 +176,6 @@ function createAiSlots({ db, validate, limit, maxCandidates, searchMs, itemMs, r
 return { createAiSlots };
 }
 
-// ara-clear.js
 function initAraClear() {
 'use strict';
 
@@ -197,7 +191,6 @@ const mapKeys = (id, url, rev) => ({
   names: 'ARB2_names_' + id + '|' + url
 });
 
-// ARA only. Count queued jobs, running jobs and their outstanding writes.
 const active = new Map(), clearing = new Set();
 const epochs = new Map();
 const blocked = id => clearing.has(id);
@@ -238,8 +231,6 @@ async function clear(ids, { rev, tag, jobsInMemory, dropMemory, normalizeUrl }) 
     epochs.set(id, (epochs.get(id) || 0) + 1);
   }
   try {
-    // The old documents have opaque IDs. This durable boundary prevents an
-    // unidentifiable old source from being reused after a process restart.
     if (!await db.markAraCleared(ids, randomUUID())) return { ...result, failed: 1 };
     const foundLists = (await Promise.resolve().then(() => db.savedListsForEpisodes(ids)).catch(() => null)) || [];
     const keys = { jobs: new Set(), lines: new Set(), names: new Set() };
@@ -286,14 +277,12 @@ async function clear(ids, { rev, tag, jobsInMemory, dropMemory, normalizeUrl }) 
 return { clear, blocked, begin, end, isActive: id => active.has(id), version: id => epochs.get(id) || 0, validId, matchJob, lineTarget, mapKeys };
 }
 
-// ai-jobs.js
 function initAiJobs() {
 'use strict';
 const crypto = require('node:crypto');
 const kinds = { srt: 'SRT', ass: 'ASS' };
 const labelOf = ext => kinds[ext];
 const numberOf = (ext, n) => Number(n) - (ext === 'ass' ? 6 : 0);
-// Presentation only. Existing AI pin slots or older messages can already use 1–4.
 const displayTrackNumber = (ext, track, ai) => ai && /^ass$/i.test(ext) && /^(?:[789]|10)$/.test(String(track))
   ? numberOf('ass', track) : track;
 const validId = id => /^(?:tt\d+(?::\d+:\d+)?|kitsu:\d+:\d+)$/.test(String(id));
@@ -384,7 +373,6 @@ function createJobGate() {
 return { labelOf, numberOf, displayTrackNumber, validId, keyOf, fromPath, digest, releaseName, chooseTrack, discover, createJobGate };
 }
 
-// ai-pin-retry.js
 function initAiPinRetry() {
 'use strict';
 
@@ -400,7 +388,7 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now, recove
       let attempts = 0;
       const recoverRemaining = async () => {
         let rescued = [];
-        try { rescued = await recover(remaining, sleep); } catch { /* keep the normal fallback */ }
+        try { rescued = await recover(remaining, sleep); } catch {  }
         for (const { pin, item } of rescued) {
           if (!remaining.includes(pin)) continue;
           remaining = remaining.filter(p => p !== pin);
@@ -415,7 +403,6 @@ function createPinRetry({ waits, cooldown, budget, sleep, now = Date.now, recove
         if (!priority && now() - start + ms > budget) break;
         await sleep(ms);
         attempts++;
-        // Like ARA, priority requests get both attempts even after the normal time budget.
         let sources;
         try { sources = await fetch(remaining, priority ? budget : Math.max(0, budget - (now() - start))); }
         catch { continue; }

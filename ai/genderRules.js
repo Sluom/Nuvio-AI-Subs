@@ -118,8 +118,6 @@ function startGenderCheckpoints(cacheKey, record, deps) {
   const persisted = new Map();
   let writes = Promise.resolve();
   const checkpoint = entries => {
-    // Keep the old annotation algorithm on its original, immutable input
-    // cache. Serialize only the persistence of evolving checkpoint results.
     for (const [id, code] of entries) record.codes.set(id, code);
     if (entries.length && deps.db) writes = writes.then(async () => {
       const delta = entries.filter(([id, code]) => persisted.get(id) !== code);
@@ -800,8 +798,6 @@ async function genderRunState(cacheKey, resume, deps) {
   ]);
   const prior = genderProgress.get(cacheKey);
   const phase = prior?.phase || (persisted?.v === 1 && ['started', 'partial', 'complete'].includes(persisted.phase) ? persisted.phase : null);
-  // Legacy tracks with a registry or valid annotation codes are known to
-  // have done work, even if they predate the progress marker.
   if (phase || resume || annotations.size || registry.length) {
     const saved = new Map([...annotations, ...(prior?.codes || [])]);
     console.log(`[الجندر] استعادة ${saved.size} كود و${registry.length} شخصية بدون طلبات؛ تجاوز إعادة التحليل (${phase || 'legacy-resume'}).`);
@@ -809,8 +805,6 @@ async function genderRunState(cacheKey, resume, deps) {
   }
   const record = { phase: 'started', codes: new Map() };
   rememberGenderProgress(cacheKey, record);
-  // Commit the marker before issuing requests: a replacement instance can
-  // reuse partial checkpoints rather than restarting the whole movie.
   await writeGenderPhase(deps, cacheKey, 'started');
   return { registry, annotations, record, ...startGenderCheckpoints(cacheKey, record, deps), reuse: false };
 }
@@ -1320,8 +1314,6 @@ async function getAnnotations(cues, keysArray, modelName, deadline, castPromptBl
     const c = eff(it.id);
     if (c) view.set(it.id, c);
   }
-  // Persist the effective codes delivered to translation, including local
-  // evidence, without storing any prompt or full source dialogue.
   run.checkpoint([...view]);
   const dist = new Map();
   let useful = 0;
@@ -1497,7 +1489,6 @@ module.exports = {
   logGenderDebug
 };
 
-// Manual evaluation of gender annotations from a Render log.
 const fs = require('fs');
 function readGoldRows(logText) {
   const rows = [];

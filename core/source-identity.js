@@ -9,7 +9,6 @@ function sourceId(value) {
 
 const sourceLabel = value => sourceId(value) === TSUBDL ? TSUBDL_LABEL : value;
 
-// Keep existing list shards and previously issued pin buttons valid.
 const pinKeySite = value => sourceId(value) === TSUBDL ? LEGACY_TSUBDL : value;
 const slotCacheKey = value => typeof value === 'string'
   ? value.split(/([\s,;|]+)/).map(token => token.toLowerCase() === TSUBDL ? LEGACY_TSUBDL : token).join('') : value;

@@ -411,7 +411,6 @@ async function searchGemini({ prompt, deadline, wantJson, grounding, temperature
   if (!ks.keys.length) return { err: ks.err || 'nokeys' };
   const model = S.normalizeGeminiModelId(ks.model);
   const url = S.DEFAULT_GEMINI_API_URL + '/models/' + model + ':generateContent';
-  // Retain the existing ungrounded HTTP 400 retry budget without changing thinking levels.
   let configRetries = isGemini3Id(model) ? (fewerConfigRetries ? 1 : 2) : 0;
   let grounded = !!grounding && groundingBlockedMin() === 0;
   let why = '';
@@ -1146,7 +1145,6 @@ const bestEvidence = (() => {
     return quality.round(Math.max(0,grade-(row.spellingPenalty||0)-(row.sdhPenalty||0)));
   }
 
-  // Map a candidate's time to the reference clock, tolerating different release speeds.
   function alignment(reference, lines) {
     if (reference === lines) return {scale:1, offset:0};
     if (Math.min(reference.length, lines.length) < 20) return null;
@@ -1278,8 +1276,6 @@ const bestEvidence = (() => {
   }
 
 
-  // Compare like evidence with like evidence. A third unaligned track cannot remove
-  // the accuracy comparison between two tracks with a verified common reference.
   function episodePreference(a,b) {
     const same = a.reference && a.reference===b.reference && a.dub===b.dub;
     if (a.metrics && b.metrics) {
@@ -1287,7 +1283,6 @@ const bestEvidence = (() => {
       if (!keys.length) return 0;
       const lead = quality.grade(a,keys,nameKeys).score-quality.grade(b,keys,nameKeys).score;
       if (!keys.includes('names') || !(a.nameEvidence?.limited || b.nameEvidence?.limited)) return lead;
-      // One or two names cannot settle a close contest on their own.
       const other = keys.filter(k => k!=='names');
       return Math.min(lead, quality.grade(a,other).score-quality.grade(b,other).score);
     }
@@ -1326,7 +1321,6 @@ async function bestReferences(type, target, config, language, end) {
   }))).filter(Boolean);
 }
 
-// Select the same episodes across competing sources, favouring verified coverage first.
 function deepEpisodes(catalogs, current) {
   const counts = new Map();
   for (const catalog of catalogs)
@@ -1348,7 +1342,6 @@ function deepEpisodes(catalogs, current) {
   return [far, options[0]].filter(Boolean);
 }
 
-// A bare episode number is usable only when the release identifies a single season.
 function releaseSeason(name) {
   const seasons = [
     ...String(name || '').matchAll(/(?:^|[^a-z0-9])(?:s|season)[ ._-]*(\d{1,3})(?=e\d|[^a-z0-9]|$)/gi)
@@ -1378,7 +1371,6 @@ function episodeCatalog(names, track, session) {
       if (member && n > 0) catalog.set(n + ':' + e, { member, url: track.url, identity: 'pack' });
     }
   if (!catalog.has(season + ':' + episode)) return new Map();
-  // Rebase a verified absolute season-one archive to the requested local season.
   if (session.requested && season === 1 && session.requested.season !== season) {
     const local = new Map(),
       offset = episode - session.requested.episode;
@@ -1530,8 +1522,6 @@ async function evaluateBestTracks(session, progress) {
       const actual = require('../sources/araFetch').resolveEpInfoForUrl(track.url, hint);
       const season = Number(actual.season),
         episode = Number(actual.episode);
-      // The playback extractor historically matches the episode number alone. In a
-      // mixed archive select the exact season and format, or leave it unassessed.
       const candidates = (names || []).filter((name) => shared.zipEpisodeOf(name) === episode);
       if (candidates.length > 1) {
         const members = packEpisodes(names, season, track.ext, releaseSeason(track.name) === season);
@@ -1641,7 +1631,6 @@ async function evaluateBestTracks(session, progress) {
       });
       scoreGroup(entries);
       entries.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
-      // Identical dialogue may come with different provider SDH metadata.
       const represented = new Map();
       for (const { file, index: group } of copies) {
         const r = entries.find((row) => row.track === file.track);
@@ -1750,7 +1739,6 @@ async function evaluateBestTracks(session, progress) {
         }
       }
       const candidates = shortlist.filter((r) => r.score != null && r.additional.some((a) => a.score != null));
-      // Compare source stability only on the same episodes and assessable criteria.
       const sharedIds =
         candidates[0]?.additional
           .filter(
@@ -1771,7 +1759,6 @@ async function evaluateBestTracks(session, progress) {
         r.average = quality.round(scores.reduce((sum, n) => sum + n, 0) / scores.length);
         r.range = quality.round(Math.max(...scores) - Math.min(...scores));
       }
-      // Describe every observed episode as well as the head-to-head comparison.
       const allRows = candidates.flatMap((r) => [r, ...r.additional.filter((a) => a.score != null)]);
       const observedBasis = quality.commonBasis(allRows);
       for (const r of candidates) {
@@ -1785,7 +1772,6 @@ async function evaluateBestTracks(session, progress) {
       const stable = candidates
         .filter((r) => r.average != null && ![r, ...r.additional].some((a) => a.weakMeaning))
         .sort((a, b) => b.average - a.average || a.range - b.range);
-      // Multiple slots can point to the same package, including across-season links.
       const leader = stable[0];
       const rival = leader && stable.find((r) =>
         bestSourceKey(r.track) !== bestSourceKey(leader.track) && sharedIds.some(id => {
@@ -1862,7 +1848,6 @@ function bestSourceKey(track) {
   return sourceId(track.source) + '|' + (packOf(url.href) || url.origin + url.pathname);
 }
 
-// Legacy request eligibility only. It must not add downloads or uploader-detail requests.
 function coverageRequestAccount(value) {
   const id = value?.uploader_id ?? value?.userId ?? value?.user_id ?? value?.id;
   if (Number(id) > 0 && /^\d+$/.test(String(id))) return 'id:' + id;
@@ -1911,7 +1896,6 @@ function coverageRow(item, site, season, fileProof) {
   return row;
 }
 
-// BEST has the selected URL as its identity anchor even for older short numeric IDs.
 const coveragePack = url => packOf(url) || (/\/(\d+)\.(?:zip|srt|ass|ssa)(?:[?#]|$)/i.exec(url || '')?.[1] ?? '');
 const coveragePinStore = { packOf: coveragePack, tokenOf: () => 'best-coverage' };
 
@@ -2007,7 +1991,6 @@ async function scanBestSeasons(session, result, active) {
             if (shouldInspect) {
               const entries = await files(item.url);
               if (entries) {
-                // Preserve BEST's archive/format verification and its existing request gate.
                 fileProof = entries.length ? entries.some(p => coverageFileMatches(p, ext, season, item.coverageSeason === season)) :
                   coverageFileMatches(item.fileName, ext, season, item.coverageSeason === season);
                 formatOK = fileProof;
@@ -2018,7 +2001,6 @@ async function scanBestSeasons(session, result, active) {
           if (exact && formatOK) {
             if (row) status = 'pack';
             else uncertain = true;
-            // Historical request short-circuit, even when local matching rejects the row.
             break;
           }
           const account = accountOf(item);
@@ -2027,7 +2009,6 @@ async function scanBestSeasons(session, result, active) {
           if (!owner || !account || (shouldInspect && !formatOK) || (owner && account === owner && !row)) uncertain = true;
         }
         if (status !== 'pack') {
-          // Use the exact continuity resolver, with observed metadata only: no provider callbacks.
           const known = candidates.some(item => owner && item._pinOwnerKey === owner);
           const resolution = owner && pinContinuity.createResolution(coveragePinStore, { season, episode: 1 });
           const winner = resolution && await resolution.resolve(originPin, candidates);

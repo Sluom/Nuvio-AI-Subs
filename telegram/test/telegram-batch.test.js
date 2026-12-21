@@ -186,7 +186,6 @@ for (const [ai, ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']])
     await f.callback(restarted,'bs:'+runKey,{id:321});
     assert.equal(f.launched.length,1);
     await Promise.all([f.callback(booted,'bs:'+runKey),f.callback(restarted,'bs:'+runKey),f.callback(restarted,'bs:'+runKey)]);
-    // Let the next-episode gap fire, including the stale process's timer.
     t.mock.timers.tick(5);
     await until(()=>f.doc()?.state?.batch.started===2);
     assert.deepEqual(f.launched.map(u=>u.searchParams.get('id')),[id(1),id(2)]);
@@ -543,7 +542,6 @@ for (const [ai,ext] of [[false,'srt'],[false,'ass'],[true,'srt'],[true,'ass']]) 
     const db={getPrimaryDb:async()=>({collection:()=>c})};
     const a=createBatchState(db,C,()=>now), b=createBatchState(db,C,()=>now);
     const rep={key:'bace4321',ai,ext,done:false,text:'pending'};
-    // Reports written by the previous version lack a revision.
     const key='report:'+C+':'+rep.key;
     c.rows.set(key,{_id:key,chat:C,pending:true,report:rep});
     const older=await a.loadReport(rep.key);
@@ -1092,8 +1090,6 @@ test('short tracks hedge only after two HTTP failures and abort the losing reque
   assert.deepEqual(r.calls.map(x=>x.model),[fallback,fallback,model]);
   await tick(t,4000);
   assert.deepEqual(r.calls.map(x=>x.model),[fallback,fallback,model,fallback]);
-  // Keep the original model's third request in flight until the hedge completes.
-  // The transport mock records abort signaling, while the winning result owns writes.
   hold.resolve();
   const result = await settle(t,p);
   assert.equal(result.missing,0);

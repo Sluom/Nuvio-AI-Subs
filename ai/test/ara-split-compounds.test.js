@@ -282,7 +282,6 @@ test('ARA long names: real book intake, SRT and ASS, fresh, saved and legacy map
       await request(++id, expected, ['book','punctuation']);
       await request(id, expected, []);
       if (pinned) continue;
-      // For historical wrapping cases, reprocess with the original input's shape.
       draft = source.includes('\n') ? expected : expected.replaceAll('\n', ' ');
       await request(++id, expected, ['book','punctuation']);
       draft = plain;
@@ -496,7 +495,6 @@ test('ARA occurrence protection: authored whole names win and madda does not tra
   for (const source of ['قال "آلان" إن لفظ آلان وارد في المعجم.',
     'ورد لفظ آلان في المعجم\nثم وصل "آلان" إلى المحطة.',
     '"آلان" حضر في الصباح\nولفظ آلان معروف ثم غادر "آلان".']) {
-    // Simulate the punctuation model moving the marks to the single bare occurrence.
     const draft = source.replaceAll('"آلان"', 'آلان').replace('لفظ آلان', 'لفظ "آلان"');
     assert.equal(occurrence(source,draft,dictionary),source);
     assert.equal(occurrence(source,source,dictionary),source);
@@ -590,7 +588,7 @@ test('ARA voice: restore a confirmed outer envelope and reconcile only evidenced
     assert.equal(nb.restoreWholeVoice(marked,marked,names),marked);
   }
   assert.equal(nb.restoreWholeVoice(s,marked,book),s);
-  assert.equal(nb.restoreWholeVoice(s,marked,null),marked); // don't guess that an unknown parenthesis is a name
+  assert.equal(nb.restoreWholeVoice(s,marked,null),marked);
   assert.equal(nb.restoreWholeVoice(s,'"وصل (بسام في الصباح)."',book),'"وصل (بسام في الصباح)."');
   assert.equal(nb.restoreWholeVoice('"وصل بسام [من بعيد] في الصباح."',
     '"وصل بسام [من بعيد] في الصباح."',book),'"وصل بسام [من بعيد] في الصباح."');
@@ -751,7 +749,7 @@ test('ARA spacing: repair does not swallow the separator after a name on SRT or 
         assert.equal(await run(++id, expected, 1), initial);
       }
       injected = damaged;
-      await run(++id, old, 0); // Legacy raw cues keep their original space; repair of their glyphs is out of scope.
+      await run(++id, old, 0);
       injected = null;
     }
   }

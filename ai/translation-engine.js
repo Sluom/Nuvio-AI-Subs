@@ -9,8 +9,6 @@ function geminiRescueOrder(model) {
   const primary = normalizeRescueModel(model) || LITE_31;
   return [...new Set([primary, HELIUM, LITE_35, LITE_31, FLASH_RESCUE])].slice(0, 4);
 }
-// Only line processing changes models in round two; callers retain the selected
-// model for their existing names/gender work and outer provider round plan.
 function geminiLineRound(model, round) {
   const order = geminiRescueOrder(model);
   return round === 2
@@ -18,7 +16,6 @@ function geminiLineRound(model, round) {
     : { active: order[0], backup: order[1], hedge: true };
 }
 
-// translation-scheduler.js
 function initScheduler() {
 'use strict';
 
@@ -198,11 +195,9 @@ async function scheduleTranslation(items, keys, model, deps) {
 return { scheduleTranslation };
 }
 
-// translation-quality.js
 function initQuality() {
 'use strict';
 
-// Inspect only: callers retain the original subtitle byte-for-byte on success.
 const VISIBLE_BREAKS = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/u;
 const BREAKS = /\r\n|[\n\r\v\f\u0085\u2028\u2029]|\\+[Nn]|<br\s*\/?\s*>/gi;
 const TAGS = /\{\\[^{}\r\n]*\}|<\/?(?:i|b|u|s|font|span|ruby|rt|br|v|c|lang|div|p)(?=[\s>/.])[^<>\r\n]*>|<\d{2}:\d{2}(?::\d{2})?\.\d{3}>/giu;
@@ -215,8 +210,6 @@ const DISPLAY_ENTITIES = {
 };
 const INSPECTION_ENTITIES = /&([a-z][a-z\d]*|#\d+|#x[\da-f]+);/giu;
 function decodeSubtitleEntities(text) {
-  // Decode only the observed forms in an inspection copy. Never run
-  // markup recognition on the decoded result.
   return text.replace(INSPECTION_ENTITIES, (entity, code) => {
     if (code[0] !== '#') {
       const key = code.toLowerCase();
@@ -250,7 +243,6 @@ const VAR = /^[\p{Script=Greek}a-zA-Z]$/u;
 const PRODUCT_CONTEXT = /(?:هاتف|منتج|علامة|شركة|تطبيق|جهاز|إصدار|نظام|حاسوب)\s*$/u;
 const CLITIC = /^(?:[وف][بكل]?|[بكل])?ـ?$/u;
 const CONTROLS = /[\u00ad\u034f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/gu;
-// U+0640 is a letter in Script=Common; ignore it only in the inspection copy.
 const normalized = s => s.normalize('NFKC').replace(CONTROLS, '').replace(/\u0640/g, '');
 
 function inspectLines(text) {
@@ -259,8 +251,6 @@ function inspectLines(text) {
     const withoutTags = line.replace(TAGS,' ').replace(/\\h/g,' ');
     const withoutAddresses = /@|https?:\/\/|www\./iu.test(withoutTags)
       ? withoutTags.replace(ADDRESS,() => { addresses++; return ' '; }) : withoutTags;
-    // NFKC expands these signs to Latin letters (TM, SM, TEL, FAX).
-    // Keep that expansion out of the language-token scan, not the output.
     const display = decodeSubtitleEntities(withoutAddresses).replace(/[™℠℡℻]/gu,' ');
     return normalized(display).split(VISIBLE_BREAKS).map((plain,idx) => ({
       addresses: idx === 0 ? addresses : 0, plain,
@@ -284,8 +274,6 @@ function technical(entry, line, sourceTokens) {
   const sourceExact = sourceTokens.has(token);
   if (caps) return sourceExact && !COMMON_CAPS.has(token.toLowerCase()) ? 'initialism' : false;
   if (!sourceExact) return false;
-  // Retained identifiers and brands are anchored to the source, and normal
-  // title-cased dialogue does not count as an identifier.
   if (/\d/u.test(token) || /^[A-Z0-9]+(?:[-_.][A-Z0-9]+)+$/u.test(token)) return true;
   if (/^[A-Za-z]+[A-Z][A-Za-z]+$/u.test(token)) return true;
   if (!/^(?:[A-Z][a-z]+)(?:[-'][A-Z][a-z]+)*$/u.test(token) || COMMON_CAPS.has(token.toLowerCase())) return false;
@@ -297,7 +285,6 @@ function retainedProductSpans(line, originalPlain) {
   const groups=line.matchAll(/\(([A-Z][A-Za-z0-9+.'’-]*(?: [A-Z][A-Za-z0-9+.'’-]*){1,3})\)/gu);
   for (const m of groups) {
     if (!PRODUCT_CONTEXT.test(line.slice(0,m.index))) continue;
-    // Require the whole case-sensitive phrase at a source word boundary.
     const at=originalPlain.indexOf(m[1]);
     if (at===-1 || WORD.test(originalPlain[at-1] || '') || WORD.test(originalPlain[at+m[1].length] || '')) continue;
     spans.push([m.index+1,m.index+1+m[1].length]);
@@ -318,7 +305,6 @@ function classify(data, originalTokens, originalPlain) {
     if (ar && outside.length === 0) { arabic = true; continue; }
     if (outside.some(c=>HEBREW_OR_HINDI.test(c))) return 'foreign-script';
     if (ar) {
-      // Common joined Arabic conjunction/preposition + Latin identifier.
       const attached = /^([\p{Script=Arabic}ـ]+)([A-Z][A-Z0-9]{1,8})$/u.exec(entry.token);
       if (attached && CLITIC.test(attached[1]) && technical({token:attached[2],at:entry.at+attached[1].length},data.plain,originalTokens)) {
         controls++; continue;
@@ -341,20 +327,14 @@ function classify(data, originalTokens, originalPlain) {
   return { arabic, initialisms, material: controls>0 || data.addresses>0 || symbols };
 }
 
-// Only whole source credits qualify. A model reply cannot create an
-// exemption, and ordinary dialogue, song lyrics or an isolated handle
-// never qualify on the strength of capitalisation or punctuation alone.
 const SUBDL_CREDIT = /^[•·*]?\s*SubDL Subtitles v\d+(?:\.\d+){1,3}\s*[•·*]?$/i;
 const RELEASE_NAME = /^[a-z0-9]+(?:[._-][a-z0-9]+){3,}$/i;
 const RELEASE_QUALITY = /(?:^|[._-])(?:480p|576p|720p|1080[pi]|2160p|4320p|4k)(?=[._-]|$)/i;
 const RELEASE_TYPE = /(?:^|[._-])(?:web[._-]?(?:dl|rip)|blu[._-]?ray|b[dr]rip|hdtv|remux|dvd[._-]?rip)(?=[._-]|$)/i;
-// Bare alphabetic handles must be lowercase and identifier-like.
-// Short bare words such as “Go” are not evidence of uploader metadata.
 const UPLOADER = /^(?:[a-z]{8,64}|(?=[a-z0-9_.-]{2,64}$)(?=.*[\d_.-])[a-z0-9][a-z0-9_.-]*[a-z0-9])$/i;
 const RELEASE_TAIL = /(?:^|[._-])(?:[xh][._]?26[45]|hevc|avc|av1|xvid)(?:-[a-z0-9][a-z0-9_-]{1,39})?(?:\.(?:srt|ass))?$/i;
 const ARTIST = /^\p{Lu}[\p{L}\p{M}\d.'’&-]*(?: \p{Lu}[\p{L}\p{M}\d.'’&-]*){0,5}$/u;
 const SPEECH_PRONOUN = /(?:^| )(?:I|You|He|She|It|We|They)(?:[’']| |$)/u;
-// An otherwise name-shaped tail can still be a following caption command.
 const ARTIST_DIALOGUE_TAIL = /(?:^| )(?:run|leave|wait|stop|listen|move|duck|hide)(?: now| please)?$|(?:^| )(?:go|come|turn|get|look)(?: away| home| back| here| out| down| up| around)(?: now| please)?$/iu;
 const TITLE_CARD = /^(?:"([^"]+)"|“([^“”]+)”|'([\s\S]+)'|‘([^‘’]+)’|«([^«»]+)»)\s+by[ \t]+([^\r\n]+)$/u;
 const SUBDL_BANNER_FONT = /^<font\s+color=(?:"[#\w]+"|'[#\w]+')\s*>([^<>]+)<\/font\s*>$/iu;
@@ -364,9 +344,6 @@ function isSourceCredit(raw) {
   if (typeof raw !== 'string' || raw.length > 600 || /\uFFFD|\p{Surrogate}/u.test(raw)) return false;
   if (!/SubDL|^\s*(?:<i\s*>|\{)|[♪♫♬]|&(?:sung|#983[456]|#x266[abc]);/iu.test(raw)) return false;
 
-  // Do not strip general HTML/ASS here: an inline style may delimit
-  // a second speaker or text outside the credit. Only unwrap whole
-  // credit styling, then reject every remaining markup control.
   const rawText = raw.trim();
   const italicHtml = /^<i\s*>([\s\S]+)<\/i\s*>$/iu.exec(rawText);
   const italicAss = !italicHtml && ASS_ITALIC_START.test(rawText);
@@ -381,7 +358,6 @@ function isSourceCredit(raw) {
   if (parts.some(part => /[<>{}\\]/u.test(part.replace(/\\h/g,'')))) return false;
 
   const decoded = parts.map(part => decodeSubtitleEntities(part.replace(/\\h/g,' ')));
-  // An entity must not disguise a distinct line or a second text run.
   if (decoded.some(part => VISIBLE_BREAKS.test(part) || /[\u0000-\u0008\u000e-\u001f\u007f<>{}\\\uFFFD]|\p{Surrogate}/u.test(part))) return false;
   const lines = decoded.map(part => normalized(part).trim().replace(/\s+/gu,' '));
   const [banner,release,uploader] = lines;
@@ -399,10 +375,6 @@ function isSourceCredit(raw) {
     ARTIST.test(title[6]) && !SPEECH_PRONOUN.test(title[6]) && !ARTIST_DIALOGUE_TAIL.test(title[6]) && !/[.!?]$/u.test(title[6]);
 }
 
-/**
- * null means valid. Closed reason codes never include subtitle text.
- * This is a language/leakage guard, not a semantic or formatting validator.
- */
 function validateArabicTranslation(original, candidate) {
   if (typeof candidate!=='string' || !candidate.trim()) return 'empty';
   if (/\uFFFD|\p{Surrogate}/u.test(candidate)) return 'invalid';
@@ -421,8 +393,6 @@ function validateArabicTranslation(original, candidate) {
   }
   if (hasArabic) return null;
   if (!material) return 'empty';
-  // Standalone numbers, formulas, links and identifiers need no Arabic
-  // letters. They are not a substitute for ordinary source dialogue.
   for (const line of sourceLines) {
     const state = classify(line,originalTokens,originalPlain);
     if (typeof state==='string' || state.arabic) return 'no-arabic';
@@ -433,14 +403,12 @@ function validateArabicTranslation(original, candidate) {
 return { validateArabicTranslation, isSourceCredit, decodeSubtitleEntities };
 }
 
-// translation-race.js
 function initRace() {
 'use strict';
 
 const AI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
 const supported = model => [LITE_31, LITE_35, HELIUM, FLASH_RESCUE,
   'gemini-3.5-flash', 'gemini-3.7-flash', 'gemini-3.8-flash'].includes(normalizeRescueModel(model));
-// Retain the existing alternate for name verification and the library path.
 const alternate = model => model === AI_MODELS[0] ? AI_MODELS[1] : model === AI_MODELS[1] ? AI_MODELS[0] : null;
 function selectAiModel(enabled, original, selected, batch) {
   if (!enabled || !(batch || selected || original)) return { model: original };
@@ -448,7 +416,6 @@ function selectAiModel(enabled, original, selected, batch) {
   return supported(chosen) ? { model: chosen } : { model: AI_MODELS[0], unsupported: chosen };
 }
 
-// Only this coordinator passes accepted race results to the line-cache owner.
 async function raceTranslation(items, primary, recover, onHedge = () => {}, onAccept = () => {}, detachTransport = false, other = alternate(primary)) {
   if (!other) return recover(items, primary, {});
   const controllers = [new AbortController(), new AbortController()];
@@ -506,8 +473,6 @@ async function raceTranslation(items, primary, recover, onHedge = () => {}, onAc
     }
   };
   const result = drain();
-  // The winning branch owns the rows; a losing HTTP request keeps its lease
-  // until transport finishes, but must not delay the next batch or round.
   return completed ? Promise.race([completed, result]) : result;
 }
 

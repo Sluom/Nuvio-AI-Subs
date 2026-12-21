@@ -68,8 +68,6 @@ const database = (() => {
           await ensureTtlIndex(d, 'docs', 'updatedAt_1', ttlSeconds);
           await ensureTtlIndex(d, 'maps', 'updatedAt_1', ttlSeconds);
           primaryDb = d;
-          // Only active episode tickets have jobUntil. Batch checkpoints and
-          // report buttons deliberately have no TTL.
           void Promise.resolve(d.collection('telegramBatches').createIndex({ jobUntil: 1 }, {
             name: 'episode_lease_ttl', expireAfterSeconds: 0
           })).catch(e => console.log('[MongoDB] batch episode lease index: ' + e.message));
@@ -174,8 +172,6 @@ const database = (() => {
     }
   }
 
-  // New jobs carry metadata in their existing result document. Legacy jobs
-  // keep the same hashed document id and can be discovered from saved lists.
   async function aiJobsByEpisode(ids) {
     const d = await getTargetDb('job');
     if (!d) return null;
@@ -235,7 +231,6 @@ const database = (() => {
   async function araVoiceSourceLists(id) {
     const d = await getTracksDb();
     if (!d) return [];
-    // Only consult indexed episode lists, not a scan of cached jobs/maps or AI slots.
     const rows = await d.collection(LISTS_COLL).find({
       $or: [{ ep: id }, { fin: id }], 'value.v': 1
     }, { projection: { 'value.subs': 1 }, maxTimeMS: 400 }).limit(33).toArray();
@@ -298,8 +293,6 @@ const database = (() => {
     const d = await getPrimaryDb();
     if (!d) return false;
     const docs = d.collection('docs');
-    // No updatedAt: a per-episode reset boundary must survive old unindexed
-    // writes and restarts; the translation and name maps keep their normal TTL.
     const result = await docs.bulkWrite(ids.map(id => ({
       updateOne: { filter: { _id: docId('ara-clear', id) },
         update: { $set: { ns: 'ara-clear', value: { generation } } }, upsert: true }
@@ -372,8 +365,6 @@ const database = (() => {
     }
   }
 
-  // The existing corrected documents are the source of truth. Read only
-  // provenance, never subtitle bodies, and preserve the legacy/unknown distinction.
   async function araCorrectionSources(keys) {
     if (!keys.length) return new Map();
     const d = await getTargetDb('job');
@@ -857,7 +848,6 @@ const createSourcePins = (engine = 'ara') => {
   const stamps = new Map();
   const NEVER_SAFE = Number.MAX_SAFE_INTEGER;
 
-  // Time of the last pin change for a series: 0 = no pins, null = unknown (could not read).
   async function changedAt(id) {
     const imdb = imdbOf(id);
     if (!imdb) return null;
@@ -874,8 +864,6 @@ const createSourcePins = (engine = 'ara') => {
     return value;
   }
 
-  // True when a stored list may no longer match the series pins: pins changed after it was saved,
-  // or the pin state could not be verified. A series without pins never makes a list stale.
   async function changedSince(id, savedAt) {
     const at = await changedAt(id);
     if (at === null) return true;

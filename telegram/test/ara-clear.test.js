@@ -217,7 +217,6 @@ test('after /order and Deploy the unknown old source is discarded and corrected 
   await db.saveDoc('job',legacyKey(id,'srt',unknown),{content:'LEGACY_FILE'});
   assert.equal((await bot._t.clearOrder(id)).failed,0);
   assert.equal(await db.loadDoc('job',orderKey(id)),null);
-  // Seed a pre-clear memory entry too, to prove the old scope is dropped.
   const memory=shared().getLineCache(maps(id,url('clear-only-in-memory')).line);
   memory.set(0,'old in memory');
   await db.saveMap('line',maps(id,url('clear-only-in-memory')).line,[[0,'old serial']]);
@@ -245,7 +244,6 @@ test('after /order and Deploy the unknown old source is discarded and corrected 
   const persisted=reload();
   assert.equal((await stream(persisted,id,unknown,2)).body, ready.content);
   assert.equal(calls.length,n);
-  // Remove only the final file to exercise ordinary cache reuse without /clear.
   assert.equal(await db.deleteDoc('job',jobKey(id,'srt',2)),1);
   const next=reload();
   await stream(next,id,unknown,2);

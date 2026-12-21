@@ -29,8 +29,6 @@ const EXCLUDED = new Set(('i you he she it we they a an mr mrs ms dr sir captain
   'january february march april may june july august september october november december today tomorrow yesterday ' +
   'yes no hello thanks please good okay wait stop help god lord').split(' '));
 const CAPS_COMMON = new Set('ok okay open closed danger warning exit enter menu radio tv live news next end title pause play level loading volume start finish'.split(' '));
-// Common Arabic nouns can resemble a foreign proper name after vowel collapse.
-// Treat them conservatively even when a suggested pair has valid offsets.
 const COMMON_AR = new Set('اب ابن اخ باب بيت كوب دين قلب حرب برد ليل مطر ورد علم جلد برج برجك حال مكان سوق جسم وجه نوع لحم خرج دخل راح صاح حار عاد تام غاز غار وردة رقم ثاني ثانيه مليون'.split(' '));
 const LETTER_SPELLINGS = {
   A:['اي','ا'], B:['بي'], C:['سي'], D:['دي'], E:['اي'], F:['اف'], G:['جي'], H:['اتش','ايتش'],
@@ -71,8 +69,6 @@ const latinSkeleton = s => unaccent(s).toLowerCase()
   .replace(/([aeiou])se\b/g, '$1ze').replace(/ph/g, 'f').replace(/sh|ch/g, 'c').replace(/kh/g, 'x')
   .replace(/th/g, 't').replace(/([ao])h(?=[nrl])/g, '$1').replace(/c(?=[aoou])/g, 'k').replace(/q/g, 'k')
   .replace(/[aeiouyw\s'’]/g,'').replace(/v/g,'f');
-// No arbitrary edit distance: only these script-specific phoneme pairs,
-// without inserting, deleting or reordering a consonant.
 function soundPair(from, to) {
   return from===to || (from==='p' && to==='b') || (from==='P' && (to==='b'||to==='f')) ||
     (from==='g' && to==='j');
@@ -105,11 +101,9 @@ function echoes(source, form) {
       if (spoken.length>=3 && spoken===arSkeleton(form.key,true,true)) return true;
     }
   } else if (/^[\p{Script=Hebrew}\p{M}\s]+$/u.test(words)) {
-    // A pointed pe is /p/; an unpointed pe can be /p/ or /f/.
     options=[[...words.replace(/[פף][\p{M}]*/gu,m=>m.includes('ּ')?'p':'P')].map(c=>HEB[c]||(c==='P'||c==='p'?c:'')).join('')];
   } else if (/^[\p{Script=Devanagari}\p{M}\s]+$/u.test(words)) {
     const consonants=[...words].map(c=>HIN[c]||'').join('');
-    // Hindi va may be written as a consonant (ف/ڤ) or glide (و).
     options=[consonants.replace(/W/g,'f'),consonants.replace(/W/g,'')];
   }
   const close=(a,b)=>{
@@ -129,14 +123,11 @@ function memoizeEchoes() {
   const limit = 8192;
   let size = 0;
   return (source, form, warm = false) => {
-    // Keep the exact source: case and Hebrew pointing can change a match.
-    // Only the Arabic key is read by echoes; no contextual evidence is cached.
     let byArabicKey = cache.get(source);
     const cached = byArabicKey?.get(form.key);
     if (cached !== undefined) return cached;
     if (warm && size>=limit) return;
     const match = echoes(source, form);
-    // Stop adding pairs at the cap; later misses still use the same matcher.
     if (size < limit) {
       if (!byArabicKey) cache.set(source, byArabicKey = new Map());
       byArabicKey.set(form.key, match);
@@ -153,14 +144,10 @@ function foreignForms(text, cast) {
   if (!isHebrew(text)) return forms;
   const [word,...rest]=key.split(' ');
   const letters=[...text.matchAll(/\p{Script=Hebrew}\p{M}*/gu)];
-  // Order is conjunction, subordinator, preposition, article. Keep the whole
-  // spelling as a candidate; these are analysis branches, never text edits.
   for (let n=1;n<=Math.min(4,word.length-3);n++) {
     const prefix=word.slice(0,n);
     if (!/^(?=.)ו?ש?[בכלמ]?ה?$/u.test(prefix)) continue;
     const stem=[word.slice(n),...rest].join(' ');
-    // Use the original code points for phonetics (e.g. pe with dagesh).
-    // A doubled initial vav can belong to the written name (e.g. a /w/ loan).
     if (prefix==='ו' && word.startsWith('וו') && !cast.has(stem)) continue;
     const rawStem=text.slice(letters[n].index);
     forms.push({ text:rawStem, key:stem, prefix, meta:cast.has(stem) });
@@ -175,8 +162,6 @@ function matchedSource(src,form,span,echo) {
   if (!matches.length) return null;
   if (matches.includes(full) && full.meta) return full;
   if (pref) return matches.find(f=>f.prefix)||matches[0];
-  // In Hebrew vav may be silent in the skeleton. Do not use it to
-  // manufacture an episode alias if the visible Arabic name starts with و.
   if (matches.includes(full) && /^و/.test(form.key)) return full;
   return matches.find(f=>f.meta)||matches.find(f=>f.prefix)||matches[0];
 }
@@ -250,13 +235,9 @@ function arabicSpans(raw) {
       spans.push(span);
     }
   }
-  // On malformed quoted or parenthesized dialogue, prefer to leave the cue alone.
   const openParens = (masked.match(/\(/g) || []).length, closeParens = (masked.match(/\)/g) || []).length;
   return {spans,ranges,orphan:!!marks.orphan,unsafe:!!marks.orphan || openParens !== closeParens};
 }
-// A cue cannot put the rest of a film inside a quotation. Guard only
-// confirmed spans: an unambiguous leading opener has to find its matching
-// standalone closer nearby, with no speaker, timing or delimiter boundary.
 const QUOTE_OPEN = { '"':'"', '“':'”', '„':'“', '«':'»' };
 const QUOTE_GLYPH = /["“”„«»]/u;
 const CUE_BOUND = 8;
@@ -270,14 +251,12 @@ function quoteProtection(cues, inputs) {
   const parts=inputs.map(input=>{
     if (typeof input!=='string' || !QUOTE_GLYPH.test(input)) return null;
     const cleanText=input.replace(MASK,blank);
-    // The parser can pair a doubled edge glyph as a single delimiter.
     if (/^\s*(?:[-–—]\s*)?(["“„«])\1/u.test(cleanText)) return { orphan:true };
     const m=nameMarkSpans(cleanText,true);
     const orphan=m.orphan;
     if (!orphan || orphan.len!==1) return { orphan:!!orphan };
     const {pos}=orphan;
     const lead=m.visible.slice(0,pos), tail=m.visible.slice(pos+1);
-    // Never promote a broken trailing mark or doubled opening into state.
     const open=/^\s*(?:[-–—]\s*)?$/u.test(lead) && /[\p{L}\p{N}]/u.test(tail) ? m.visible[pos] : null;
     const close=/^[\s.,!?؟،؛…:]*$/u.test(tail) && /[\p{L}\p{N}]/u.test(lead) ? m.visible[pos] : null;
     return { orphan:true, open, close };
@@ -300,7 +279,6 @@ function quoteProtection(cues, inputs) {
         for (let k=i;k<=j;k++) carried.add(k);
         break;
       }
-      // A different opener or malformed delimiter is not a reliable continuation.
       if (part?.orphan) break;
     }
   }
@@ -329,19 +307,15 @@ function prepareNameGuard(cues, cast = [], formatText) {
         const row=cueEvidence(id,source,text,cue?.actor,sourceCast);
         if (row) {
           prepared.set(id,row);
-          // Only warm phonetic evidence. Mark/quote protection and name
-          // decisions still use the final cue order and all episode evidence.
           for (const src of row.src) if (!src.excluded &&
               (src.meta || src.person || src.entity || src.latinCase || src.distinctive || src.hebrew)) {
             for (const span of row.ar.spans) if (span.mark || (!span.blocked &&
                 (src.meta || src.person || src.entity))) {
-              // The exact form is always tried by useForm; don't speculate
-              // on prefix branches or compute after the shared cache fills.
               for (const foreign of src.forms) echo(foreign.text,span.forms[0],true);
             }
           }
         }
-      } catch { /* speculative prep is optional; final analysis can redo it */ }
+      } catch {  }
       if (performance.now()-begin>=4) break;
     }
     overlapMs+=performance.now()-begin;
@@ -396,8 +370,6 @@ function useForm(span, src, kind, requestedBase, fullNames, confirmed, echo) {
   }
   const pool=span.forms.filter(f=>(!f.interrogative || (kind && base)) && (!base || f.key===base))
     .map(withProof).filter(f=>f.proof);
-  // If a validated Hebrew clitic has a matching Arabic clitic, quote
-  // the Arabic stem. A confirmed whole name above always wins.
   const paired=pool.filter(f=>f.offset && f.proof.prefix);
   if (paired.length===1) return paired[0];
   if (paired.length>1) {
@@ -409,8 +381,6 @@ function useForm(span, src, kind, requestedBase, fullNames, confirmed, echo) {
   }
   if (pool.length===1) return pool[0];
   if (pool.length>1) return null;
-  // A confirmed model decision can align a non-transliterated form. Do not
-  // guess a glued boundary without returning a base that already exists.
   if (kind && base) return span.forms.find(f => f.key === base) || null;
   return kind ? span.forms.find(f => f.offset === 0) || null : null;
 }
@@ -465,7 +435,6 @@ function supplementRow(row, applied, trusted, facts, fullNames, byArabic, echo) 
           applied.some(m=>overlaps(m.src,src))) continue;
       const form=useForm(span,src,null,null,fullNames,byArabic,echo);
       if (!form || form.glue) continue;
-      // Don't add a title inside a longer independently identified name.
       if (!span.wrapper && (row.src.some(other=>other.width>src.width &&
           (other.meta || other.latinCase) && other.start<=src.start && other.end>=src.end) ||
           row.ar.spans.some(other=>other.start<=span.start && other.end>=span.end &&
@@ -477,8 +446,6 @@ function supplementRow(row, applied, trusted, facts, fullNames, byArabic, echo) 
       if (!otherRows || (span.mark===kind) || (!span.mark && kind!=='person') ||
           !permission(form,src,kind,row,span)) continue;
       const originalMark=facts.get(form.proof.key+'\0'+form.key);
-      // If raw marks disagree, require more than one independently grounded
-      // occurrence elsewhere in this work, or abstain.
       const authority=authorityKind(src,form);
       if ((authority && authority!==kind) ||
           (originalMark && (originalMark.size>1 || !originalMark.has(kind)) &&
@@ -494,8 +461,6 @@ function supplementRow(row, applied, trusted, facts, fullNames, byArabic, echo) 
   }
   const usable=[];
   for (const m of candidates) {
-    // Reject competing boundaries, spelling and kind; do not count duplicate
-    // representations of the same source and Arabic span as a disagreement.
     const conflict=candidates.some(x=>x!==m &&
       (overlaps(m.replace || m,x.replace || x) || overlaps(m.src,x.src)) &&
       (x.start!==m.start || x.end!==m.end || x.form.offset!==m.form.offset ||
@@ -540,8 +505,6 @@ function buildLocal(rows,echo) {
         const f=exact || (src.hebrew && arSkeleton(form.key).length>=3 ? byArabic.get(form.key) : null);
         const confirmed=f?.size===1 && (src.latinCase || src.distinctive || src.meta || !src.sourceHasCase) ? [...f][0] : null;
         const authoritative=authorityKind(src,form);
-        // A form already marked consistently with independent source evidence
-        // is trustworthy even if other positions carry a conflicting mark.
         if (authoritative && span.mark===authoritative &&
             permission(form,src,authoritative,row,span)) recordTrust(trusted,row.id,form,authoritative);
         if ((f?.size > 1) || (confirmed && authoritative && confirmed !== authoritative)) continue;
@@ -634,9 +597,6 @@ function readSmart(raw, batch, fullNames, byArabic, facts, echo) {
       if (hit.base && !lenientKey(hit.text).endsWith(hit.base)) return null;
       const key=hit.base ? nameGuardForms(hit.base)[0]?.key : null;
       const form=useForm(span,src,hit.kind,key,fullNames,byArabic,echo);
-      // For scripts without a deterministic match, a model-supplied reading
-      // must independently match the existing Arabic spelling. A bare claim
-      // that a different Arabic word represents the source name is not enough.
       const reading=typeof hit.reading==='string' && hit.reading.length<=120 ? hit.reading : '';
       const otherScript=!src.sourceHasCase && !/\p{Script=Hebrew}|\p{Script=Devanagari}/u.test(src.text);
       const grounded=form && (form.proof ||
@@ -684,16 +644,14 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
     rescue:0,quotes:0,parens:0,skipped:0,ambiguous:0,missing:0};
   log(`[AI Name Guard] start | cues=${texts.length} | model=${primary || '-'}`);
   const output=texts.slice();
-  // Checkpoint updates RAM immediately and serializes durable writes. Do
-  // not make a slow write a prerequisite for entering the reserved phase.
   const writes=[];
   const checkpoint=async (entries,waitForVerify=true)=>{
     if (onCheckpoint && entries.length) {
       try {
-        const write=Promise.resolve(onCheckpoint(entries)).catch(()=>{ /* retention is best-effort */ });
+        const write=Promise.resolve(onCheckpoint(entries)).catch(()=>{  });
         writes.push(write);
         if (waitForVerify && !expired()) await untilCutoff(()=>write);
-      } catch { /* retention is best-effort */ }
+      } catch {  }
     }
   };
   let status='complete';
@@ -715,8 +673,6 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
     }
     const todo=rows.filter(r=>r?.unresolved && targets[r.id]);
     stats.localMs=Date.now()-start;
-    // Preserve local output before contacting Gemini. An interrupted batch
-    // remains pending, unlike a failed batch whose attempts have finished.
     const localStatus = id => rows[id]?.local.length ? 'local' : 'checked';
     if (onCheckpoint) await checkpoint(output.flatMap((t,id)=>eligible[id] && targets[id] &&
       !removedIds.has(id) && !untranslatedIds.has(id) && typeof t==='string'
@@ -728,7 +684,6 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
     else if (todo.length) {
       const batches=[];
       let current=[], chars=0;
-      // Batch size is a ceiling; long dialogues use fewer cues per request.
       for (const row of todo) {
         const len=row.text.length+row.source.length+320;
         if (current.length && (current.length>=batchSize || chars+len>32000)) {
@@ -767,11 +722,8 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
               break;
             } catch {
               if (expired()) { interrupted=true; break; }
-              // Optional refinement: do not feed translation retries.
             }
           }
-          // The initial checkpoint already saved pending rows. Do not
-          // queue a duplicate durable write when the cutoff cancels them.
           const pending=!done && (interrupted || !attempted || expired() ||
             (backup && maxAttempts>attempted && Date.now()+2000>=verifyDeadline));
           if (onCheckpoint && !pending) await checkpoint(batch.map(({id})=>{
@@ -836,7 +788,6 @@ async function runNameGuard({ cues, texts, eligible, targets = eligible, removed
 }
 module.exports={runNameGuard,prepareNameGuard};
 
-// ai-guard-progress.js
 function initGuardProgress() {
 'use strict';
 const { createHash } = require('node:crypto');
@@ -874,8 +825,6 @@ async function openGuardProgress(db, key, source) {
   return {
     existed, rebuild, read,
     restore(id, before) { return read(id, before)?.text ?? null; },
-    // Only the job owning this format/source key writes here. Snapshots are
-    // queued because successful verification batches can finish in parallel.
     checkpoint(entries, base) {
       if (!entries.length) return writes;
       for (const [id, after, status = 'checked'] of entries) {
@@ -895,8 +844,6 @@ async function openGuardProgress(db, key, source) {
 }
 
 async function resetGuardProgress(db, key) {
-  // Keep an explicit rebuilding marker across deploys. Only the guard's
-  // state is reset; the user's original line cache and gender hints remain.
   const next = {v:1, rebuild:true};
   put(key, next);
   try {

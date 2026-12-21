@@ -99,7 +99,6 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
       pins: pinned ? [{ kind: ext, track: 1, site: 'subdl', lang: 'eng', name: release, revision: imdb }] : [],
       sources: n => (initially || n >= recoveredAt) ? [item] : [] };
     cases.set(id, f);
-    // Keep the initial SubDL lookup in the same path as a real short English pool.
     f.fallback = englishFallbacks(f);
     if (stale) f.stale = { v: 1, aiAlways: true, aiPinMeta: true, savedAt: Date.now(), finalTargetId: id, subs: [
       { id: 'nuvio-ai-srt-1', source: 'subdl', rel: release, player: {sourceLang:'eng'}, lang: 'ara',
@@ -115,7 +114,6 @@ test('real subtitle route checks pinned files and final slots before bounded AI 
   }
   async function start(f, query) {
     const result = request(f, query);
-    // Legacy OpenSubtitles spaces its two agents by one second on each lookup.
     await turn();
     t.mock.timers.tick(1000); await turn();
     t.mock.timers.tick(1000); await turn();

@@ -96,7 +96,6 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
     }
   }
 
-  // An existing saved track must benefit at playback without rewriting the cache.
   const saved = srtOriginal;
   const sample = '1\r\n00:00:05,000 --> 00:00:06,000\r\nوأريد أيضاً مساحة\r\nالـ162 000 متر مربع القابع عليها.\r\n\r\n' +
     '2\r\n00:00:07,000 --> 00:00:08,000\r\n{\\pos(123 456)}<font title="123 456">ثمنها 1 234 567</font> أو 2 000.\r\n' +
@@ -143,13 +142,10 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   ].join('\n\n') + '\n\n';
   const badge = '{\\an7}{\\fscx67\\fscy67}' + tail;
   assert.equal(srt.content, expected(badge));
-  // The scale tag stays in its own group: merged with {\an7} it would break the top-left position.
   assert.ok(!/\{\\an7\\/.test(srt.content));
-  // Players with their own renderer drop every {\...} group and keep {\an7} for the position (Media3 behaviour).
   const dropped = srt.content.replace(/\{\\an7\}/, '').replace(/\{\\.*?\}/g, '');
   assert.ok(!dropped.includes('fsc') && dropped.includes('IMDb</b></font> <font color="#FFFFFF"><b>8.7'));
   assert.ok(logs.some(l => l.startsWith('[IMDb] ') && l.includes('"format":"srt"') && l.includes('"scale":67')));
-  // One switch gives back exactly the previous badge: off, 100, empty-invalid values, or out of range.
   for (const value of ['100', 'off', '0', 'abc', '10']) {
     process.env.EPISODE_RATING_SRT_SCALE = value;
     const plain = respond();
@@ -161,13 +157,11 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   await route('/stream-raw.srt')(req(), half);
   assert.equal(half.content, expected('{\\an7}{\\fscx50\\fscy50}' + tail));
   delete process.env.EPISODE_RATING_SRT_SCALE;
-  // A badge from the previous format is recognised too and never doubled.
   rawBody = expected('{\\an7}' + tail);
   const old = respond();
   await route('/stream-raw.srt')(req(), old);
   assert.equal(old.content, rawBody);
   rawBody = srtOriginal;
-  // Windows-style files keep their line endings and byte order mark; a badge is never added twice.
   rawBody = '\uFEFF' + srtOriginal.replace(/\n/g, '\r\n');
   const crlf = respond();
   await route('/stream-raw.srt')(req(), crlf);
@@ -178,14 +172,12 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   const twice = respond();
   await route('/stream-raw.srt')(req(), twice);
   assert.equal(twice.content, crlf.content);
-  // Not recognisable as SRT: left exactly as it is.
   rawBody = 'WEBVTT\n\n00:00:05.000 --> 00:00:06.000\nمثال\n';
   const vtt = respond();
   await route('/stream-raw.srt')(req(), vtt);
   assert.equal(vtt.content, rawBody);
   rawBody = original;
 
-  // The log line names the player that fetched the track (trimmed), and has no ua key when there is no header.
   const tvUa = 'Mozilla/5.0 (Linux; Android 13; Android TV)   AppleWebKit/537.36 ' + 'x'.repeat(200);
   const before = logs.length;
   await route('/stream-raw.ass')({ ...req(), headers: { 'user-agent': tvUa } }, respond());
@@ -200,8 +192,6 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   await external({ params: { config, track: 'a'.repeat(24) + '.ass' }, headers: { 'user-agent': 'Nuvio/1.2 test' }, shortId: 'x' }, respond());
   assert.equal(JSON.parse(logs.slice(markExternal).find(l => l.startsWith('[IMDb] ')).slice(7)).ua, 'Nuvio/1.2 test');
 
-  // The TV player (desktop Chrome User-Agent) gets 4-minute windows at minute 1, the middle and 80%; the phone app and
-  // any unknown player keep the default two 2-minute windows. Same rules for ASS and SRT.
   const TV_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   const asWindows = text => [...text.matchAll(/,(\d+:\d\d:\d\d)\.00,(\d+:\d\d:\d\d)\.00,Default,NuvioIMDb,/g)].map(m => m[1] + '-' + m[2]);
   const srtWindows = text => [...text.matchAll(/(\d\d:\d\d:\d\d),000 --> (\d\d:\d\d:\d\d),000\n\{\\an7\}/g)].map(m => m[1] + '-' + m[2]);
@@ -222,7 +212,6 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   }
   assert.ok(logs.some(l => l.startsWith('[IMDb] ') && l.includes('"plan":"tv"') && l.includes('"0:19:12.00–0:23:12.00"')));
   assert.ok(!logs.filter(l => l.includes('"ua":"Nuvio/1.1.0-beta.6"')).some(l => l.includes('"plan":"tv"')));
-  // Prefetch and no-prefetch copies stay untouched for the TV too, and the stored badge is never doubled.
   assert.equal(await as(TV_UA, '/stream-raw.ass', original).then(c => asWindows(c).length), 3);
   const tvCopy = await as(TV_UA, '/stream-raw.ass', original);
   assert.equal(await as(TV_UA, '/stream-raw.ass', tvCopy), tvCopy);
@@ -230,11 +219,9 @@ test('the rating badge is added only to the live playback copy of ASS and SRT tr
   const quietTv = respond();
   await route('/stream-raw.ass')({ ...req({ nopf: '1' }), headers: { 'user-agent': TV_UA } }, quietTv);
   assert.equal(quietTv.content, original);
-  // Short files: only the windows that fit completely and do not run into the next one are shown.
   const short = shared.ASS_DEFAULT_HEADER.replace('PlayDepth: 0', 'PlayResX: 1920\nPlayResY: 1080') + 'Dialogue: 0,0:00:05.00,0:12:00.00,Default,,0,0,0,,قصير\n';
   assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', short)), ['0:01:00-0:05:00', '0:06:00-0:10:00']);
   assert.deepEqual(asWindows(await as('Nuvio/1.1.0-beta.6', '/stream-raw.ass', short)), ['0:01:00-0:03:00', '0:06:00-0:08:00']);
-  // EPISODE_RATING_TV_UA: "off" gives the TV the default schedule; another pattern selects another player; Nuvio is never a TV.
   process.env.EPISODE_RATING_TV_UA = 'off';
   assert.deepEqual(asWindows(await as(TV_UA, '/stream-raw.ass', original)), twoWindows);
   process.env.EPISODE_RATING_TV_UA = 'MyTV/\\d';

@@ -1,7 +1,5 @@
-// Series pins only. The pack identifies a release, the provider account identifies its uploader.
 const { sourceId, TSUBDL } = require('../core/source-identity');
 const pinPack = (() => {
-// Used only by the opposite-provider retry of a user's series pin.
 const { TSUBDL, sourceId } = require('../core/source-identity');
 
 const WAIT_MS = 3000;
@@ -21,8 +19,6 @@ function matchesRescue(pin, item, pins) {
     return !!pin && !!item?._packPin && item._packPin === pins.tokenOf(pin) && samePack(pin, item, pins);
 }
 
-// Reject conflicting explicit S/E evidence; episode-scoped plain files may have
-// no episode in the filename. Archive selection additionally requires an episode match.
 function episodeAgrees(label, { season, episode }) {
     for (const m of String(label || '').matchAll(/(?:^|[^a-z0-9])(?:s(\d{1,3})[ ._\-]*e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=$|[^0-9])/gi)) {
         if (Number(m[1] || m[3]) !== Number(season) || Number(m[2] || m[4]) !== Number(episode)) return false;
@@ -104,7 +100,6 @@ const crypto = require('node:crypto');
 
 const siteOf = row => sourceId(row?._site || row?._source || '');
 const nameOf = row => row?.fileName || row?.name || row?.subtitleFileName || row?.title || '';
-// Only confirmed provider scopes, keyed to the active pin revision; never persisted.
 const provedScopes = new Map();
 const numeric = x => /^\d+(?:-\d+)?$/.test(x || '');
 function ownerOf(row) {
@@ -215,7 +210,6 @@ function createResolution(store, ep, { originRows, completeOwner = async row => 
             }
             const matchedScope = named?.from != null ? named : meta || named;
             if (!covers(matchedScope, ep)) continue;
-            // For a scoped episode/range, don't substitute a competing full-season pack in the anchor season.
             if (+ep.season === anchor.season && matchedScope.from == null) continue;
             const id = store.packOf(row.url) || row.url;
             const old = candidates.get(id);
@@ -233,7 +227,6 @@ function createResolution(store, ep, { originRows, completeOwner = async row => 
             else if (actual && previousTargets(pin).includes(store.packOf(row.url))) return ambiguous;
             if (same.length > 1) return ambiguous;
         }
-        // Missing ownership neither proves a match nor contradicts a confirmed one.
         return same.length === 1 ? same[0] : null;
     }
     const remembered = pin => [...new Set((provedScopes.get(proofKey(pin)) || []).filter(entry => covers(entry.scope, ep)).map(entry => entry.id))];
@@ -252,8 +245,6 @@ function createResolution(store, ep, { originRows, completeOwner = async row => 
             const id = store.packOf(row.url);
             if (/^\d+-\d+$/.test(id) && id !== originId(pin)) targets.set(key(pin), id);
         }
-        // A missing listing on a retry is not evidence against an exact ID
-        // observed in the original provider's catalog for this episode.
         return row;
     }
     const packFor = pin => {
@@ -269,7 +260,6 @@ function apiOrNameAgrees(row, ep) {
 
 function strictEpisode(row, ep) {
     const s = scope(nameOf(row)), meta = row._pinScope;
-    // An explicitly declared range is checked in the archive by the existing strict member selector.
     return s ? covers(s, ep) : episodeAgrees(nameOf(row), ep) && (!meta || covers(meta, ep));
 }
 

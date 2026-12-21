@@ -169,8 +169,6 @@ async function clearEpisode(targetId) {
       safe(() => db.savedListsForEpisodes([targetId]))
     ]);
     if (alt) ids.add(alt);
-    // A saved list records the exact ID the add-on mapped to. Only use an
-    // unambiguous mapping for this episode, not a title-wide match.
     const fromLists = new Set();
     for (const row of lists || []) {
       const other = row.ep === targetId ? row.fin : row.fin === targetId ? row.ep : null;
@@ -253,7 +251,6 @@ async function showClearPrompt(chatId, targetId, messageId, ai = false, onlyKey 
   if (targetId) buttons.push({ text: '✅ نعم، امسح' + aiAss, callback_data: 'cy:' + token });
   buttons.push({ text: 'إلغاء', callback_data: 'cn:' + token });
   const prompt = { chat_id: chatId, text, reply_markup: { inline_keyboard: [buttons] }, disable_web_page_preview: true };
-  // Arm only the buttons Telegram has acknowledged displaying.
   const result = messageId
     ? await tg('editMessageText', { ...prompt, message_id: messageId })
     : await tg('sendMessage', prompt);
@@ -763,7 +760,6 @@ const sourceIdentity = t => {
 async function completionHistory(ext, stored) {
   const recordedCounts = new Map(), legacyCounts = new Map(), sources = new Map();
   const saved = await db.araCorrectionSources(stored.map(x => x.key));
-  // A failed read is not evidence that the corrected records lack provenance.
   if (!saved) return { recorded: [], preferred: [] };
   const legacy = stored.filter(x => saved.has(x.key) && saved.get(x.key) === undefined);
   let offset = 0;
@@ -814,7 +810,6 @@ async function selectCompletionTrack(b, tracks) {
   }
   const continued = pins.length && valid.find(t => t.seasonPinned);
   if (continued) return continued;
-  // Preserve an actual partially corrected source when there is no matching permanent pin.
   const generations = new Map();
   const candidates = await Promise.all(valid.filter(t => validAraId(t.targetId || '')).map(async t => {
     if (!generations.has(t.targetId)) generations.set(t.targetId, db.araClearGeneration(t.targetId));
@@ -850,7 +845,6 @@ async function selectCompletionTrack(b, tracks) {
     if (exact?.length === 1) return exact[0];
     if (matching.length === 1) return matching[0];
   }
-  // Do not keep changing the batch's fallback identity if it is absent on a later episode.
   if (!local) b.completion.local = sourceIdentity(valid[0]);
   return valid[0];
 }
@@ -860,7 +854,6 @@ let completionLive = () => false;
 function trackRows(h, r) {
   const rows = [];
   const indexed = r.tracks.map((t, i) => ({ t, i }));
-  // Group corrected ARA before AI while preserving each button's original index.
   for (const [ai, ext] of [[false, 'srt'], [false, 'ass'], [true, 'srt'], [true, 'ass']]) {
     const row = indexed.filter(x => x.t.ext === ext && Boolean(x.t.sourceLang) === ai).map(x => ({
       text: r.completion ? '▶️ ابدأ تصحيح ' + ext.toUpperCase() : ext.toUpperCase() + ' ' + menuTrackNumber(x.t) + (x.t.site ? ' · ' + sourceLabel(x.t.site) : '') + (x.t.sourceLang ? ' ' + x.t.sourceLang : '') + (x.t.pinned ? ' 📌' : '') + (x.t.ready ? ' ✅' : ''),

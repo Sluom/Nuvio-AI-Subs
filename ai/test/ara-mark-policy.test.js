@@ -85,8 +85,6 @@ function loadPipeline(t, checkout, cases) {
   const db = require(path.join(checkout, 'core/core')).database;
   const axios = require(require.resolve('axios', { paths: [checkout] }));
   let state, seed, drafts, calls, entriesToAdd;
-  // Inject only dictionary acquisition/classification and I/O. The production
-  // formatter, dictionary application, pins, exclusions and serializers all run.
   t.mock.method(nb, 'buildNameBook', async () => dictionary(nb, state, entriesToAdd));
   t.mock.method(nb, 'classifyNames', async () => new Map());
   const corrector = require(path.join(checkout, 'ai/corrector'));
@@ -167,8 +165,6 @@ function loadPipeline(t, checkout, cases) {
 }
 
 function nestedAmbiguousCases() {
-  // The production export is the union of the ambiguity and exclusion lists.
-  // Include the interrogative alef form derived by the production prefix rule.
   const words = [...new Set([...require('../../ai/name-book').EXCLUDE_RAW.split(/\s+/), 'أليس'])];
   const fixtures = [];
   for (const [open, close] of [
@@ -194,7 +190,7 @@ function nestedAmbiguousCases() {
     sample('غاز سام هناك', 'غاز (سام) هناك', 'غاز سام هناك');
     sample('علي أن أذهب', '(علي) أن أذهب', 'علي أن أذهب');
     for (const word of words) {
-      const expected = word === 'آلان' ? '"آلان"' : word; // existing exact madda spelling policy
+      const expected = word === 'آلان' ? '"آلان"' : word;
       sample('ثم ' + word + ' فقط', 'ثم "' + word + '" فقط', 'ثم ' + expected + ' فقط');
     }
   }
@@ -251,8 +247,6 @@ test('ARA mark policy through production SRT/ASS handlers and correctAllCues', a
           for (const [i, c] of cases.entries()) {
             if (historical && (c.group === 'phrase' || (!cached && c.group === 'glyph')))
               assert.equal(rows[i], historical[i], 'reference: ' + c.original);
-            // The later policy removes the arrival-verb exception. A known
-            // compound may still be authorized by an exact dictionary entry.
             const wanted = c.group === 'compound subject' && state !== 'complete'
               ? c.expected.replace(/"/g, '') : c.expected;
             assert.equal(rows[i].replace(/\n/g, ' '), expected(wanted), c.group + ': ' + c.original);
@@ -271,7 +265,6 @@ test('ARA mark policy through production SRT/ASS handlers and correctAllCues', a
           const check = (previous) => run(format, state, cached, previous, fixtures, words);
           const rows = await check();
           for (const [i, c] of fixtures.entries()) {
-            // The fresh spelling pass also corrects the preposition الى.
             const text = cached ? c.expected : c.expected.replace(' الى ', ' إلى ');
             const expected = format === 'srt' ? text : '{\\i1}' + text + '{\\i0}';
             assert.equal(rows[i], expected, c.original);

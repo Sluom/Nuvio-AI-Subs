@@ -1,7 +1,6 @@
 'use strict';
 const { sourceLabel } = require('../core/source-identity');
 
-// batch-state.js
 function initBatchState() {
 'use strict';
 
@@ -10,8 +9,6 @@ const { randomUUID, createHash } = require('node:crypto');
 const LEASE_MS = 90_000;
 const HEARTBEAT_MS = 15_000;
 const WRITE = { writeConcern: { w: 'majority' } };
-// Telegram commands are restricted to one chat. Its one active record is also
-// the cross-instance lock; reports use separate, non-TTL records.
 function createBatchState(db, chat, now = () => Date.now()) {
   const active = 'active:' + chat;
   const report = key => 'report:' + chat + ':' + key;
@@ -122,9 +119,6 @@ function createBatchState(db, chat, now = () => Date.now()) {
       await c.deleteOne({ _id, token }, WRITE);
     } };
   }
-  // A revision identifies the snapshot a writer actually read. A claim also
-  // rotates the revision, so neither an older snapshot nor an expired
-  // finalizer can overwrite a report, even after the lease has been cleared.
   const versionOf = version => version === '' ? { $exists: false } : version;
   const reportFrom = row => row?.report ? { ...row.report, reportVersion: row.reportVersion ?? '' } : null;
   async function loadReport(key) {
@@ -173,8 +167,6 @@ function createBatchState(db, chat, now = () => Date.now()) {
   return { read, claim, save, finish, pause, requestStop, takeNotice, confirmNotice, releaseNotice, dispatchState, holdEpisode, loadReport, pendingReports, saveReport, claimReport, reportOwned };
 }
 
-// Batch paths already point to the saved source. Do not duplicate the Nuvio
-// configuration (which holds credentials) in every episode and report.
 function pathRef(path) {
   return typeof path === 'string' ? /^\/(?:[^/]+\/)?(stream-(?:ai|ara)\.(?:srt|ass)\?[^#]+)$/.exec(path)?.[1] || '' : '';
 }
@@ -208,7 +200,6 @@ function snapshot(b) {
 return { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, LEASE_MS, HEARTBEAT_MS };
 }
 
-// best-quality.js
 function initBestQuality() {
 'use strict';
 
@@ -351,7 +342,6 @@ function verifyNames(samples, claims, episode, track) {
 
 function sdhPenalty(lines, track) {
   if (track?.sdhMeta || isHearingImpairedMeta({ name: track?.name, url: track?.url })) return 40;
-  // Song cues, signs and isolated stage directions are not sufficient evidence.
   const texts = lines.map((l) => (l.top || /[♪♫]/u.test(l.text) ? '' : l.text));
   const descriptions = texts.filter((t) =>
     /^\s*[[（(].*(?:صوت|موسيقى|يضحك|ضحك|تنهد|تصفيق|يصرخ|صراخ|طرق|جرس|همس|بكاء|رنين|صفير|انفجار|صمت|خطوات|زقزقة|أصوات)/u.test(
@@ -382,8 +372,6 @@ function grade(row, keys, nameKeys) {
 
 function commonBasis(rows) {
   const nameKeys = Object.keys(NAME_WEIGHTS).filter((key) => {
-    // A subtitle with observed names but no markings already receives zero for
-    // naming. It cannot exempt its competitors from precision or mark-type checks.
     const eligible =
       key === 'precision' || key === 'type' ? rows.filter((r) => !noVerifiedMarks(r.nameEvidence)) : rows;
     return eligible.length && eligible.every((r) => valid(r.nameEvidence?.rates[key]));
@@ -400,7 +388,6 @@ function commonBasis(rows) {
 return { WEIGHTS, NAME_WEIGHTS, grade, verifyNames, sdhPenalty, commonBasis, valid, round };
 }
 
-// video-names.js
 function initVideoNames() {
 'use strict';
 
@@ -799,8 +786,6 @@ function ownBatch(b, owner) {
   activeBatch = b;
   if (owner) {
     b.heartbeat = setInterval(() => {
-      // A checkpoint already extends the lease. Do not write an older
-      // snapshot on a heartbeat, or queue unbounded writes during an outage.
       if (b.heartbeatBusy || b.lost) return;
       b.heartbeatBusy = true;
       batchState.save(owner).then(stop => {
@@ -828,8 +813,6 @@ async function releaseBatch(b, terminal) {
 function restoredRun(state) {
   const b = { ...state.batch, runKey: state.key, rep: hydrateReport(state.report), restored: true };
   if (b.completion) b.rep.completion = b.completion;
-  // Reuse the existing Telegram context for service keys. The original batch
-  // model override, not the operator's current selection, drives this batch.
   b.rawOverride = b.model ? configWithModel(getCtx()?.rawConfig, b.model) : '';
   b.firstPath = pathFor(b.firstRef, b.rawOverride || getCtx()?.rawConfig);
   return b;
@@ -837,7 +820,6 @@ function restoredRun(state) {
 
 async function findReport(key) {
   if (!batchReportKey.test(key)) return null;
-  // Read across instances; local-only reports still work with persistence off.
   const local = batchReports.get(key);
   if (local && (!local.durable || local.retrying && activeBatch?.rep === local)) return local;
   return (await batchState.loadReport(key).then(r => r && hydrateReport(r))) || local || null;
@@ -869,8 +851,6 @@ async function savedBatchResult(rep, rec) {
 }
 
 async function recoverLaunched(b) {
-  // Only invoked after a manual claim. Already saved episodes merely regain
-  // their report status; an interrupted job reuses its original stream/cache.
   for (const rec of b.rep.eps) {
     if (b.stopped || b.lost) break;
     if (rec.kind !== 'ep' || rec.result || (rec.res !== true && !rec.retrying) || rec === b.rep.eps[b.pending?.index]) continue;
@@ -915,7 +895,6 @@ async function recoverBatches() {
       await batchState.confirmNotice(doc, notice);
     }
     if (terminal && !activeBatch && !batchAdmission) {
-      // Terminal checkpoint: restore report publication, never dispatch.
       const claim = await batchState.claim(null, doc.state.key);
       if (claim) {
         const b = restoredRun(claim.state);
@@ -1230,8 +1209,6 @@ async function finalizeReport(rep) {
       await rep.reportWrite;
       const version = await batchState.claimReport(rep.key, rep.reportVersion);
       if (!version) {
-        // Recovery will read the current snapshot again. Never attach a
-        // new revision to the stale report already held in memory.
         forgetStaleReport(rep);
         return;
       }
@@ -1292,15 +1269,11 @@ async function attachReport(rep, msg) {
     if (rep.runner?.restored) {
       const old = await batchState.loadReport(rep.key);
       if (old?.runKey === rep.runKey) {
-        // If this run already archived its snapshot, hand off to report
-        // recovery instead of overwriting progress made since the checkpoint.
         if (!old.retrying) {
           batchWaiting.delete(rep);
           batchReports.set(rep.key, hydrateReport(old));
           return;
         }
-        // The retry can crash just after marking the report as retrying,
-        // before the new revision reaches the active batch checkpoint.
         await batchState.save(rep.runner.owner);
         rep.reportVersion = old.reportVersion;
       }
@@ -1360,8 +1333,6 @@ async function runRetry(rep, rb, list) {
         rec.startedAt = Date.now();
         if (rep.ai && prev?.jobKey) rec.aiKey = prev.jobKey;
       };
-      // Fence clearing/fetching without committing a false "dispatched"
-      // state. A crash before prepare() must leave the old result intact.
       if (!interrupted && rb.owner && await batchState.save(rb.owner)) rb.stopped = true;
       if (rb.stopped || rb.lost) break;
       processed.push(rec);
@@ -1409,8 +1380,6 @@ async function runRetry(rep, rb, list) {
         else r = path ? (rep.ai ? await retryAiPath(path, rb) : await startPath(path, true, rb).then(x =>
           ({ state: x === null ? 'failed' : x ? 'started' : 'ready' }))) : { state: 'failed' };
       } else {
-        // Archived reports keep only a source reference. Restore the
-        // existing add-on context even when this retry runs without a lease.
         const aiPath = rep.ai && rep.durable ? pathFor(pathRef(rec.path), rb.rawOverride || getCtx()?.rawConfig) : rec.path;
         r = rep.ai ? await retryAiPath(aiPath, rb) :
           await retryEpisode(tid, rep.ext, rec.track || rep.track, 'm', rb.rawOverride || rep.rawOverride || undefined, rb.owner ? prepare : null, rb)
@@ -1483,8 +1452,6 @@ async function onBatchRetryCallback(cq) {
     if (rb.owner) {
       try { await writeReport(rep); }
       catch (e) {
-        // A stale report must not replace the current Telegram message or
-        // start a retry after it was refused by the report store.
         batchWaiting.delete(rep);
         await releaseBatch(rb, true);
         throw e;
@@ -1698,7 +1665,6 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
   batchAdmission = true;
   try {
     if (chat) {
-      // Freeze the actual supported default too; don't persist any credentials.
       const savedModel = settings.get('corrector_model');
       const cfg = getCtx()?.rawConfig ? batchConfigOf(getCtx().rawConfig) || {} : {};
       const site = isMistralModel(cfg.model) ? 'mistral' : cfg.model || geminiModelFor();
@@ -1738,7 +1704,6 @@ async function stopBatch(chatId) {
       const doc = await batchState.read();
       if (doc?.state?.batch.chat.id === chatId) {
         if (new Date(doc.until) > new Date()) {
-          // The old process can still own this run during a rolling deploy.
           await batchState.requestStop(doc.state.key);
           await tg('sendMessage', { chat_id: chatId, text: rtl('⏹ جاري إيقاف الدفعة...') });
           return;

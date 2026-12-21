@@ -81,7 +81,6 @@ async function getHebHindiSubs(a) {
   const fullKey = a.targetId || [a.imdbId, a.season, a.episode].join(':');
   const searchSites = !!settings.get('show_ai_always');
   const cKey = searchSites ? fullKey : fullKey + ':no-subdl-subsource';
-  // An existing full list is still usable when searches are disabled.
   const fullHit = !searchSites && cache.get(fullKey);
   const hit = fullHit && Date.now() - fullHit.time < fullHit.ttl ? fullHit : cache.get(cKey);
   if (hit && Date.now() - hit.time < hit.ttl) return hit.list;
@@ -142,7 +141,6 @@ async function collect(a, want, out) {
   }
 }
 
-// A pin search must bypass the capped/cached general Hebrew/Hindi list.
 async function getHebHindiPinSources(args, site, lang, readOsList) {
   const code = lang === 'heb' ? 'he' : lang === 'hin' ? 'hi' : null;
   if (!code) return [];

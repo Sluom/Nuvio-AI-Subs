@@ -62,7 +62,6 @@ test('The Martian: 18 intentionally removed cues out of 1623 complete on resume 
     assert.doesNotMatch(r.content,/SLAMS/);
   }
   assert.equal(post.mock.callCount(),0);
-  // A first-time guard needs one local checkpoint even without fresh translation.
   assert.deepEqual(dbState.writes.map(w=>w.ns),['ai-guard']);
   assert.equal(Object.keys(dbState.docs.get('ai-guard:'+keyOf('srt',null,url,'')).rows).length,1605);
 });
@@ -401,8 +400,6 @@ test('1300 checked cues are reference only after deploy, and only the pending 20
 });
 
 test('deploy mid-guard restores a completed smart batch and local marks; requests only the uncheckpointed batch',async t=>{
-  // NASA needs smart verification, while Cooper also receives a local edit.
-  // Different acronyms prevent the completed batch from resolving the other locally.
   const url='https://dl.subdl.com/recovery-mid-guard.srt';
   const docKey='ai-guard:'+keyOf('srt',null,url,'he');
   const input=srt([...Array(80).fill('I work for NASA.'),'I met Cooper at FIFA.']);
@@ -746,7 +743,6 @@ test('Cooper matches pointed and unpointed Hebrew spelling using either episode 
     {cast:[{character:'קופר'}],verify:scripted([],calls)});
   assert.deepEqual(r.texts,['رأيت "كوبر".','"كوبر" هنا.']);
   assert.equal(r.stats.local,2);
-  // Other unmarked Hebrew words remain eligible for a single verification batch.
   assert.equal(calls.length,1);
   const smart=await run([['ראיתי קופר.','رأيت كوبر.']],{verify:scripted([['كوبر','קופר']])});
   assert.equal(smart.stats.requests,1);
@@ -1239,7 +1235,6 @@ test('resuming a partial gender run after reloading modules does not replay fail
 });
 
 test('in-flight analysis persists completed slice before the next API request ends and survives a simulated Deploy', async () => {
-  // Keep the fixture long enough for two annotation slices (including the merged tail).
   const db = fakeDB(), cues = fixture(700), key = 'gender-active-deploy';
   const last = cues.length - 1;
   const blocked = waitFor(), entered = waitFor();
@@ -1428,7 +1423,6 @@ test('switching off diagnostics on a partial retry leaves actual output, request
   const rows = srt(['We are going home.', 'Stop right there.']);
   const bad = '  \tThey forgot to translate this.  ';
   const response = (items, _model, n) => {
-    // A recoverable malformed envelope exercises the parser's fallback.
     if (n === 1) return '{"id":1,"text":' + JSON.stringify(bad) + '} trailing';
     return items.map(({ id }) => ({ id, text: accepted }));
   };
@@ -1693,7 +1687,7 @@ test('fresh ASS, SRT converted to ASS and ASS repassed through the renderer use 
   assert.ok(dialogue.startsWith(event));
   assert.equal(strip(dialogue.slice(event.length)), corrected);
   assert.equal(marks(dialogue).length, 8);
-  assert.equal(posts, 2); // existing punctuator and name-book requests, both simulated
+  assert.equal(posts, 2);
 
   const srt = '1\n00:15:55,960 --> 00:15:57,830\n' + twoLines(corrected).join('\n') + '\n\n';
   const converted = await run(handleCorrectionAss, srt);

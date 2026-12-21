@@ -1,6 +1,5 @@
 'use strict';
 
-// All offsets refer to the visible cue, in JavaScript string indices.
 const closers = { '(': ')', '«': '»', '“': '”', '"': '"' };
 const ignored = /[♪♫]|^\s*\[[^\]]+\]\s*$|^\s*(?:صوت|عبر (?:الهاتف|الراديو))\s*[:：]/u;
 
@@ -91,8 +90,6 @@ function markProfile(lines, inspect) {
   };
 }
 
-// Conservative phrase evidence, never a single-word dialect decision. Entries
-// are evidence families, not word counts; repeated dialogue cannot supply diversity.
 const dialectFamilies = {
   egyptian: ['انا عايز', 'احنا عايزين', 'مش عارف', 'دلوقتي', 'ازاي', 'مافيش', 'ده اللي', 'مفيش حاجة'],
   iraqi: ['شلونك', 'شنو تريد', 'ليش هيج', 'ما ادري شنو', 'اكو شي', 'ماكو شي', 'هسه', 'اني ما'],
@@ -119,8 +116,6 @@ const hoursMs = s => Number(s.slice(0, 2)) * 3600000 + Number(s.slice(3, 5)) * 6
   Number(s.slice(6, 8)) * 1000 + Number(s.slice(9));
 const validClock = s => /^[0-9]{2}:[0-5][0-9]:[0-5][0-9],[0-9]{3}$/.test(s);
 
-// The historical profile scans every cue. Only inspect at most 128 of its
-// already-tokenized visible lines for quality, evenly spread across the file.
 function srtQuality(cues, source = '', collectSamples = false) {
   const sampleCount = Math.min(cues.length, 128);
   let sampleIndex = 0, eligible = 0, dialectHits = 0, plainCount = 0;
@@ -142,8 +137,6 @@ function srtQuality(cues, source = '', collectSamples = false) {
       lastEnd = Math.max(lastEnd, endMs);
     }
 
-    // Only long, contiguous blocks of verbatim dialogue count, not a
-    // character repeating a word or the same refrain later in a song.
     if (valid && text.length >= 24 && text === lastLine && startMs >= previousEnd - 150 &&
         startMs <= previousEnd + 500 && !ignored.test(text)) {
       if (++run >= 5) repeated++;
@@ -174,20 +167,16 @@ function srtQuality(cues, source = '', collectSamples = false) {
       samples.push({ quarter, text: visible.slice(0, 220) });
     }
 
-    // Count only conspicuous malformed punctuation, not sentence endings.
     const punct = visible.replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/gi, '');
     if (/[.،,؛;؟?!:…]/u.test(punct)) punctuated++;
     if (/[،,؛;][ \t]*[،,؛;]|[؟?!][ \t]+[؟?!]|[\p{L}][،؛](?=[\p{L}])/u.test(punct)) damagedPunctuation++;
 
     let dialogue = clean;
-    // Remove short marked spans when gathering dialect evidence (proper names,
-    // foreign terms and labels); keep whole-voice dialogue for dialect sampling.
     const spans = parsed.spans.filter(s => !s.whole && s.start + s.value.length <= clean.length && s.value.split(/\s+|\\[Nn]/).length <= 6);
     for (const span of [...spans].sort((a, b) => b.start - a.start)) {
       dialogue = dialogue.slice(0, span.start) + ' '.repeat(span.value.length) + dialogue.slice(span.start + span.value.length);
       if (quotedDialogue || parsed.unmatched) continue;
       const value = span.value.replace(/\\[nN]/g, ' ').replace(/\s+/g, ' ');
-      // Long dialogue quotes and punctuation-bearing snippets are not name evidence.
       if (!/^(?:\p{Script=Arabic}|\p{M})+(?: (?:\p{Script=Arabic}|\p{M})+){0,5}$/u.test(value)) continue;
       relevantMarks++;
       const key = foldArabic(value);
@@ -219,8 +208,6 @@ function srtQuality(cues, source = '', collectSamples = false) {
       }
     }
   });
-  // Abstain on sparse evidence. Require cue prevalence, geographic-family
-  // corroboration (or heavier mixed evidence), and distribution over time.
   const distinctByFamily = new Map();
   for (const term of evidence) {
     const region = dialectTerms.get(term);
@@ -230,8 +217,6 @@ function srtQuality(cues, source = '', collectSamples = false) {
     spread.size >= 2 && (Math.max(0, ...distinctByFamily.values()) >= 3 || evidence.size >= 6);
   const markControls = [...forms.values()].filter(x => x.counts >= 2 && x.quarters.size >= 2);
   const inconsistent = markControls.filter(x => x.shapes.size > 1).length;
-  // The universal parser silently drops empty/malformed blocks; count only
-  // timestamp-like header lines here, without parsing or decoding them again.
   let headers = 0;
   for (const _ of source.matchAll(/^[ \t]*[0-9:,.]+[ \t]*-->[^\r\n]*/gm)) headers++;
   const dropped = Math.max(0, headers - cues.length);
@@ -240,8 +225,6 @@ function srtQuality(cues, source = '', collectSamples = false) {
     dialect,
     regions: dialect ? [...regions].sort((a, b) => b[1] - a[1]).map(x => x[0]) : [],
     invalid: timingErrors === cues.length,
-    // Each independent downgrade requires enough evidence to avoid
-    // treating a valid style, a brief foreign insert or an intro as a defect.
     technical: Number(plainCount >= 16 && foreignLines >= Math.max(5, plainCount * 0.15)) +
       Number(timingErrors >= Math.max(3, cues.length * 0.04)) +
       Number(reversed >= Math.max(4, cues.length * 0.08)) +

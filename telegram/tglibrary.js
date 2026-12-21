@@ -230,7 +230,6 @@ const packs = (() => {
         s.episodes.push({ season, episode, aired: meta.airedEpisodes?.has(season + ':' + episode) ?? true, abs: s.episodes.length + 1, tag: 'S' + pad(season) + 'E' + pad(episode) });
       }
     }
-    // Only use absolute aliases where the metadata establishes a contiguous numbering.
     const contiguous = [...meta.all.keys()].every((_, i) => meta.all.has(i + 1)) &&
       meta.episodeCount === s.episodes.length;
     for (const ep of s.episodes) ep.ids = [[s.imdb, ep.season, ep.episode].join(':'),
@@ -925,7 +924,6 @@ const external = (() => {
         cues.push({ text: part, start, end });
       });
       slots.push(slot);
-      // an ASS line broken only by \N (no tags) is one sentence unit
       if (parts.length > 1 && indexes_n(slot) > 1 && parts.every((p, j) => j % 2 === 0 || /^\\[Nn]$/.test(p))) groups.push([slot.indexes[0][1], slot.indexes.at(-1)[1]]);
       return parts.length > 1;
     }
@@ -959,7 +957,6 @@ const external = (() => {
         while (i+1 < lines.length && lines[i+1].trim()) {
           if (line(++i,start,end.split(/\s/)[0])) fragmented = true;
         }
-        // several tag-free physical lines of one SRT cue form one sentence unit
         if (ext === 'srt' && !fragmented && first < i && cues.length - c0 === i - first + 1) groups.push([c0, cues.length - 1]);
         if (ext === 'srt' && (first < i || fragmented)) events.push({ first, last:i, pos:0, split:first < i });
       }
@@ -1002,7 +999,7 @@ const external = (() => {
     if (mode === 'raw') return parsed.text;
     let reading;
     if (mode === 'correct' && parsed.ext === 'srt') {
-      try { reading = await readingTiming.planReadingAsync(parsed.text); } catch { /* Use ordinary correction. */ }
+      try { reading = await readingTiming.planReadingAsync(parsed.text); } catch {  }
     }
     let cues = parsed.cues;
     if (mode === 'marks') {
@@ -1024,8 +1021,6 @@ const external = (() => {
           return nested !== c.text ? nested : applyNameExclusions(c.text, isolateNamePrefixes(c.text, book.apply(c.text), book, blocked), blocked);
         }),
         (original, corrected, split) => {
-          // A tag can hide the whole-cue voice envelope from the fragment's name pass.
-          // A bracketed sound description is not part of the voice text: judge the envelope without it.
           const bare = s => s.replace(/[ \t]*\[[^\[\]\n]*\]/g, '');
           if (original !== corrected && original.includes('"') && /[<{]/.test(original) &&
               corrector.quoteHint(original) === 'whole' &&
@@ -1033,7 +1028,6 @@ const external = (() => {
                 /\[/.test(original) && restoreWholeVoice(bare(original), bare(corrected), book) === bare(original)) &&
               (!blocked.size || applyNameExclusions(original, original, blocked) === original)) return original;
           if (split) {
-            // Dash speaker lines: a whole-voice line keeps its authored marks, like the full corrector does.
             const sep = /(\\[Nn]|\n)/, hint = corrector.quoteHint(original);
             const sourceParts = original.split(sep), parts = corrected.split(sep);
             const sourceLines = sourceParts.filter((_, k) => k % 2 === 0), lines = parts.filter((_, k) => k % 2 === 0);
@@ -1071,7 +1065,7 @@ const external = (() => {
       if (a === b) { texts[a] = output.texts[u]; return; }
       const parts = String(output.texts[u]).split(/\r?\n|\\[Nn]/);
       if (parts.length === b - a + 1) parts.forEach((p, k) => { texts[a + k] = p; });
-      else redo.push([a, b]);   // the model changed the line count: correct those lines one by one, as before
+      else redo.push([a, b]);
     });
     if (redo.length) {
       const lines = redo.flatMap(([a, b]) => cues.slice(a, b + 1));
