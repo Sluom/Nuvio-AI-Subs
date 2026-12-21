@@ -17,6 +17,7 @@ const database = (() => {
   const LISTS_TTL_DAYS = 90;
   const LISTS_COLL = 'lists';
   const RAW_NS = 'rawsrt';
+  const SUBDL_EXTENDED_NAMESPACES = new Set(['subdl-extended-raw', 'subdl-extended-list', 'subdl-extended-done', 'subdl-extended-receipt']);
   const DAY_SECONDS = 24 * 60 * 60;
   const RETRY_AFTER_MS = 30000;
 
@@ -123,7 +124,7 @@ const database = (() => {
   }
 
   function getTargetDb(ns) {
-    return (ns === RAW_NS) ? getTracksDb() : getPrimaryDb();
+    return (ns === RAW_NS || SUBDL_EXTENDED_NAMESPACES.has(ns)) ? getTracksDb() : getPrimaryDb();
   }
 
   async function init() {
@@ -735,7 +736,11 @@ const createSourcePins = (engine = 'ara') => {
     const u = String(url || '').trim();
     if (!u) return '';
     let path = '';
-    try { path = new URL(u).pathname; } catch (e) { path = u.split('?')[0]; }
+    try {
+      const parsed = new URL(u);
+      if (parsed.hostname === 'subdl-extended.invalid') return require('../sources/subdl-extended').parseRef(u)?.pack || '';
+      path = parsed.pathname;
+    } catch (e) { path = u.split('?')[0]; }
     const segs = path.split('/').filter(Boolean);
     if (!segs.length) return '';
     let last = segs[segs.length - 1].toLowerCase();
@@ -1295,7 +1300,7 @@ const prefetch = (() => {
 
   async function runNextEpisodePrefetch(info) {
       const { targetId, label, trackNum, rawConfig, kitsuId, kitsuEp, proto, host, port } = info;
-      nextEpTimers.delete(targetId);
+      nextEpTimers.delete(info.extendedScope ? targetId + ':' + info.extendedScope : targetId);
       let nextTargetId = await resolveNextEpisodeTargetId(targetId);
       if (!nextTargetId) return;
 
@@ -1335,7 +1340,7 @@ const prefetch = (() => {
           }
       } catch (e) {}
 
-      const prefetchKey = [nextTargetId, label, 'track' + trackNum].join('_');
+      const prefetchKey = [nextTargetId, label, 'track' + trackNum, ...(info.extendedScope ? [info.extendedScope] : [])].join('_');
       if (prefetchedNextSet.has(prefetchKey)) {
           console.log('[تجهيز] ' + nextTargetId + ' مجهّزة مسبقاً (' + label + ' مسار ' + trackNum + ')');
           return;
@@ -1382,7 +1387,7 @@ const prefetch = (() => {
           if (!matched && label.startsWith('ARA-')) {
               const want = parseInt(trackNum, 10);
               let nearest = 0;
-              for (const s of subs) {
+              for (const { s } of candidates) {
                   if (!s || !s.url) continue;
                   try {
                       const u = new URL(s.url);
@@ -1429,10 +1434,11 @@ const prefetch = (() => {
       const nextTargetId = getNextEpisodeTargetId(targetId);
       if (!nextTargetId) return;
 
-      const prefetchKey = [nextTargetId, label, 'track' + trackNum].join('_');
+      const prefetchKey = [nextTargetId, label, 'track' + trackNum, ...(info.extendedScope ? [info.extendedScope] : [])].join('_');
       if (prefetchedNextSet.has(prefetchKey)) return;
 
-      const existing = nextEpTimers.get(targetId);
+      const timerKey = info.extendedScope ? targetId + ':' + info.extendedScope : targetId;
+      const existing = nextEpTimers.get(timerKey);
       if (existing) {
           if (existing.timer) clearTimeout(existing.timer);
           if (existing.label !== label || String(existing.trackNum) !== String(trackNum)) {
@@ -1447,12 +1453,12 @@ const prefetch = (() => {
           }, NEXT_EP_DELAY_MS);
           console.log('[تجهيز] بدأ مؤقت 3 دقائق على ' + targetId + ' ⟵ لتجهيز ' + nextTargetId + ' (' + label + ' مسار ' + trackNum + ')');
       }
-      nextEpTimers.set(targetId, entry);
+      nextEpTimers.set(timerKey, entry);
   }
 
-  function activatePendingNextEpTimer(targetId, label, trackNum) {
+  function activatePendingNextEpTimer(targetId, label, trackNum, extendedScope) {
       if (!targetId) return;
-      const existing = nextEpTimers.get(targetId);
+      const existing = nextEpTimers.get(extendedScope ? targetId + ':' + extendedScope : targetId);
       if (!existing || existing.timer) return;
 
       if (existing.label === label && String(existing.trackNum) === String(trackNum)) {

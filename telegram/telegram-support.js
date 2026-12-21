@@ -677,7 +677,9 @@ function pushBatch(b) {
 }
 
 function pickBatchTrack(tracks, ext, want, pin, ai = false) {
-  const same = (tracks || []).filter(x => x.ext === ext && x.track >= 1 && !!x.ai === ai).sort((a, b) => a.track - b.track);
+  const extendedTrack = Number(want) >= 21 && Number(want) <= (ai && ext === 'ass' ? 30 : 24);
+  const same = (tracks || []).filter(x => x.ext === ext && x.track >= 1 && !!x.ai === ai &&
+    (x.source === 'subdl-extended') === extendedTrack).sort((a, b) => a.track - b.track);
   if (!same.length) return null;
   if (pin) {
     const match = same.find(x => x.pinned && (ai ? aiPins : srcpins).matches(pin,
@@ -842,6 +844,13 @@ async function savedBatchResult(rep, rec) {
     }
     const legacy = await db.loadDoc('job', rec.aiKey);
     return legacy?.content ? { ...done(), jobKey: rec.aiKey, targetId: rec.storageId || rec.id } : null;
+  }
+  if (rep.site === 'subdl-extended' || Number(rec.track || rep.track) >= 21) {
+    const id = rec.storageId || rec.id;
+    const ext = require('../sources/subdl-extended');
+    const rows = await ext.findCorrections(getCtx()?.extendedShortId, [id], [rep.ext]).catch(() => []);
+    for (const row of rows) if ((await db.loadDoc('job', row.key))?.content) return { ...done(), targetId: id, jobKey: row.key };
+    return null;
   }
   for (const id of new Set([rec.storageId || rec.id, rec.altId || rec.id, rec.id])) {
     const stored = await db.loadDoc('job', trackKey('ARA-' + rep.ext.toUpperCase(), id, rec.track || rep.track));

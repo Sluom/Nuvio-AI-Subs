@@ -1903,6 +1903,18 @@ async function scanBestSeasons(session, result, active) {
   const track = result.track, site = sourceId(track.source), ext = track.ext;
   const meta = await getMeta(session.imdb);
   if (!meta?.all.size) throw new Error('missing seasons');
+  if (site === 'subdl-extended') {
+    const extended = require('../sources/subdl-extended');
+    const ref = extended.parseRef(track.url);
+    const seasons = [...meta.all.keys()].sort((a,b) => a-b);
+    if (!active() || !ref) return null;
+    const ids = seasons.map(season => session.imdb + ':' + season + ':1');
+    const files = await extended.cachedTracks(session.extendedShortId, ids, true);
+    if (!active()) return null;
+    const seen = new Set(files.map(row => extended.parseRef(row.url))
+      .filter(r => r && r.ext === ext && r.scope === ref.scope && r.pack === ref.pack).map(r => r.id));
+    return seasons.map((season, i) => ({ season, status: seen.has(ids[i]) ? 'pack' : 'unknown', cached: true }));
+  }
   const keys = session.coverageKeys;
   const src = require('../sources/araFetch');
   const pages = new Map(), archives = new Map(), accounts = new Map(), accountDetails = new Map();

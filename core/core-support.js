@@ -298,7 +298,9 @@ function fromPath(raw) {
     const track = Number(path.searchParams.get('track'));
     const lang = path.searchParams.get('src') || '';
     const n = numberOf(ext, track);
-    if (!ext || !validId(id) || !/^https?:/.test(url) || !Number.isInteger(n) || n < 1 || n > 4) return null;
+    const ref = require('../sources/subdl-extended').parseRef(url);
+    if (!ext || !validId(id) || !/^https?:/.test(url) || !Number.isInteger(n) ||
+      (ref ? ref.id !== id || ref.ext !== ext || n < 21 || n > 24 : n < 1 || n > 4)) return null;
     return { ext, id, track, n, url, lang, key: keyOf(ext, id, url, lang) };
   } catch { return null; }
 }

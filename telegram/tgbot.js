@@ -537,14 +537,28 @@ const CTX_RESAVE_MS = 12 * 60 * 60 * 1000;
 
 let ctx = null;
 let ctxSavedRaw = '';
+let ctxSavedExtended = '';
+const extendedIdOf = s => typeof s === 'string' && /^x[A-Za-z0-9_-]{22}$/.test(s) ? s : '';
+function safeContextRaw(raw) {
+  const rawText = String(raw);
+  try {
+    const parsed = batchConfigOf(rawText);
+    if (parsed && ['subdlExtendedKey', 'subdlExtendedEnabled', 'subdlExtendedMaxTracks'].some(k => Object.hasOwn(parsed, k))) {
+      const { subdlExtendedKey, subdlExtendedEnabled, subdlExtendedMaxTracks, ...clean } = parsed;
+      return JSON.stringify(clean);
+    }
+  } catch {}
+  return rawText;
+}
 let ctxSavedAt = 0;
 const reqs = new Map();
 
 function saveCtx() {
   try {
     if (!ctx) return;
-    if (ctx.rawConfig === ctxSavedRaw && Date.now() - ctxSavedAt < CTX_RESAVE_MS) return;
+    if (ctx.rawConfig === ctxSavedRaw && (ctx.extendedShortId || '') === ctxSavedExtended && Date.now() - ctxSavedAt < CTX_RESAVE_MS) return;
     ctxSavedRaw = ctx.rawConfig;
+    ctxSavedExtended = ctx.extendedShortId || '';
     ctxSavedAt = Date.now();
     Promise.resolve(db.saveDoc(CTX_NS, 'ctx', ctx)).catch(() => {});
   } catch (e) {}
@@ -555,8 +569,10 @@ async function loadCtx() {
   try {
     const d = await db.loadDoc(CTX_NS, 'ctx');
     if (!ctx && d && d.rawConfig) {
-      ctx = { rawConfig: String(d.rawConfig), host: d.host || '', proto: d.proto || 'https' };
+      const extendedShortId = extendedIdOf(d.extendedShortId);
+      ctx = { ...(extendedShortId ? { extendedShortId } : {}), rawConfig: safeContextRaw(d.rawConfig), host: d.host || '', proto: d.proto || 'https' };
       ctxSavedRaw = ctx.rawConfig;
+      ctxSavedExtended = ctx.extendedShortId || '';
       ctxSavedAt = Date.now();
       console.log('[طلب يدوي] تم استرجاع الإعدادات من قاعدة البيانات');
     }
@@ -569,8 +585,10 @@ function noteContext(req) {
     if (req && req.headers && req.headers['x-nuvio-nonote']) return;
     const raw = req && req.params && req.params.config;
     if (!raw) return;
+    const extendedShortId = extendedIdOf(req.extendedShortId);
     ctx = {
-      rawConfig: String(raw),
+      ...(extendedShortId ? { extendedShortId } : {}),
+      rawConfig: safeContextRaw(raw),
       host: (req.headers && (req.headers['x-forwarded-host'] || req.headers.host)) || '',
       proto: (req.headers && req.headers['x-forwarded-proto']) || 'https'
     };
@@ -586,12 +604,15 @@ function parseRequest(text) {
 }
 
 async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = false) {
-  const rawCfg = rawOverride || ctx.rawConfig;
+  const extendedId = ctx.extendedShortId;
+  const overrideModel = extendedId && rawOverride ? extendedModelOf(rawOverride) : '';
+  const rawCfg = extendedId || rawOverride || ctx.rawConfig;
   const path = (rawCfg ? '/' + encodeURIComponent(rawCfg) : '')
     + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1' + (batch ? '&batch=1' : '')
     + (mode === 'best' ? '&best=1' : mode === 'manual' ? '&manual=1' : mode === 'complete' ? '&complete=1' : '') + (refresh ? '&refresh=1' : '');
   const hdrs = { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto };
-  if (rawOverride) hdrs['x-nuvio-nonote'] = '1';
+  if (rawOverride || extendedId) hdrs['x-nuvio-nonote'] = '1';
+  if (overrideModel) hdrs['x-nuvio-ext-batch-model'] = overrideModel;
   const r = await axios.get('http://127.0.0.1:' + PORT + path, {
     headers: hdrs,
     timeout: batch || mode === 'manual' ? 240000 : LIST_TIMEOUT_MS, validateStatus: () => true
@@ -614,7 +635,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       const track = Number(u.searchParams.get('track'));
       const targetId = u.searchParams.get('id');
       const id = parseRequest(targetId);
-      out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: u.pathname + u.search,
+      out.push({ ext, track, site, ai, sourceLang: ai ? s.sourceLang || 'ai' : '', displayNumber: ai && ext === 'srt' ? (s.displayNumber || track) : displayTrackNumber(ext, track, ai), pinned: s.pinned === true, ready: s.ready === true, path: overrideModel && u.pathname.startsWith('/' + extendedId + '/') ? withExtendedModel(u.pathname + u.search, overrideModel) : u.pathname + u.search,
         ...(mode === 'best' ? { sdhMeta: s.sdhMeta === true, uploader: s.uploader } : {}),
         ...(mode === 'complete' ? { uploader: s.uploader, sourceId: s.player?.sourceId, ...(s.seasonPinned === true ? { seasonPinned: true } : {}) } : {}),
         source: normalizeSourceId(String(s.source || '').toLowerCase()), name: String(s.rel || '').slice(0, mode === 'best' ? 1000 : 200),
@@ -628,6 +649,7 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
 
 async function startPath(path, nopf, batch) {
   try {
+    path = promoteExtendedPath(path);
     const aiPath = aiJobs.fromPath(path);
     const resume = aiPath && nopf && !path.includes('&airetry=1') && settings.get('show_ai_always');
     const resumeAra = batch?.completion && /\/stream-ara\.(srt|ass)\?/.test(path);
@@ -792,6 +814,10 @@ async function completionHistory(ext, stored) {
 
 async function completionReady(ids, ext) {
   const rows = ids.flatMap(id => [1, 2, 3, 4].map(track => ({ id, track, key: trackKey('ARA-' + ext.toUpperCase(), id, track) })));
+  if (ctx?.extendedShortId) {
+    const extra = await require('../sources/subdl-extended').findCorrections(ctx.extendedShortId, ids.slice(0, 1), [ext]).catch(() => []);
+    rows.push(...extra);
+  }
   const live = rows.find(x => completionLive(x.key));
   if (live) return live;
   const found = await db.existingDocKeys('job', rows.map(x => x.key));
@@ -954,11 +980,43 @@ function configWithModel(raw, model) {
   } catch (e) { return null; }
 }
 
+function extendedModelOf(raw) {
+  try {
+    const model = batchConfigOf(raw)?.batchCorrectorModel;
+    return typeof model === 'string' && (aiModelSupported(model) || BATCH_MODELS.some(m => m.model === model)) ? model : '';
+  } catch { return ''; }
+}
+
+function withExtendedModel(path, model) {
+  if (!model) return path;
+  const url = new URL(path, 'http://127.0.0.1');
+  url.searchParams.set('extBatchModel', model);
+  return url.pathname + url.search;
+}
+
+function promoteExtendedPath(path) {
+  if (!ctx?.extendedShortId || typeof path !== 'string') return path;
+  try {
+    const prefixed = /^\/([^/]+)(\/stream-(?:ara|ai)\.(?:srt|ass)\?[^#]+)$/.exec(path);
+    if (!prefixed) return path;
+    const raw = decodeURIComponent(prefixed[1]);
+    if (raw === ctx.extendedShortId) return path;
+    const supplied = batchConfigOf(raw), current = batchConfigOf(ctx.rawConfig);
+    const { batchCorrectorModel: ignored1, ...a } = supplied;
+    const { batchCorrectorModel: ignored2, ...b } = current;
+    if (JSON.stringify(a) !== JSON.stringify(b)) return path;
+    return withExtendedModel('/' + ctx.extendedShortId + prefixed[2], extendedModelOf(raw));
+  } catch { return path; }
+}
+
 function swapPathConfig(path, newRaw) {
   try {
     if (!ctx || !ctx.rawConfig || path[0] !== '/') return null;
     const i = path.indexOf('/', 1);
-    if (i < 0 || decodeURIComponent(path.slice(1, i)) !== ctx.rawConfig) return null;
+    if (i < 0) return null;
+    const prefix = decodeURIComponent(path.slice(1, i));
+    if (ctx.extendedShortId && prefix === ctx.extendedShortId) return withExtendedModel(path, extendedModelOf(newRaw));
+    if (prefix !== ctx.rawConfig) return null;
     return '/' + encodeURIComponent(newRaw) + path.slice(i);
   } catch (e) { return null; }
 }
@@ -1456,7 +1514,9 @@ async function onAiAction(cq) {
       if (!ctx) return answerCb(cq, 'افتح Nuvio مرة وحدة أول.');
       const raw = aiModelSupported(d.primary) ? configWithModel(ctx.rawConfig, d.primary) : ctx.rawConfig;
       const q = new URLSearchParams({ id: d.id, track: d.track, url: d.url, ...(d.lang ? { src: d.lang } : {}) });
-      const r = await retryAiPath((raw ? '/' + encodeURIComponent(raw) : '') + '/stream-ai.' + d.ext + '?' + q);
+      const extId = ctx.extendedShortId;
+      const path = (extId || raw ? '/' + encodeURIComponent(extId || raw) : '') + '/stream-ai.' + d.ext + '?' + q;
+      const r = await retryAiPath(extId && raw ? withExtendedModel(path, extendedModelOf(raw)) : path);
       return answerCb(cq, r.state === 'started' ? 'بدأت إعادة التجهيز.' : r.state === 'ready' ? 'التراك مكتمل.' : 'تعذرت إعادة المحاولة.');
     }
     const doc = await db.loadDoc('job', d.key);
@@ -1471,6 +1531,11 @@ async function onAiAction(cq) {
       }));
     }
     if (!settings.get('show_ai_always') || !/^tt\d+:\d+:\d+$/.test(d.id)) return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
+    const extended = require('../sources/subdl-extended');
+    if (extended.parseRef(d.url)) {
+      const ok = await extended.pin(d.url, 'ai', m[1] === 'u');
+      return answerCb(cq, ok ? (m[1] === 'u' ? 'أُلغي تثبيت SubDL Extended' : 'تم تثبيت SubDL Extended لهذا المسلسل') : 'تعذّر تعديل تثبيت SubDL Extended');
+    }
     const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin };
     const current = await aiPins.forSeries(d.id);
     const hit = current.find(p => p.kind === d.ext && (aiPins.matches(p, item) || pinContinuity.matchesReceipt(p, item, aiPins)));

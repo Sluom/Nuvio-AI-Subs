@@ -255,8 +255,16 @@ const packs = (() => {
       })],
       [button('📁 مصحّحة عندي وترجماتي الخاصة', () => corrected(s))],
       [button('🤖 ترجمات AI المحفوظة', () => storedAiMenu(s))],
-      [button('📦 جاهزة من المواقع', () => catalog(s, false))]
+      [button('📦 جاهزة من المواقع', () => catalog(s, false))],
+      ...(H.getCtx?.()?.extendedShortId ? [[button('📦 SubDL Extended: الحلقات المرشحة المحفوظة', () => extendedCatalog(s))]] : [])
     ]);
+  }
+
+  async function ownedAi(rows) {
+    const extended = require('../sources/subdl-extended');
+    if (!rows.some(d => extended.parseRef(d.url))) return rows;
+    const scope = await extended.ownerScope(H.getCtx?.()?.extendedShortId).catch(() => '');
+    return rows.filter(d => { const ref = extended.parseRef(d.url); return !ref || ref.scope === scope; });
   }
 
   async function storedAi(s) {
@@ -268,7 +276,8 @@ const packs = (() => {
     if (!candidates) throw new Error('Database unavailable');
     const ready = await db.existingDocKeys('job', candidates.map(d => d.key));
     if (!ready) throw new Error('Database unavailable');
-    return candidates.filter(d => ready.has(d.key) && eps.has(d.id)).map(d => ({
+    const owned = await ownedAi(candidates);
+    return owned.filter(d => ready.has(d.key) && eps.has(d.id)).map(d => ({
       ep: eps.get(d.id), ext: d.ext, n: d.n, ai: true, key: d.key,
       variant: aiJobs.digest(d.key).slice(0, 8)
     })).sort((a, b) => a.ep.season - b.ep.season || a.ep.episode - b.ep.episode || a.n - b.n);
@@ -288,6 +297,12 @@ const packs = (() => {
     const candidates = [];
     for (const ep of episodes) for (const ext of formats) for (let n = 1; n <= 4; n++) {
       for (const id of ep.ids) candidates.push({ ep, ext, n, id, key: H.trackKey('ARA-' + ext.toUpperCase(), id, n) });
+    }
+    const extendedId = H.getCtx?.()?.extendedShortId;
+    if (extendedId) {
+      const canonical = new Map(episodes.map(ep => [s.imdb + ':' + ep.season + ':' + ep.episode, ep]));
+      const rows = await require('../sources/subdl-extended').findCorrections(extendedId, [...canonical.keys()], formats).catch(() => []);
+      for (const row of rows) if (canonical.has(row.id)) candidates.push({ ep: canonical.get(row.id), ext: row.ext, n: row.track, id: row.id, key: row.key });
     }
     const found = await db.existingDocKeys('job', candidates.map(x => x.key));
     if (!found) throw new Error('Database unavailable');
@@ -341,6 +356,40 @@ const packs = (() => {
     if (count < s.wanted.length) rows.push([button('📦 ' + (count ? 'كمّل الناقص من حزمة تختارها' : 'ابحث عن حزمة جاهزة'), () => catalog(s, !!count))]);
     rows.push([button('رجوع', () => corrected(s))]);
     await menu(s, s.label + '\n' + ext.toUpperCase() + ' يغطي ' + count + ' من ' + s.wanted.length + ' حلقة.', rows);
+  }
+
+  async function extendedCatalog(s) {
+    const owner = H.getCtx?.()?.extendedShortId;
+    if (!owner) return scope(s, s.scope);
+    const extended = require('../sources/subdl-extended');
+    const byId = new Map(s.wanted.map(ep => [[s.imdb, ep.season, ep.episode].join(':'), ep]));
+    const scopeId = await extended.ownerScope(owner);
+    const rows = scopeId ? await extended.cachedTracks(owner, [...byId.keys()]) : [];
+    const candidates = [];
+    for (const row of rows || []) {
+      const url = row.url;
+      const ref = extended.parseRef(url);
+      if (!ref || ref.scope !== scopeId) continue;
+      const { id, ext } = ref;
+      const ep = byId.get(id);
+      if (!ep) continue;
+      candidates.push({ ep, id, ext, url, track: row.track });
+    }
+    const buttons = [];
+    for (const ext of ['srt', 'ass']) {
+      const selected = candidates.filter(row => row.ext === ext);
+      const episodes = new Set(selected.map(row => row.id)).size;
+      if (!episodes) continue;
+      buttons.push([button('📥 افحص وجهّز ' + ext.toUpperCase() + ' · ' + episodes + ' حلقة مرشحة', async () => {
+        if (H.getCtx?.()?.extendedShortId !== owner || await extended.ownerScope(owner) !== scopeId) return scope(s, s.scope);
+        s.format = ext;
+        return prepare(s, false, [], { owner, scopeId, rows: selected });
+      })]);
+    }
+    buttons.push([button('رجوع', () => scope(s, s.scope))]);
+    await menu(s, s.label + '\n' + (candidates.length
+      ? 'مرشحات Extended من قوائم الحلقات المحفوظة. التغطية تُحسب بعد التحقق من ملفات ZIP.'
+      : 'لا توجد مرشحات Extended في قوائم الحلقات المحفوظة لهذا النطاق.'), buttons);
   }
 
   async function catalog(s, mixed) {
@@ -424,7 +473,7 @@ const packs = (() => {
     return indexes.abs.get(n);
   }
 
-  async function prepare(s, includeStored, packs) {
+  async function prepare(s, includeStored, packs, extendedSelection) {
     await menu(s,s.label + '\n⏳ أفحص الملفات وأجهّز البكج…');
     await discard(s);
     s.dir = await fs.mkdtemp(path.join(os.tmpdir(),'nuvio-pack-'));
@@ -503,6 +552,21 @@ const packs = (() => {
         selectedCoverage.push(p.site + ' · ' + String(p.name).slice(0,70) + ' · ' + matched.size + ' حلقة');
       } catch { failed++; }
     }
+    if (extendedSelection) {
+      const extended = require('../sources/subdl-extended');
+      const seen = new Set();
+      for (const [i, row] of extendedSelection.rows.entries()) {
+        if (H.getCtx?.()?.extendedShortId !== extendedSelection.owner) break;
+        if (seen.has(row.url)) continue;
+        seen.add(row.url);
+        try {
+          const value = await extended.readRef(row.url, { imdbId: s.imdb, season: row.ep.season, episode: row.ep.episode });
+          const content = value?.text ?? value?.content ?? value;
+          if ((!Buffer.isBuffer(content) && typeof content !== 'string') || !content.length) { failed++; continue; }
+          await add(row.ep, 'subdl-extended.track' + (i + 1) + '.' + row.ext, Buffer.from(content));
+        } catch { failed++; }
+      }
+    }
     await flush();
     const scopes = new Map();
     for (const ep of s.wanted) if (available.has(ep.abs)) {
@@ -524,8 +588,16 @@ const packs = (() => {
       ...preview, ...coverage, ...selectedCoverage, includeStored ? 'مصحّحة: ' + fromDb.size + ' · من المصادر: ' + (available.size-fromDb.size) : '',
       unknown ? 'تجاوزت ملفات تعذّر تحديد رقم حلقتها: ' + unknown : '', failed ? 'تعذّرت قراءة ملفات أو حزم: ' + failed : ''].filter(Boolean);
     const rows = [];
-    if (s.parts.length) rows.push([button('📥 نزّل ZIP' + (s.parts.length > 1 ? ' · ' + s.parts.length + ' أجزاء' : ''), () => deliver(s))]);
+    if (s.parts.length) rows.push([button('📥 نزّل ZIP' + (s.parts.length > 1 ? ' · ' + s.parts.length + ' أجزاء' : ''), async () => {
+      if (extendedSelection && (H.getCtx?.()?.extendedShortId !== extendedSelection.owner ||
+          await require('../sources/subdl-extended').ownerScope(extendedSelection.owner) !== extendedSelection.scopeId)) {
+        await discard(s);
+        return scope(s, s.scope);
+      }
+      return deliver(s);
+    })]);
     if (packs.length) rows.push([button('رجوع للحزم', () => packPage(s,0))]);
+    if (extendedSelection) rows.push([button('رجوع إلى SubDL Extended', () => extendedCatalog(s))]);
     await menu(s,report.join('\n').slice(0,4000), rows);
   }
 
@@ -651,7 +723,8 @@ const downloads = (() => {
 
   async function fetchList(type, targetId) {
     const ctx = H.getCtx();
-    const path = (ctx.rawConfig ? '/' + encodeURIComponent(ctx.rawConfig) : '')
+    const config = ctx.extendedShortId || ctx.rawConfig;
+    const path = (config ? '/' + encodeURIComponent(config) : '')
       + '/subtitles/' + type + '/' + encodeURIComponent(targetId).replace(/%3A/gi, ':') + '.json?bgq=1&download=1';
     const r = await axios.get('http://127.0.0.1:' + PORT + path, {
       headers: { 'x-forwarded-host': ctx.host || ('127.0.0.1:' + PORT), 'x-forwarded-proto': ctx.proto || 'https' },
@@ -720,8 +793,11 @@ const downloads = (() => {
       if (foundAi?.length) {
         const available = await db.existingDocKeys('job', foundAi.map(d => d.key));
         const shownKeys = new Set(items.filter(x => x.kind === 'ai' && x.ready).map(x => aiJobs.fromPath(x.path)?.key));
+        const extended = require('../sources/subdl-extended');
+        const scope = foundAi.some(d => extended.parseRef(d.url)) ? await extended.ownerScope(H.getCtx?.()?.extendedShortId).catch(() => '') : '';
         for (const d of foundAi) {
-          if (!available?.has(d.key) || shownKeys.has(d.key)) continue;
+          const ref = extended.parseRef(d.url);
+          if ((ref && ref.scope !== scope) || !available?.has(d.key) || shownKeys.has(d.key)) continue;
           items.push({ kind: 'ai', ready: true, number: d.n, ext: d.ext, id: 'AI-' + d.ext + '-' + d.n,
             site: d.site, sourceLang: d.pinLang, sourceId: aiJobs.digest(d.key).slice(0, 6), jobKey: d.key });
         }

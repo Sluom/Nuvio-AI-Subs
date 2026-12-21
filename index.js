@@ -7,6 +7,7 @@ const axios = require('axios');
 const { handleTranslationSrtDetailed, handleTranslationAssDetailed, shared: { subtitleUrl, fetchAndExtractSub, extractCuesUniversal, hasSubtitleText, dropLineCaches } } = require('./ai/ai');
 const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
 const { getSubDL, getTSubDL } = require('./sources/subdl');
+const extended = require('./sources/subdl-extended');
 const { getSubSource } = require('./sources/subsource');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
@@ -86,6 +87,19 @@ app.use(async (req, res, next) => {
             shortCachePut(seg, raw);
         }
         req.shortId = seg;
+        let stored;
+        try { stored = JSON.parse(raw); } catch {}
+        if (stored && (Object.hasOwn(stored, 'subdlExtendedKey') || Object.hasOwn(stored, 'subdlExtendedEnabled'))) {
+            const { subdlExtendedKey, subdlExtendedEnabled, subdlExtendedMaxTracks, ...legacy } = stored;
+            const cfg = parseConfig(raw, undefined, true);
+            req.extendedKeyPresent = Boolean(cfg.subdlExtendedKey);
+            if (cfg.subdlExtendedEnabled) {
+                req.extendedOptions = { subdlExtendedKey: cfg.subdlExtendedKey, subdlExtendedEnabled: true,
+                    subdlExtendedMaxTracks: cfg.subdlExtendedMaxTracks };
+                req.extendedShortId = seg;
+            }
+            raw = JSON.stringify(legacy);
+        }
         req.url = '/' + encodeURIComponent(raw) + pathPart.slice(seg.length + 1) + query;
         next();
     } catch (e) {
@@ -103,6 +117,8 @@ function shortRateOk(ip) {
     if (shortRate.size > 2000) shortRate.clear();
     return true;
 }
+const extendedMaxTracks = value => Number.isInteger(value) && value >= 1 && value <= 4 ? value : 1;
+const extendedKey = value => typeof value === 'string' && value.trim().length < 500 && !/[\s,]/.test(value.trim()) ? value.trim() : '';
 const SHORT_STR_FIELDS = ['model', 'translationModel', 'tmdbKey', 'subdlKey', 'subsourceKey', 'oscomKey', 'oscomUser', 'oscomPass', 'wyzieKey'];
 app.post('/api/short-config', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -116,13 +132,32 @@ app.post('/api/short-config', async (req, res) => {
     const clean = { keys: [...new Set(c.keys.map(k => k.trim()).filter(k => k && !/^(gsk_|mstrl_)/i.test(k)))] };
     if (!clean.keys.length) return res.status(400).json({ error: 'Gemini API key required.' });
     for (const f of SHORT_STR_FIELDS) if (typeof c[f] === 'string' && c[f] && c[f].length < 500) clean[f] = c[f];
-    const json = JSON.stringify(clean);
-    if (json.length > 60000) return res.status(400).json({ error: 'الإعداد كبير جداً.' });
-    let id = '';
+    let id = '', previous = {};
     if (typeof body.id === 'string' && SHORT_RE.test(body.id)) {
         const ex = await db.loadLink(body.id);
-        if (ex.ok && ex.value) id = body.id;
+        if (ex.ok && ex.value) {
+            id = body.id;
+            try { previous = JSON.parse(ex.value) || {}; } catch {}
+        }
     }
+    const extensionFields = ['subdlExtendedKey', 'subdlExtendedEnabled', 'subdlExtendedMaxTracks'];
+    if (extensionFields.some(f => Object.hasOwn(c, f) || Object.hasOwn(previous, f))) {
+        const replacement = extendedKey(c.subdlExtendedKey);
+        if (c.subdlExtendedKey != null && c.subdlExtendedKey !== '' && !replacement) {
+            return res.status(400).json({ error: 'أدخل مفتاحًا واحدًا صالحًا لـ SubDL Extended.' });
+        }
+        const key = replacement || extendedKey(previous.subdlExtendedKey);
+        const enabled = (Object.hasOwn(c, 'subdlExtendedEnabled') ? c : previous).subdlExtendedEnabled === true;
+        if (key && String(clean.subdlKey || '').split(',').some(k => k.trim() === key)) {
+            return res.status(400).json({ error: 'مفتاح SubDL Extended يجب أن يختلف عن مفتاح SubDL الأساسي.' });
+        }
+        if (enabled && !key) return res.status(400).json({ error: 'يتطلب تفعيل SubDL Extended مفتاحًا منفصلًا.' });
+        if (key) clean.subdlExtendedKey = key;
+        clean.subdlExtendedEnabled = enabled;
+        clean.subdlExtendedMaxTracks = extendedMaxTracks((Object.hasOwn(c, 'subdlExtendedMaxTracks') ? c : previous).subdlExtendedMaxTracks);
+    }
+    const json = JSON.stringify(clean);
+    if (json.length > 60000) return res.status(400).json({ error: 'الإعداد كبير جداً.' });
     if (!id) id = 'x' + crypto.randomBytes(16).toString('base64url');
     const ok = await db.saveLink(id, json);
     if (!ok) return res.status(503).json({ error: 'تعذر الحفظ بقاعدة البيانات.' });
@@ -524,7 +559,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                             const entry = { status: 'done', content: completeDoc.content, complete: true };
                             translationCache[cacheKey] = translationCache[requestedKey] = entry;
                             if (aiDoc) aiLive.set(requestedKey, aiDoc);
-                            activatePendingNextEpTimer(targetId, label, trackNum);
+                            activatePendingNextEpTimer(targetId, label, trackNum, extended.parseRef(curUrl)?.scope);
                             note('done', { total: extractCuesUniversal(completeDoc.content).length, missing: 0 }, { actualModel: false, model: null });
                             return;
                         }
@@ -557,6 +592,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                         while (aiLive.size > 1000) aiLive.delete(aiLive.keys().next().value);
                     }
                     const saved = await db.saveDoc('job', cacheKey, { content: r.content, ...(label === 'ARA-SRT' && r.readingTiming ? { readingTiming: r.readingTiming } : {}), ...(aiDoc ? { ai: aiDoc } : isAra ? { ara: { id: targetId, generation: curExtra.araGeneration || null, source: await sourceWork.actual, ...(voiceBook ? { voiceBook } : {}) } } : {}) });
+                    if (saved && isAra && extended.parseRef(curUrl)) await extended.recordCorrection(curUrl, cacheKey, trackNum).catch(() => {});
                     if (saved) console.log('💾 [MongoDB] ' + label + ' Track ' + trackNum + ': تم حفظ النتيجة دائماً في mongo');
                     if (round > 1) console.log('[' + label + '] Track ' + trackNum + ': اكتملت الترجمة/التصحيح بعد ' + round + ' جولات ✅');
                     note('done', r);
@@ -979,8 +1015,8 @@ function getBaseUrl(req) {
     return proto + '://' + host;
 }
 
-function parseConfig(raw, onError) {
-    const cfg = { keys: [], model: DEFAULT_MODEL, translationModel: DEFAULT_MODEL, batchCorrectorModel: '', tmdbKey: '', subdlKey: '', subsourceKey: '', oscomKey: '', oscomUser: '', oscomPass: '', wyzieKey: '' };
+function parseConfig(raw, onError, shortConfig = false) {
+    const cfg = { keys: [], model: DEFAULT_MODEL, translationModel: DEFAULT_MODEL, batchCorrectorModel: '', tmdbKey: '', subdlKey: '', subsourceKey: '', oscomKey: '', oscomUser: '', oscomPass: '', wyzieKey: '', subdlExtendedKey: '', subdlExtendedEnabled: false, subdlExtendedMaxTracks: 1 };
     if (!raw) return cfg;
     try {
         let d;
@@ -991,6 +1027,12 @@ function parseConfig(raw, onError) {
         if (CORRECTOR_MODEL_CHOICES.includes(d.batchCorrectorModel) || aiModelSupported(d.batchCorrectorModel)) cfg.batchCorrectorModel = d.batchCorrectorModel;
         if (d.tmdbKey) cfg.tmdbKey = d.tmdbKey;
         if (d.subdlKey) cfg.subdlKey = String(d.subdlKey).trim();
+        if (shortConfig) {
+            const key = extendedKey(d.subdlExtendedKey);
+            if (key && !cfg.subdlKey.split(',').some(k => k.trim() === key)) cfg.subdlExtendedKey = key;
+            cfg.subdlExtendedEnabled = Boolean(cfg.subdlExtendedKey) && d.subdlExtendedEnabled === true;
+            cfg.subdlExtendedMaxTracks = extendedMaxTracks(d.subdlExtendedMaxTracks);
+        }
         if (d.subsourceKey) cfg.subsourceKey = String(d.subsourceKey).trim();
         if (d.oscomKey) cfg.oscomKey = String(d.oscomKey).trim();
         if (d.oscomUser) cfg.oscomUser = String(d.oscomUser).trim();
@@ -1028,9 +1070,13 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
         oscomKey: existingOsComKey, oscomUser: existingOsComUser, oscomPass: existingOsComPass,
         wyzieKey: existingWyzieKey
     } = parseConfig(req.params.config, e => console.error('[Configure] Failed to parse existing config:', e.message));
+    const { subdlExtendedKey: existingExtendedKey, subdlExtendedEnabled: existingExtendedEnabled,
+        subdlExtendedMaxTracks: existingExtendedMax = 1 } = req.extendedOptions || {};
+    const extendedKeyPresent = Boolean(existingExtendedKey || req.extendedKeyPresent);
     const escapeText = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const keyRowsHtml = '<details><summary>مفاتيح Gemini (<span id="key-count">' + existingKeys.length + '</span>)</summary><textarea id="gemini-keys" rows="7" style="width:100%;box-sizing:border-box;padding:10px;border-radius:6px;background:#0f172a;color:#fff;border:1px solid #334155;direction:ltr" placeholder="API keys (one per line or comma-separated)">' + escapeText(existingKeys.join('\n')) + '</textarea></details>';
     const modelOptions = MODELS.map(([v, n]) => '<option value="' + v + '"' + (existingModel === v ? ' selected' : '') + '>' + n + '</option>').join('');
+    const extendedOptions = [1, 2, 3, 4].map(n => '<option value="' + n + '"' + (existingExtendedMax === n ? ' selected' : '') + '>' + n + '</option>').join('');
     const bannerHtml = existingKeys.length > 0
         ? '<div class="status-banner">✅ تم تحميل ' + existingKeys.length + ' مفتاح موجود مسبقًا — عدّل حسب حاجتك</div>'
         : '';
@@ -1073,6 +1119,14 @@ input[type="text"],input[type="password"]{width:100%;padding:10px;border-radius:
 <input type="text" id="subdl-key" placeholder="مفتاح SubDL" value="` + attr(existingSubdlKey) + `">
 </div>
 <div class="input-group">
+<label for="subdl-extended-enabled"><input type="checkbox" id="subdl-extended-enabled"` + (existingExtendedEnabled ? ' checked' : '') + `> تفعيل SubDL Extended (اختياري)</label>
+<label for="subdl-extended-key">مفتاح SubDL Extended المنفصل</label>
+<input type="password" id="subdl-extended-key" dir="ltr" autocomplete="new-password" maxlength="499" placeholder="مفتاح مستقل عن SubDL الأساسي">
+<small>` + (extendedKeyPresent ? 'يوجد مفتاح محفوظ. اترك الحقل فارغًا للاحتفاظ به أو أدخل مفتاحًا جديدًا لاستبداله.' : 'يتطلب مفتاحًا منفصلًا ويعمل بالرابط القصير فقط.') + `</small>
+<label for="subdl-extended-max">الحد الأقصى لتراكات SubDL Extended</label>
+<select id="subdl-extended-max">` + extendedOptions + `</select>
+</div>
+<div class="input-group">
 <label>مفتاح Subsource API (اختياري - مصدر ترجمات عربية إضافي)</label>
 <input type="text" id="subsource-key" placeholder="مفتاح Subsource" value="` + attr(existingSubsourceKey) + `">
 </div>
@@ -1105,7 +1159,8 @@ input[type="text"],input[type="password"]{width:100%;padding:10px;border-radius:
 </div>
 </div>
 <script>
-const CUR_ID=${JSON.stringify(req.shortId || '')};
+let CUR_ID=${JSON.stringify(req.shortId || '')};
+let HAS_EXTENDED_KEY=${extendedKeyPresent};
 let LAST_GEMINI_MODEL=${JSON.stringify(existingTranslationModel).replace(/</g, '\\u003c')};
 const parseGeminiKeys=()=>[...new Set(document.getElementById('gemini-keys').value.split(/[\\s,]+/).map(s=>s.trim()).filter(Boolean))];
 document.getElementById('gemini-keys').addEventListener('input',()=>{document.getElementById('key-count').textContent=parseGeminiKeys().length;});
@@ -1134,12 +1189,20 @@ return config;
 async function generateInstallLink(){
 const config=buildConfigObj();
 if(!config)return;
+const extendedKey=document.getElementById('subdl-extended-key').value.trim();
+const extendedEnabled=document.getElementById('subdl-extended-enabled').checked;
+const extendedMax=Number(document.getElementById('subdl-extended-max').value);
+if(extendedEnabled&&!extendedKey&&!HAS_EXTENDED_KEY){alert('أدخل مفتاح SubDL Extended المنفصل.');return;}
+if(extendedKey&&(config.subdlKey||'').split(',').some(k=>k.trim()===extendedKey)){alert('استخدم مفتاحًا مختلفًا عن مفتاح SubDL الأساسي.');return;}
+const requiresShort=Boolean(extendedKey||extendedEnabled||HAS_EXTENDED_KEY||extendedMax!==1);
+const shortConfig=requiresShort?{...config,subdlExtendedKey:extendedKey,subdlExtendedEnabled:extendedEnabled,subdlExtendedMaxTracks:extendedMax}:config;
 let c=encodeURIComponent(JSON.stringify(config));
 let short=false;
 try{
-const r=await fetch('/api/short-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:config,id:CUR_ID})});
-if(r.ok){const j=await r.json();if(j&&j.id){c=j.id;short=true;if(j.mistralFallback)alert('Mistral غير متاح لهذا الإعداد. المصحح راح يستخدم Gemini.');}}
+const r=await fetch('/api/short-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:shortConfig,id:CUR_ID})});
+if(r.ok){const j=await r.json();if(j&&j.id){c=j.id;short=true;if(requiresShort){CUR_ID=j.id;HAS_EXTENDED_KEY=Boolean(extendedKey||HAS_EXTENDED_KEY);document.getElementById('subdl-extended-key').value='';}if(j.mistralFallback)alert('Mistral غير متاح لهذا الإعداد. المصحح راح يستخدم Gemini.');}}else if(requiresShort){const j=await r.json().catch(()=>null);if(j&&j.error){alert(j.error);return;}}
 }catch(e){}
+if(!short&&requiresShort){alert('تعذر حفظ SubDL Extended. لم يُنشأ أي رابط.');return;}
 if(!short)alert('تعذر إنشاء الرابط القصير (القاعدة غير متاحة)، تم استعمال الرابط الطويل.');
 document.getElementById('test-link-input').value=window.location.origin+'/'+c+'/manifest.json';
 document.getElementById('test-link-box').style.display='block';
@@ -1211,7 +1274,7 @@ function araSourceIdentity(url, item) {
     const { hostname, pathname } = parsed;
     const under = domain => hostname === domain || hostname.endsWith('.' + domain);
     const site = sourceId(String(item?._site || item?._source ||
-        (hostname === 'subdl.strem.top' ? TSUBDL :
+        (extended.parseRef(url) ? extended.SITE : hostname === 'subdl.strem.top' ? TSUBDL :
          under('subdl.com') || hostname === 'subdl-stremio.vercel.app' ? 'subdl' :
          under('subsource.net') || hostname === 'subsource.strem.top' ? 'subsource' :
          under('opensubtitles.org') ? 'os_legacy' : under('opensubtitles.com') ? 'oscom' :
@@ -1401,7 +1464,7 @@ app.get('/:config/external-sub/:track', async (req,res) => {
         const track = await externalSubs.get(match[1]);
         if (!track?.target || track.value.ext !== match[2]) return res.sendStatus(404);
         res.set('Access-Control-Allow-Origin','*');
-        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config).tmdbKey, match[2] === 'srt', req, { kind: 'external', targetId: track.target, channel: 'player' }) : track.value.content;
+        const content = match[2] === 'ass' || match[2] === 'srt' ? await playbackAss(track.value.content, track.target, parseConfig(req.params.config, undefined, Boolean(req.shortId)).tmdbKey, match[2] === 'srt', req, { kind: 'external', targetId: track.target, channel: 'player' }) : track.value.content;
         return res.type(match[2] === 'vtt' ? 'text/vtt' : 'text/plain').send(content);
     } catch { return res.sendStatus(503); }
 });
@@ -1411,7 +1474,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     res.setHeader('Access-Control-Allow-Headers', '*');
     res.setHeader('Content-Type', 'application/json');
     const configParam = req.shortId ? req.shortId : (req.params.config ? encodeURIComponent(req.params.config) : '');
-    const addonCfg = parseConfig(req.params.config);
+    const addonCfg = requestConfig(req);
     const pinSearchStarted = Date.now();
     const isPrefetch = String(req.query.prefetch || '') === '1';
     const fromBot = !isPrefetch && String(req.query.bgq || '') === '1';
@@ -1426,8 +1489,43 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     targetId = targetId.replace(/[.\s]+$/, '');
     const baseUrl = getBaseUrl(req);
     let finalTargetId = targetId;
+    const extendedList = id => addonCfg.subdlExtendedEnabled
+        ? raceMs(extended.lookup(id, req.extendedShortId, addonCfg).catch(() => []), bgQuality ? 14000 : 11000) : null;
+    let extendedTask = /^tt\d+/.test(targetId) ? extendedList(targetId) : null;
+    let extendedIncluded = false;
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
     async function respond(body) {
+        if (extendedTask && !extendedIncluded) {
+            extendedIncluded = true;
+            const rows = await extendedTask;
+            if (Array.isArray(rows) && rows.length) {
+                const counts = new Map();
+                const prefix = baseUrl + '/' + req.extendedShortId;
+                const pinnedRows = await raceMs(extended.preferred(rows).catch(() => rows), 350);
+                for (const item of Array.isArray(pinnedRows) ? pinnedRows : rows) {
+                    const ar = item.lang === 'ara';
+                    const fmt = item.format;
+                    const n = counts.get(fmt) || 0;
+                    counts.set(fmt, n + 1);
+                    const add = (route, track, kind, language) => {
+                        const isPinned = item.pinned && route !== 'raw';
+                        const site = extended.SITE;
+                        const id = route === 'ai' ? 'nuvio-ai-' + fmt + '-' + track :
+                            (route === 'ara' ? 'trans-' + site + '-ara-' : site + '-') + fmt + '-' + track;
+                        const url = prefix + '/stream-' + route + '.' + fmt + '?' + new URLSearchParams({
+                            url: item.url, id: extended.parseRef(item.url)?.id || targetId, track: String(track), ...(route === 'ai' && srcOf(item) ? { src: srcOf(item) } : {})
+                        });
+                        body.subtitles.push({ id, url, lang: language, title: id, source: site,
+                            rel: item.name, uploader: item.uploader, sdhMeta: item.hearingImpaired,
+                            player: playerLabel(item, kind, fmt, track, site, item.playerSourceId),
+                            ...(isPinned ? { pinned: true, sourcePinned: true, ...(fromBatch ? { seasonPinned: true } : {}) } : {}) });
+                    };
+                    if (!fromBot || req.query.download === '1') add('raw', 21 + n, 'raw', item.lang);
+                    if (ar) add('ara', 21 + n, 'ar', 'ara');
+                    else if (!preview && showAiAlways()) add('ai', (fmt === 'ass' ? 27 : 21) + n, 'ai', 'ara');
+                }
+            }
+        }
         const araGenerations = new Map();
         body.subtitles = await Promise.all(body.subtitles.map(async entry => {
             const { player, packPin, ...track } = renameTopTrack({ ...entry });
@@ -1634,6 +1732,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         if (finalTargetId !== targetId) {
+            if (!extendedTask) extendedTask = extendedList(finalTargetId);
             const mappedList = await readEpisodeList(finalTargetId);
             if (await validSaved(mappedList)) return serveSaved(mappedList);
         }
@@ -2289,6 +2388,16 @@ function parseEpInfoFromTargetId(targetId) {
     return null;
 }
 
+function requestConfig(req) {
+    const cfg = parseConfig(req.params.config);
+    if (req.extendedOptions) Object.assign(cfg, req.extendedOptions);
+    if (req.extendedOptions && /^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(req.socket?.remoteAddress || '')) {
+        const selected = req.headers['x-nuvio-ext-batch-model'] || req.query.extBatchModel;
+        if (typeof selected === 'string' && (CORRECTOR_MODEL_CHOICES.includes(selected) || aiModelSupported(selected))) cfg.batchCorrectorModel = selected;
+    }
+    return cfg;
+}
+
 const rawStreamRoute = (ext, mime) => async (req, res) => {
     if (req.method === 'OPTIONS') return res.sendStatus(200);
     const aiEpoch = aiGate.version();
@@ -2297,13 +2406,14 @@ const rawStreamRoute = (ext, mime) => async (req, res) => {
     catch { return res.status(400).send('Invalid subtitle source'); }
     const targetId = req.query.id || '';
     const trackNum = String(req.query.track || '1').replace(/[^0-9a-zA-Z_-]/g, '');
-    if (targetId && !req.query.prefetch) {
+    if (targetId && !req.query.prefetch && !extended.parseRef(targetUrl)) {
         cancelNextEpisodePrefetch(targetId, 'التحويل إلى مسار جاهز بدون تصحيح');
     }
     try {
-        const cfg = parseConfig(req.params.config);
+        const cfg = requestConfig(req);
+        if (!extended.allowedRef(targetUrl, targetId, ext, req.extendedShortId, cfg)) return res.sendStatus(404);
         const epInfo = parseEpInfoFromTargetId(targetId);
-        const content = await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, cfg.subdlKey);
+        const content = extended.parseRef(targetUrl) ? await extended.readRef(targetUrl, epInfo) : await getRawArabicSubContent(targetUrl, cfg.subsourceKey, epInfo, cfg.subdlKey);
         const live = (ext === 'ass' || ext === 'srt') && !req.query.prefetch && !req.query.nopf;
         const context = { kind: 'raw', targetId, trackNum, mode: live ? 'playback' : 'internal', channel: live ? 'player' : 'internal' };
         const display = live ? await playbackAss(content, req.query.ratingId || targetId, cfg.tmdbKey, ext === 'srt', req, context) : content;
@@ -2323,7 +2433,7 @@ function streamCacheKeys(label, targetId, targetUrl, trackNum, srcLang) {
     }
     const srcCacheTag = /^(he|hi)$/.test(srcLang) ? '_' + srcLang + 'v2' : '';
     const revTag = isCorrector ? '_' + CORRECTOR_REV + TRACKS_TAG : '';
-    const primaryCacheKey = (isPinnedCorrector
+    const primaryCacheKey = (isPinnedCorrector && !extended.parseRef(targetUrl)
         ? [label, targetId, 'track' + trackNum].join('_')
         : [label, targetId, targetUrl].join('_') + srcCacheTag) + revTag;
     const legacyUrlCacheKey = [label, targetId, targetUrl].join('_') + srcCacheTag + revTag;
@@ -2360,9 +2470,11 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         catch { return res.status(503).send('ARA correction cache unavailable'); }
         if (araBlocked()) return wait();
     }
-    const cfg = parseConfig(req.params.config);
+    const cfg = requestConfig(req);
+    const extendedRef = extended.parseRef(targetUrl);
+    if (!extended.allowedRef(targetUrl, targetId, ext, req.extendedShortId, cfg)) return res.sendStatus(404);
     const originalAiKey = !isCorrector ? aiJobs.keyOf(ext, targetId, targetUrl, srcLang) : '';
-    const slotKey = !isCorrector && targetId && aiSlotKey(targetId, ext, cfg);
+    const slotKey = !extendedRef && !isCorrector && targetId && aiSlotKey(targetId, ext, cfg);
     if (slotKey) {
         const slot = Number(trackNum) - (ext === 'ass' ? 7 : 1);
         const replacement = await aiSlots.resolve(slotKey, slot, targetUrl);
@@ -2441,7 +2553,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                 } else {
                     if (targetId) {
                         const exempt = isPrefetch || String(req.query.nopf || '') === '1';
-                        const g = burstCheck(targetId, label + ' ' + trackNum, exempt);
+                        const g = burstCheck(extendedRef ? targetId + ':' + extendedRef.scope : targetId, label + ' ' + trackNum, exempt);
                         if (g.blocked) {
                             console.log('[حاجز] تجاهلت ' + label + ' Track ' + trackNum + ' للحلقة ' + targetId + ': وصل بعد ' + (g.ms / 1000).toFixed(1) + ' ث من ' + g.last.desc + ' ⟵ ' + burstSrc(req));
                             res.setHeader('Cache-Control', 'no-store');
@@ -2460,7 +2572,8 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                         return sendSub(res, mime, 'Trans-Wait-' + label + '.' + ext, waitBody);
                     }
                     const aiTask = !isCorrector ? { ext, id: targetId, track: Number(trackNum), n: aiJobs.numberOf(ext, trackNum),
-                        url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item) } : null;
+                        url: targetUrl, lang: srcLang, key: primaryCacheKey, linkKey: originalAiKey, primary: selection.model, ...aiTrackMeta(item),
+                        ...(extendedRef ? { site: extended.SITE, name: 'SubDL Extended', pinLang: srcLang || 'eng' } : {}) } : null;
                     const batchDispatch = dispatchOwner ? await tgbot.batchDispatch(dispatchOwner) : null;
                     if (dispatchOwner && !batchDispatch) return batchPaused();
                     if (dispatchOwner && (translationCache[primaryCacheKey] || araBlocked() ||
@@ -2488,7 +2601,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
         }
     }
     const isReady = !!(cached && cached.status === 'done');
-    const adjDesc = (isPinnedCorrector && !isPrefetch) ? { label, targetId, trackNum, ext, tracksTag: TRACKS_TAG } : null;
+    const adjDesc = (isPinnedCorrector && !isPrefetch && !extendedRef) ? { label, targetId, trackNum, ext, tracksTag: TRACKS_TAG } : null;
     if (adjDesc) tgbot.noteTrack(adjDesc);
     if (!isCorrector && targetId && !isPrefetch) tgbot.noteAiTrack({ label, targetId, ext, trackNum, key: primaryCacheKey });
     if (!isCorrector && req.query.nopf === '1' && cached?.complete === false) {
@@ -2502,7 +2615,9 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
             label,
             ext,
             trackNum,
-            rawConfig: req.params.config || '',
+            rawConfig: extendedRef ? req.extendedShortId : req.params.config || '',
+            extendedTrack: Boolean(extendedRef),
+            extendedScope: extendedRef?.scope,
             kitsuId,
             kitsuEp,
             proto,

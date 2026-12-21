@@ -739,6 +739,8 @@ const MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 1024;
 
+const extendedSubtitleHost = 'subdl-extended.invalid';
+const extendedSubtitleSource = () => require('../sources/subdl-extended');
 const subtitleDomains = ['opensubtitles.org', 'opensubtitles.com', 'subdl.com', 'subsource.net', 'wyzie.io'];
 const subtitleHosts = new Set([
   'opensubtitles-v3.strem.io', 'dl.strem.io', 'subs.strem.io',
@@ -752,6 +754,12 @@ function subtitleUrl(raw, base, external = false) {
   if (!base && /^https?%3a%2f%2f/i.test(raw)) raw = decodeURIComponent(raw);
   const url = new URL(raw, base);
   const host = url.hostname;
+  if (host === extendedSubtitleHost) {
+    if (base || external || !extendedSubtitleSource().parseRef(raw)) {
+      throw new Error('عنوان ترجمة غير صالح');
+    }
+    return url;
+  }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
       net.isIP(host) || host.startsWith('[') ||
       !(external && url.protocol === 'https:' || subtitleHosts.has(host) || /^subs\d+\.strem\.io$/.test(host) || subtitleDomains.some(domain => host === domain || host.endsWith('.' + domain)))) {
@@ -806,6 +814,7 @@ async function downloadSubtitleFile(rawUrl, headers, timeout = 15000, maxBytes =
     ? { 'User-Agent': SUBDL_DIRECT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' }
     : { ...headers, 'Accept-Encoding': 'identity' };
   for (let hop = 0; hop <= 4; hop++) {
+    if (url.hostname === extendedSubtitleHost) throw new Error('مرجع ترجمة محلي غير قابل للتنزيل');
     if (url.origin === 'https://dl.subdl.com' && url.searchParams.has('api_key')) {
       url.search = url.search.slice(1).split('&').filter(part => !new URLSearchParams(part).has('api_key')).join('&');
     }
@@ -945,6 +954,7 @@ async function subtitlePayload(decodedUrl, subsourceKey, fresh = false, subdlKey
   const isSubsource = /^https:\/\/api\.subsource\.net\//i.test(decodedUrl);
   const isSubdl = /^https?:\/\/dl\.subdl\.com\//i.test(decodedUrl);
   const logHost = new URL(decodedUrl).hostname;
+  if (logHost === extendedSubtitleHost) throw new Error('مرجع ترجمة محلي غير قابل للتنزيل');
   const quietDownloadLog = logHost === 'subdl.com' || logHost.endsWith('.subdl.com') ||
     logHost === 'subdl.strem.top' || logHost === 'subdl-stremio.vercel.app';
   const directSubdl = isSubdl && isDirectSubdlArchive(new URL(decodedUrl));
@@ -990,8 +1000,21 @@ async function subtitleArchiveMember(url, key, name, subdlKey = '') {
   if (entries.length !== 1) return null;
   return fixArabicEncoding(boundedZipEntry(entries[0])).toString('utf8');
 }
+async function subdlArchiveMember(url, name, scope, lang = '') {
+  const parsed = subtitleUrl(url);
+  if (!isDirectSubdlArchive(parsed) || parsed.search || parsed.hash || !/^[a-f0-9]{40}$/.test(scope)) throw new Error('Invalid SubDL archive');
+  const archive = await subtitlePayload(parsed.href, '', false, 'extended:' + scope);
+  const entries = subtitleZipEntries(archive);
+  const matches = /[\\/]/.test(name) ? entries.filter(e => e.entryName === name) :
+    entries.filter(e => e.entryName.split(/[\\/]/).pop() === name);
+  if (matches.length !== 1) return null;
+  const bytes = boundedZipEntry(matches[0]);
+  return { bytes, text: (lang === 'heb' ? fixHebrewEncoding(bytes) : fixArabicEncoding(bytes)).toString('utf8') };
+}
 async function fetchAndExtractSub(subUrl, subsourceKey = '', epInfo = null, srcLang = '', fresh = false, subdlKey = '') {
-  const decodedUrl = subtitleUrl(subUrl).href;
+  const url = subtitleUrl(subUrl);
+  if (url.hostname === extendedSubtitleHost) return extendedSubtitleSource().readRef(url.href, epInfo);
+  const decodedUrl = url.href;
   const memKey = decodedUrl + '#' + (epInfo ? epInfo.episode : '');
   const hit = subTextCache.get(memKey);
   if (!epInfo?.pinPack && !fresh && hit && Date.now() - hit.time < SUB_CACHE_TTL) { return hit.text; }
@@ -1485,7 +1508,7 @@ module.exports = {
     axios, delay, acquireKey, deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
     MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent, parseIdTranslations, buildChunkContext,
-    needsTranslation, getLineCache, loadLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember,
+    needsTranslation, getLineCache, loadLineCache, dropLineCaches, aliveKeyCount, MAX_MISSING_RETRIES, fetchAndExtractSub, subtitleEntryNames, subtitleArchiveMember, subdlArchiveMember,
     hasSubtitleText, extractCuesUniversal, normalizeLineBreakArtifacts, ASS_DEFAULT_HEADER
   }
 };

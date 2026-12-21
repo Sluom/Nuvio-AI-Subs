@@ -1515,7 +1515,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       const msg = { chat: { id: session.chatId }, message_id: waiting.message_id };
       const rawConfig = getCtx().rawConfig;
       const listed = await fetchTracks(mediaType, rq.targetId, rawConfig, false, 'best');
-      const tracks = listed?.filter(t => Number.isInteger(t.track) && t.track >= 1 && t.track <= MAX_TRACK);
+      const tracks = listed?.filter(t => Number.isInteger(t.track) && (t.source === 'subdl-extended' ? t.track >= 21 && t.track <= 24 : t.track >= 1 && t.track <= MAX_TRACK));
       if (!activeBest(session.token)) return;
       if (!tracks?.length) {
         await editMsg(msg, rtl(tracks ? 'ما لقيت تراكات عربية متاحة لهذي الحلقة.' : 'تعذّر جلب قائمة التراكات.'));
@@ -1532,6 +1532,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       Object.assign(session, { msg, head, title: title || '', type: mediaType, imdb: rq.imdb, targetId: tracks[0].targetId || rq.targetId,
         tracks, requested: { season: rq.season, episode: rq.episode },
         coverageKeys: { subdlKey: config?.subdlKey, subsourceKey: config?.subsourceKey },
+        ...(getCtx()?.extendedShortId ? { extendedShortId: getCtx().extendedShortId } : {}),
         config: { subsourceKey: config?.subsourceKey, tmdbKey: config?.tmdbKey, epInfo }, stage: 'ready', at: Date.now() });
       const rows = [];
       for (const ext of ['srt', 'ass']) {
@@ -1613,8 +1614,8 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         }
         if (reason && !duplicateOf) lines.push(rtl(reason.slice(0, 100)));
         if (!failed && !result.pin && session.type === 'series') lines.push(rtl('هوية المصدر غير كافية للتثبيت.'));
-        if (result.pin && !result.pinned && !session.confirm) {
-          rows.push([{ text: '📌 ثبّت ' + ext + ' ' + track.track, style: trackStyle(ext), callback_data: 'bp:' + session.token + ':' + result.id }]);
+        if (result.pin && (!result.pinned || track.source === 'subdl-extended') && !session.confirm) {
+          rows.push([{ text: (result.pinned ? 'ألغِ التثبيت ' : '📌 ثبّت ') + ext + ' ' + track.track, style: trackStyle(ext), callback_data: 'bp:' + session.token + ':' + result.id }]);
         }
         append([...lines, ''], rows);
       }
@@ -1674,6 +1675,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       for (const r of seasons.slice(page * size, (page + 1) * size)) lines.push(rtl('الموسم ' + r.season + ' · الحلقة 1 — ' + coverageLabels[r.status]));
       const confirmed = seasons.filter(r => r.status === 'owner' || r.status === 'pack').length;
       lines.push('', rtl('تأكّد التطابق بأول حلقة من ' + confirmed + ' من ' + seasons.length + ' مواسم.'));
+      if (result.track.source === 'subdl-extended') lines.push(rtl('حسب الملفات المثبتة بالكاش فقط. غير المفحوص مو مفقود.'));
       const nav = [];
       if (page > 0) nav.push({ text: 'السابق', callback_data: 'bsv:' + session.token + ':' + (page - 1) });
       if (page + 1 < pages) nav.push({ text: 'التالي', callback_data: 'bsv:' + session.token + ':' + (page + 1) });
@@ -1732,9 +1734,17 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
   async function bestPin(cq, session, id, expectedPin) {
     const group = session.results.find(group => id?.startsWith(group.ext + '-'));
     const selected = group?.entries.find(result => result.id === id);
-    if (!selected?.pin || selected.pinned) return answerCb(cq, 'هذا الخيار غير متاح');
+    if (!selected?.pin || (selected.pinned && selected.track.source !== 'subdl-extended')) return answerCb(cq, 'هذا الخيار غير متاح');
     session.stage = 'saving';
     try {
+      if (selected.track.source === 'subdl-extended') {
+        const remove = Boolean(selected.pinned);
+        const ok = await require('../sources/subdl-extended').pin(selected.track.url, 'ara', remove);
+        if (ok) selected.pinned = !remove;
+        await answerCb(cq, ok ? (remove ? 'أُلغي تثبيت SubDL Extended' : '📌 تم تثبيت SubDL Extended للحلقات الجاية') : 'تعذّر تعديل التثبيت');
+        await bestShowResults(session);
+        return;
+      }
       const originId = [session.imdb, session.requested?.season, session.requested?.episode].join(':');
       const origin = pinContinuity.originFrom(originId, selected.track, srcpins);
       const r = await srcpins.add(session.imdb, { ...selected.pin, origin }, { expectedPin, moveToFirst: true });
