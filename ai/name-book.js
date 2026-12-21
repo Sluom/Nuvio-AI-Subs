@@ -113,7 +113,7 @@ const geminiMediumThinking = model => {
 };
 const geminiNamesThinking = model => {
   if (/^gemini-(?:\d+(?:\.\d+)*-)?flash-lite(?:-|$)/i.test(model)) return {};
-  if (/^gemini-helium$/i.test(model)) return { thinkingConfig: { thinkingLevel: 'HIGH' } };
+  if (/^gemini-helium$/i.test(model)) return { thinkingConfig: { thinkingLevel: 'XHIGH' } };
   return geminiMediumThinking(model);
 };
 const nameModels = (model, deps) => deps.nameRescueModels || [model];
