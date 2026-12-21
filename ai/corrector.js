@@ -1379,6 +1379,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     cues = cues.map(c => ({ ...c, text: flipEllipsisText(c.text) }));
   }
   const namesModel = opts.namesModel || modelName;
+  const selectedNamesModel = normalizeGeminiModelId(opts.correctionKeyWork?.selectedModel || namesModel);
+  const classifyModel = selectedNamesModel === 'gemini-3.1-flash-lite' ? selectedNamesModel : 'gemini-3.5-flash-lite';
   const cacheVersion = 'ARB2';
   const seriesTid = String(cacheKey).split('|')[0];
   const sourceUrl = String(cacheKey).slice(seriesTid.length + 1);
@@ -1474,7 +1476,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
   const pool = opts.correctionKeyWork
     ? (opts.correctionKeyWork.pool ??= createCorrectionKeyPool(keysArray))
     : createCorrectionKeyPool(keysArray);
-  const namesDeps = {
+  const classifyDeps = {
     axios: {
       post(url, body, config) {
         const key = config.headers['x-goog-api-key'];
@@ -1491,15 +1493,31 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     },
     delay, acquireKey: () => pool.lease(), deadKeys, keyCooldowns, cooldownForStatus, isGeminiAuthFailure,
     normalizeGeminiModelId, SAFETY_SETTINGS_OFF, DEFAULT_GEMINI_API_URL, GEMINI_CLIENT_HEADER,
-    MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent,
+    MAX_AI_RESPONSE_BYTES, httpAgent, httpsAgent
+  };
+  const namesDeps = {
+    ...classifyDeps,
     ...(isMistralModel(namesModel) ? {
       mistralText: (prompt, opts) => mistralAuthorized(keysArray) ? mistralClient.request(prompt, opts) : Promise.resolve({ status: 'no_keys' }),
       mistralNamesChunk: MISTRAL_NAMES_CHUNK, mistralClassifyBatch: MISTRAL_CLASSIFY_BATCH, mistralClassifyWorkers: MISTRAL_CLASSIFY_WORKERS
     } : { nameRescueModels: geminiRescueOrder(namesModel).slice(0, 3) })
   };
   const namesWorkers = isMistralModel(namesModel) ? MISTRAL_NAMES_WORKERS : 3;
-  const startBook = texts => buildNameBook(texts, keysArray, namesModel, namesDeps, [], Math.min(namesWorkers, Math.max(1, modelKeyCount(keysArray, namesModel))))
-    .catch(e => { console.log(`[مصحح] تعذر بناء قاموس الأسماء: ${e && e.message}`); return null; });
+  const startBook = texts => {
+    if (opts.correctionKeyWork && !namesDeps.mistralText) {
+      const sourceKey = JSON.stringify([cacheKey, cues.map(c => c.text)]);
+      let work = opts.correctionKeyWork.nameBook;
+      if (!work || work.sourceKey !== sourceKey) {
+        work = opts.correctionKeyWork.nameBook = { sourceKey, texts, results: new Map() };
+      } else if (!work.results.size) {
+        work.texts = texts;
+      }
+      texts = work.texts;
+      namesDeps.nameSliceResults = work.results;
+    }
+    return buildNameBook(texts, keysArray, namesModel, namesDeps, [], Math.min(namesWorkers, Math.max(1, modelKeyCount(keysArray, namesModel))))
+      .catch(e => { console.log(`[مصحح] تعذر بناء قاموس الأسماء: ${e && e.message}`); return null; });
+  };
     
   let bookPromise = null;
   if (!namesLoadedFromCache && NAMES_PARALLEL && toDo.length > 0) {
@@ -1709,7 +1727,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
           const cands = collectNameCandidatesT(finalTexts, eligible, tflags, 300, book).filter(x => !kinds.has(nameKey(x.w)));
           if (cands.length) {
             const tC = Date.now();
-            const nk = await classifyNames(cands, keysArray, namesModel, namesDeps);
+            const nk = await classifyNames(cands, keysArray, classifyModel, classifyDeps);
             tCls = Date.now() - tC;
             for (const [k, v] of nk) kinds.set(k, v);
             classificationComplete = nk.complete !== false;
@@ -1729,7 +1747,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     } else {
       if (!namesLoadedFromCache && book) {
         try {
-          kinds = await classifyNames(collectNameCandidates(finalTexts, eligible, 300, book), keysArray, namesModel, namesDeps);
+          kinds = await classifyNames(collectNameCandidates(finalTexts, eligible, 300, book), keysArray, classifyModel, classifyDeps);
           namesComplete = namesComplete && kinds.complete !== false;
           const dataToSave = [
             [1, JSON.stringify(Array.from(book.map.entries()))],

@@ -473,7 +473,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
         const t0 = Date.now();
         let curUrl = targetUrl;
         const isAiLabel = label === 'SRT' || label === 'ASS';
-        let curExtra = { ...(extraKeys || {}), ...(isAiLabel ? { aiKeyWork: {} } : {}), ...(araWrites ? { araWrites } : {}), ...(label === 'ARA-SRT' ? { readingWork: {} } : {}), ...(healKind ? { correctionKeyWork: {} } : {}) };
+        let curExtra = { ...(extraKeys || {}), ...(isAiLabel ? { aiKeyWork: {} } : {}), ...(araWrites ? { araWrites } : {}), ...(label === 'ARA-SRT' ? { readingWork: {} } : {}), ...(healKind ? { correctionKeyWork: { selectedModel: userModel } } : {}) };
         let lastR = null;
         const roundPlan = healKind ? correctorRoundPlan(userKeys, userModel) : Array.from({ length: MAX_BACKGROUND_ROUNDS }, (_, i) => ({ model: geminiModelFor(userModel), phase: 'primary', round: i + 1 }));
         let activeModel = roundPlan[0].model;

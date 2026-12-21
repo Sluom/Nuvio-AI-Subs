@@ -113,12 +113,14 @@ const geminiMediumThinking = model => {
 };
 const nameModels = (model, deps) => deps.nameRescueModels || [model];
 const validNameBookReply = value => !!value && ['persons', 'entities', 'ambiguous'].every(field => Array.isArray(value[field]));
-async function callJson(prompt, keysArray, model, d) {
+async function callJson(prompt, keysArray, model, d, sliceLabel) {
+  const rescue = Array.isArray(d.nameRescueModels) && d.nameRescueModels.length > 0;
+  const attempts = rescue ? 1 : 3;
   let previous;
   for (const activeModel of nameModels(model, d)) {
-    if (previous) console.log(`[Names rescue] ${previous} -> ${activeModel}`);
+    if (previous) console.log(`[Names rescue] ${previous} -> ${activeModel} | batch=${sliceLabel}`);
     previous = activeModel;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       const activeKey = await d.acquireKey(keysArray);
       if (!activeKey) return null;
       const key = String(activeKey).trim();
@@ -136,13 +138,18 @@ async function callJson(prompt, keysArray, model, d) {
         });
         const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
         const value = JSON.parse(txt.replace(/```json|```/g, '').trim());
-        if (validNameBookReply(value)) return value;
+        if (validNameBookReply(value)) {
+          if (rescue) console.log(`[Names success] ${activeModel} | batch=${sliceLabel}`);
+          return value;
+        }
+        if (rescue) console.log(`[Names failed] ${activeModel} | batch=${sliceLabel} | invalid response`);
         break;
       } catch (e) {
         const status = e.response?.status || 0;
+        if (rescue) console.log(`[Names failed] ${activeModel} | batch=${sliceLabel} | ${status ? `HTTP ${status}` : (e instanceof SyntaxError ? 'invalid JSON' : 'request failed')}`);
         if (d.isGeminiAuthFailure(e)) { d.deadKeys.add(activeKey); continue; }
         if (status) d.keyCooldowns.set(activeKey, Date.now() + d.cooldownForStatus(status));
-        if (attempt < 2) await d.delay(1500 + Math.random() * 1500);
+        if (attempt + 1 < attempts) await d.delay(1500 + Math.random() * 1500);
       }
     }
   }
@@ -384,11 +391,14 @@ async function buildNameBook(lines, keysArray, modelName, deps, hints = [], conc
     tasks.push(async () => {
       const tSlice = Date.now();
       const mistralResult = deps.mistralText ? await callMistralNames(part, hints, deps) : null;
-      const r = mistralResult ? mistralResult.value : await callJson(namesPrompt(part, hints), keysArray, model, deps);
+      const prompt = namesPrompt(part, hints);
+      const saved = !mistralResult && deps.nameSliceResults?.get(prompt);
+      const r = mistralResult ? mistralResult.value : saved || await callJson(prompt, keysArray, model, deps, `${sliceNo}/${plannedSlices}`);
       if (!validNameBookReply(r) || (mistralResult && !mistralResult.complete)) {
         console.log(`\u200F[قاموس الأسماء ⚠] دفعة ${sliceNo}/${plannedSlices} فشلت بعد ${((Date.now() - tSlice) / 1000).toFixed(1)} ثانية`);
         return;
       }
+      if (!mistralResult) deps.nameSliceResults?.set(prompt, r);
       okSlices++;
       const seen = new Set();
       vote(r.persons, 'p', seen); vote(r.entities, 'e', seen); vote(r.ambiguous, 'a', null);
@@ -1576,39 +1586,33 @@ ${JSON.stringify(part)}`;
       return false;
     }
     let partOk = false;
-    let previous;
-    for (const activeModel of nameModels(model, deps)) {
-      if (previous) console.log(`[Classify rescue] ${previous} -> ${activeModel} | ${part.length} words`);
-      previous = activeModel;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const activeKey = await acquireKey(keysArray);
-        if (!activeKey) { noKeys = true; return; }
-        const cleanKey = String(activeKey).trim();
-        try {
-          const r = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${activeModel}:generateContent`, {
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0, responseMimeType: 'application/json',
-              ...geminiMediumThinking(activeModel)
-            },
-            safetySettings: SAFETY_SETTINGS_OFF
-          }, {
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
-            timeout: 60000, httpAgent, httpsAgent, maxContentLength: MAX_AI_RESPONSE_BYTES
-          });
-          const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
-          const arr = JSON.parse(txt.replace(/```json|```/g, '').trim());
-          if (!acceptLabels(arr)) continue;
-          partOk = true;
-          break;
-        } catch (e) {
-          const status = e.response?.status || 0;
-          if (isGeminiAuthFailure(e)) { deadKeys.add(activeKey); continue; }
-          if (status) keyCooldowns.set(activeKey, Date.now() + cooldownForStatus(status));
-          if (attempt < 2) await delay(1500 + Math.random() * 1500);
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const activeKey = await acquireKey(keysArray);
+      if (!activeKey) { noKeys = true; return; }
+      const cleanKey = String(activeKey).trim();
+      try {
+        const r = await axios.post(`${DEFAULT_GEMINI_API_URL}/models/${model}:generateContent`, {
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0, responseMimeType: 'application/json',
+            ...geminiMediumThinking(model)
+          },
+          safetySettings: SAFETY_SETTINGS_OFF
+        }, {
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey, 'x-goog-api-client': GEMINI_CLIENT_HEADER },
+          timeout: 60000, httpAgent, httpsAgent, maxContentLength: MAX_AI_RESPONSE_BYTES
+        });
+        const txt = (r.data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
+        const arr = JSON.parse(txt.replace(/```json|```/g, '').trim());
+        if (!acceptLabels(arr)) continue;
+        partOk = true;
+        break;
+      } catch (e) {
+        const status = e.response?.status || 0;
+        if (isGeminiAuthFailure(e)) { deadKeys.add(activeKey); continue; }
+        if (status) keyCooldowns.set(activeKey, Date.now() + cooldownForStatus(status));
+        if (attempt < 2) await delay(1500 + Math.random() * 1500);
       }
-      if (partOk) break;
     }
     if (partOk) okParts++;
     else console.log(`\u200F[تصنيف الأسماء ⚠] دفعة فشلت (${part.length} كلمة)`);
