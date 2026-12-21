@@ -418,8 +418,15 @@ const notify = (() => {
     if (!enabled || !ev.aiJob) return null;
     const { database: db, aiSourcePins: pins, settings } = require('../core/core');
     const d = { ...ev.aiJob };
+    const extended = require('../sources/subdl-extended');
+    const extendedJob = extended.parseRef(d.url);
+    const canPin = (extendedJob || settings.get('show_ai_always')) && /^tt\d+:\d+:\d+$/.test(d.id);
     let active;
-    if (ev.kind === 'done' && settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id)) {
+    if (ev.kind === 'done' && canPin && extendedJob) {
+      const [item] = await extended.preferred([{url:d.url,lang:d.pinLang || 'eng'}]).catch(() => []);
+      if (item?.pinned) active = { track: d.n };
+    }
+    if (ev.kind === 'done' && canPin && !extendedJob) {
       const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin };
       active = (await pins.forSeries(d.id)).find(p => p.kind === d.ext && (pins.matches(p, item) || pinContinuity.matchesReceipt(p, item, pins)));
       if (active) d.pinToken = pins.tokenOf(active);
@@ -431,7 +438,7 @@ const notify = (() => {
     const assLabel = d.ext === 'ass' ? ' · ASS ' + shown : '';
     if (ev.kind !== 'done') return { inline_keyboard: [[btn('r', (ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة') + assLabel)]] };
     const rows = [[btn('d', '📥 تحميل ' + d.ext.toUpperCase() + ' تراك ' + shown)]];
-    if (settings.get('show_ai_always') && /^tt\d+:\d+:\d+$/.test(d.id) && d.site && d.name) {
+    if (canPin && d.site && d.name) {
       rows.push([active ? btn('u', '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + active.track : '') + ' ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر' + assLabel)]);
     }
     return { inline_keyboard: rows };
@@ -475,8 +482,12 @@ const notify = (() => {
 
     if (isAi && ev.aiJob && ev.kind === 'done') {
       const { aiSourcePins: pins, settings } = require('../core/core');
-      if (settings.get('show_ai_always')) {
-        const d = ev.aiJob;
+      const d = ev.aiJob;
+      const extended = require('../sources/subdl-extended');
+      if (extended.parseRef(d.url)) {
+        const [item] = await extended.preferred([{url:d.url,lang:d.pinLang || 'eng'}]).catch(() => []);
+        if (item?.pinned) pinSt = { state: 'on', pin: null };
+      } else if (settings.get('show_ai_always')) {
         try {
           await pins.forSeries(d.id);
           pinSt = pins.statusFor(d.id, d.ext, d.n, { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin });

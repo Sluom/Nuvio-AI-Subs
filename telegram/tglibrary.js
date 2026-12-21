@@ -788,12 +788,12 @@ const downloads = (() => {
         head.push(rtl('📺 ' + ((ep && ep.text) || ('الموسم ' + rq.season + ' الحلقة ' + rq.episode))));
       }
       const show = require('../core/core').settings.get('show_ai_always');
-      const items = classify(subs).filter(x => show || x.kind !== 'ai' || x.ready);
+      const extended = require('../sources/subdl-extended');
+      const items = classify(subs).filter(x => x.kind !== 'ai' || x.ready || extended.parseRef(x.srcUrl) || show);
       const foundAi = await aiJobs.discover(db, ids).catch(() => null);
       if (foundAi?.length) {
         const available = await db.existingDocKeys('job', foundAi.map(d => d.key));
         const shownKeys = new Set(items.filter(x => x.kind === 'ai' && x.ready).map(x => aiJobs.fromPath(x.path)?.key));
-        const extended = require('../sources/subdl-extended');
         const scope = foundAi.some(d => extended.parseRef(d.url)) ? await extended.ownerScope(H.getCtx?.()?.extendedShortId).catch(() => '') : '';
         for (const d of foundAi) {
           const ref = extended.parseRef(d.url);

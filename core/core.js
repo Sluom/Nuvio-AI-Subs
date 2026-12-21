@@ -1372,6 +1372,7 @@ const prefetch = (() => {
               try {
                   const url = new URL(s.url);
                   if (!url.pathname.toLowerCase().endsWith(expectedStreamPath)) return [];
+                  if (info.extendedTrack && !label.startsWith('ARA-') && !require('../sources/subdl-extended').parseRef(url.searchParams.get('url'))) return [];
                   return [{ s, track: url.searchParams.get('track') }];
               } catch {
                   return [];
@@ -1380,7 +1381,7 @@ const prefetch = (() => {
           const chosen = candidates.find(c => c.s.sourcePinned === true) || candidates.find(c => c.track === String(trackNum));
           let matched = chosen?.s;
 
-          if (!matched && !label.startsWith('ARA-') && settings.get('show_ai_always')) {
+          if (!matched && !label.startsWith('ARA-') && (info.extendedTrack || settings.get('show_ai_always'))) {
               const closest = require('./core-support').aiJobs.chooseTrack(candidates, Number(trackNum), c => c.s.sourcePinned === true);
               matched = closest?.s;
           }

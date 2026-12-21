@@ -949,7 +949,8 @@ async function onBatchResume(cq) {
     if (!getCtx()) return await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول.');
     const claim = await batchState.claim(null, key);
     if (!claim) return await answerCb(cq, 'الدفعة شغالة أو انتهت، أو أن النسخة السابقة لم تتوقف بعد.');
-    if (claim.state.kind === 'batch' && claim.state.batch.ai && !settings.get('show_ai_always') && !claim.state.batch.stopped && !claim.stopped) {
+    if (claim.state.kind === 'batch' && claim.state.batch.ai && claim.state.batch.site !== 'subdl-extended' &&
+        !settings.get('show_ai_always') && !claim.state.batch.stopped && !claim.stopped) {
       await batchState.pause(claim.owner);
       return await answerCb(cq, 'فعّل عرض AI من الإعدادات قبل الاستئناف.');
     }
@@ -1646,7 +1647,7 @@ async function startBatch({ chat, messageId, targetId, title, head, track, count
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('في دفعة شغالة حالياً، اكتب /stop لإيقافها قبل ما تبدأ ثانية.') }).catch(() => {});
     return;
   }
-  if (track.ai && !settings.get('show_ai_always')) return;
+  if (track.ai && track.source !== 'subdl-extended' && !settings.get('show_ai_always')) return;
   if (track.ai && model && !aiModelSupported(model)) {
     if (chat) await tg('sendMessage', { chat_id: chat.id, text: rtl('دفعات AI تتطلب نموذج Gemini مدعوماً. اختر واحداً منها.') });
     return;

@@ -1489,15 +1489,27 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
     targetId = targetId.replace(/[.\s]+$/, '');
     const baseUrl = getBaseUrl(req);
     let finalTargetId = targetId;
-    const extendedList = id => addonCfg.subdlExtendedEnabled
-        ? raceMs(extended.lookup(id, req.extendedShortId, addonCfg).catch(() => []), bgQuality ? 14000 : 11000) : null;
-    let extendedTask = /^tt\d+/.test(targetId) ? extendedList(targetId) : null;
-    let extendedIncluded = false;
+    let extendedId = /^tt\d+(?::\d+:\d+)?$/.test(targetId) ? targetId : '';
+    const isArabic = lang => /^(?:ar|ara|arabic)(?:[-_]|$)/i.test(String(lang || '').trim());
     if (!fromBot) warmEpisodeRating(targetId, addonCfg.tmdbKey);
-    async function respond(body) {
-        if (extendedTask && !extendedIncluded) {
-            extendedIncluded = true;
-            const rows = await extendedTask;
+    async function respond(body, sourcesChecked = false, foundArabic = false) {
+        let privateTracks = [];
+        if (req.shortId && !bgQuality) {
+            res.set('Cache-Control','private, no-store');
+            try {
+                if (await externalSubs.authorized(req.shortId)) {
+                    const tracks = await externalSubs.list({ target: { $in: [targetId, finalTargetId] } });
+                    privateTracks = tracks.map(t => ({
+                        id: 'external-' + t._id, lang: t.value.lang, title: '📁 ' + t.name,
+                        url: baseUrl + '/' + req.shortId + '/external-sub/' + t._id + '.' + t.value.ext
+                    }));
+                }
+            } catch {}
+        }
+        const hasArabicTrack = track => isArabic(track?.lang) && !/\/stream-ai\.(srt|ass)(?:\?|$)/i.test(track.url || '');
+        if (sourcesChecked && extendedId && req.extendedShortId && addonCfg.subdlExtendedEnabled &&
+            !foundArabic && !body.subtitles.some(hasArabicTrack) && !privateTracks.some(t => isArabic(t.lang))) {
+            const rows = await raceMs(extended.lookup(extendedId, req.extendedShortId, addonCfg).catch(() => []), bgQuality ? 14000 : 11000);
             if (Array.isArray(rows) && rows.length) {
                 const counts = new Map();
                 const prefix = baseUrl + '/' + req.extendedShortId;
@@ -1522,7 +1534,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                     };
                     if (!fromBot || req.query.download === '1') add('raw', 21 + n, 'raw', item.lang);
                     if (ar) add('ara', 21 + n, 'ar', 'ara');
-                    else if (!preview && showAiAlways()) add('ai', (fmt === 'ass' ? 27 : 21) + n, 'ai', 'ara');
+                    else if (!preview) add('ai', (fmt === 'ass' ? 27 : 21) + n, 'ai', 'ara');
                 }
             }
         }
@@ -1561,7 +1573,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                         try {
                             const id = url.searchParams.get('id'), trackNum = url.searchParams.get('track');
                             let source = subtitleUrl(url.searchParams.get('url')).href, src = url.searchParams.get('src');
-                            if (route[1] === 'ai') {
+                            if (route[1] === 'ai' && !extended.parseRef(source)) {
                                 const index = aiJobs.numberOf(route[2], trackNum) - 1;
                                 const replacement = id && await aiSlots.resolve(aiSlotKey(id, route[2], addonCfg), index, source);
                                 if (replacement) { source = subtitleUrl(replacement.url).href; src = srcOf(replacement); }
@@ -1591,18 +1603,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
             return track;
         }));
-        if (req.shortId && !bgQuality) {
-            res.set('Cache-Control','private, no-store');
-            try {
-                if (await externalSubs.authorized(req.shortId)) {
-                    const tracks = await externalSubs.list({ target: { $in: [targetId, finalTargetId] } });
-                    body.subtitles.unshift(...tracks.map(t => ({
-                        id: 'external-' + t._id, lang: t.value.lang, title: '📁 ' + t.name,
-                        url: baseUrl + '/' + req.shortId + '/external-sub/' + t._id + '.' + t.value.ext
-                    })));
-                }
-            } catch {  }
-        }
+        body.subtitles.unshift(...privateTracks);
         return res.json(body);
     }
     try {
@@ -1629,6 +1630,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         };
         const serveSaved = async saved => {
             finalTargetId = saved.finalTargetId || targetId;
+            if (!extendedId && /^tt\d+(?::\d+:\d+)?$/.test(finalTargetId)) extendedId = finalTargetId;
             console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
             const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
             const cachedAiPins = aiAlways ? await aiPins.forSeries(finalTargetId) : [];
@@ -1678,7 +1680,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             const missingPins = priorityPins && fromBot && saved.pinMeta
                 ? preferred.filter(pin => !matchedPreferred.has(pin.kind)).map(pin => pin.kind)
                 : [];
-            return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) });
+            return respond({ subtitles, ...(missingPins.length ? { missingPins } : {}) }, true);
         };
         const savedAtEntry = await readEpisodeList(targetId);
         const validSaved = async saved => {
@@ -1732,7 +1734,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
             }
         }
         if (finalTargetId !== targetId) {
-            if (!extendedTask) extendedTask = extendedList(finalTargetId);
+            if (!extendedId && /^tt\d+(?::\d+:\d+)?$/.test(finalTargetId)) extendedId = finalTargetId;
             const mappedList = await readEpisodeList(finalTargetId);
             if (await validSaved(mappedList)) return serveSaved(mappedList);
         }
@@ -2204,7 +2206,8 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const missingPins = priorityPins && fromBot
             ? [...new Set((arabicSubs.pinMissing || []).filter(pin => pin.track === 1).map(pin => pin.kind))]
             : [];
-        return respond({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) });
+        return respond({ subtitles: transSubs, ...(missingPins.length ? { missingPins } : {}) }, true,
+            hasReadyArabic || subtitlesData.some(sub => sub?.url && isArabic(sub.lang)));
     } catch (err) {
         console.error('[Subtitles Error] ' + targetId + ' - ' + err.message);
         return respond({ subtitles: [] });
@@ -2561,7 +2564,7 @@ const streamRoute = (ext, label, mime, handler, waitBody, altWaitBody) => async 
                         }
                         console.log('[بدء] ' + label + ' Track ' + trackNum + ' ' + targetId + (isPrefetch ? ' (خلفية)' : (exempt ? ' (بوت)' : '')) + ' ⟵ ' + burstSrc(req));
                     }
-                    const aiEnabled = !isCorrector && showAiAlways();
+                    const aiEnabled = !isCorrector && (Boolean(extendedRef) || showAiAlways());
                     const resumeManaged = retryAi && aiModelSupported(cfg.batchCorrectorModel);
                     const managedAi = aiEnabled || resumeManaged;
                     const selection = selectAiModel(managedAi, cfg.translationModel,

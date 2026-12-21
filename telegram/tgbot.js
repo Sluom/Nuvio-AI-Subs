@@ -8,6 +8,7 @@ const { createBatchState, snapshot, reportSnapshot, pathRef, pathFor, HEARTBEAT_
 const srcpins = require('../core/core').sourcePins;
 const aiJobs = require('../core/core-support').aiJobs;
 const { displayTrackNumber } = aiJobs;
+const extended = require('../sources/subdl-extended');
 const menuTrackNumber = t => t.ai && t.ext === 'ass'
   ? displayTrackNumber(t.ext, t.track, true) : t.displayNumber || t.track;
 const aiPins = require('../core/core').aiSourcePins;
@@ -629,7 +630,8 @@ async function fetchTracks(type, targetId, rawOverride, batch, mode, refresh = f
       const pm = /\/stream-(ara|ai)\.(srt|ass)$/i.exec(u.pathname);
       if (!pm) continue;
       const ai = pm[1] === 'ai';
-      if (ai && (!(mode === 'manual' || batch) || !settings.get('show_ai_always'))) continue;
+      if (ai && (!(mode === 'manual' || batch) ||
+        (!extended.parseRef(u.searchParams.get('url')) && !settings.get('show_ai_always')))) continue;
       const site = sourceLabel(s.site || (/^trans-(.+)-ara-(?:srt|ass)-\d+$/.exec(String(s.id || '')) || [])[1] || '');
       const ext = pm[2].toLowerCase();
       const track = Number(u.searchParams.get('track'));
@@ -651,7 +653,8 @@ async function startPath(path, nopf, batch) {
   try {
     path = promoteExtendedPath(path);
     const aiPath = aiJobs.fromPath(path);
-    const resume = aiPath && nopf && !path.includes('&airetry=1') && settings.get('show_ai_always');
+    const resume = aiPath && nopf && !path.includes('&airetry=1') &&
+      (extended.parseRef(aiPath.url) || settings.get('show_ai_always'));
     const resumeAra = batch?.completion && /\/stream-ara\.(srt|ass)\?/.test(path);
     const res = await axios.get('http://127.0.0.1:' + PORT + path + (nopf ? '&nopf=1' : '') + (resume ? '&airetry=1' : '') + (resumeAra ? '&araresume=1' : ''), {
       headers: { 'x-forwarded-host': (ctx && ctx.host) || ('127.0.0.1:' + PORT), 'x-forwarded-proto': (ctx && ctx.proto) || 'https', ...(batch?.owner ? { 'x-nuvio-nonote': '1', 'x-nuvio-batch-lease': batch.owner } : {}) },
@@ -1029,7 +1032,7 @@ async function onGoCallback(cq) {
   if (!ctx) await loadCtx();
   if (!ctx) { await answerCb(cq, 'افتح حلقة من Nuvio مرة وحدة أول'); return; }
   const label = t.ext.toUpperCase() + ' تراك ' + menuTrackNumber(t) + (t.sourceLang ? ' · ' + sourceLabel(t.site) + ' ' + t.sourceLang : '');
-  if (t.ai && !settings.get('show_ai_always')) { await answerCb(cq, 'عرض AI مطفأ؛ اختَر تراك المصحح أو فعّل AI بالإعدادات'); return; }
+  if (t.ai && !extended.parseRef(t.url) && !settings.get('show_ai_always')) { await answerCb(cq, 'عرض AI مطفأ؛ اختَر تراك المصحح أو فعّل AI بالإعدادات'); return; }
   if (r.count && t.ai && r.model && !aiModelSupported(r.model)) { await answerCb(cq, 'اختَر نموذج Gemini مدعوماً لدفعة AI'); return; }
   if (r.count) {
     await answerCb(cq, 'بدأت الدفعة');
@@ -1530,8 +1533,9 @@ async function onAiAction(cq) {
         stage: 'download', mode: 'download', channel: 'notification', format: d.ext, kind: 'ai', targetId: d.id, trackNum: d.n
       }));
     }
-    if (!settings.get('show_ai_always') || !/^tt\d+:\d+:\d+$/.test(d.id)) return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
-    const extended = require('../sources/subdl-extended');
+    if (!/^tt\d+:\d+:\d+$/.test(d.id) || (!extended.parseRef(d.url) && !settings.get('show_ai_always'))) {
+      return answerCb(cq, 'التثبيت متاح لمسلسل مع تفعيل AI.');
+    }
     if (extended.parseRef(d.url)) {
       const ok = await extended.pin(d.url, 'ai', m[1] === 'u');
       return answerCb(cq, ok ? (m[1] === 'u' ? 'أُلغي تثبيت SubDL Extended' : 'تم تثبيت SubDL Extended لهذا المسلسل') : 'تعذّر تعديل تثبيت SubDL Extended');
