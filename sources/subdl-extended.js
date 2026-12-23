@@ -5,7 +5,7 @@ const crypto = require('crypto');
 
 const SITE = 'subdl-extended';
 const RAW = SITE + '-raw', LIST = SITE + '-list', PIN = SITE + '-pin', DONE = SITE + '-done', RECEIPT = SITE + '-receipt';
-const TTL = 90 * 86400000, MAX_BYTES = 1024 * 1024;
+const TTL = 90 * 86400000, MAX_BYTES = 1024 * 1024, MAX_MEMBERS = 1024;
 const BASE = 'https://subdl-extended.invalid';
 const API = 'https://api.subdl.com/api/v1/subtitles';
 const DL = 'https://dl.subdl.com';
@@ -14,8 +14,14 @@ const hash = (...values) => crypto.createHash('sha256').update(JSON.stringify(va
 const canonical = id => /^(tt\d{6,12})(?::(0|[1-9]\d{0,3}):([1-9]\d{0,4}))?$/.exec(String(id || ''));
 const sl = value => String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/ı/g, 'i');
 const compact = value => sl(value).replace(/[^\p{L}\p{N}]/gu, '');
-const episodes = name => [...sl(name).matchAll(/(?:^|[^a-z0-9])s0*(\d{1,4})[ ._-]*e0*(\d{1,5})(?![0-9])/g)].map(m => [Number(m[1]), Number(m[2])]);
-const ordinal = name => [...sl(name).matchAll(/(?:\b(?:episode|ep|bolum|capitulo|chapter|e)|الحلقة)[ ._-]*0*(\d{1,4})(?!\d)/gu)].map(m => Number(m[1]));
+const COORDINATES = [
+    /(?:^|[^a-z0-9])s0*(\d{1,4})[ ._-]*e0*(\d{1,5})(?![0-9])/g,
+    /(?:^|[^a-z0-9])([1-9]\d?)x(?!26[45](?!\d))(\d{2,3})(?![0-9a-z])(?!-\d{2,3}(?![0-9a-z]))/g,
+    /(?<![a-z0-9])(?:season|temporada|الموسم|(?<!\d[ ._]{0,3})sezon)[ ._-]*0*(\d{1,2})[ ._-]*(?:episode|ep|bolum|capitulo|cap|الحلقة)[ ._-]*0*(\d{1,4})(?![0-9a-z])/g,
+    /(?<![a-z0-9])0*(\d{1,2})[ ._]*sezon[ ._-]*0*(\d{1,4})[ ._]*bolum/g
+];
+const episodes = name => { const text = sl(name); return COORDINATES.flatMap(re => [...text.matchAll(re)].map(m => [Number(m[1]), Number(m[2])])); };
+const ordinal = name => [...sl(name).matchAll(/(?:\b(?:episode|ep|bolum|capitulo|chapter|e)|الحلقة)[ ._-]*0*(\d{1,4})(?!\d|[pi](?![a-z]))/gu)].map(m => Number(m[1]));
 const adjacentOrdinal = name => [...sl(name).matchAll(/\bs0*\d{1,4}[ ._-]*e0*\d{1,5}\s*\(0*(\d{1,5})\)/g)].map(m => Number(m[1]));
 const ambiguous = value => /(?:\d[ ._-]*[–~&/+]|e\d+\s*e\d+|\b(?:part|pt|parte|split|combined)\s*\d+)/i.test(value);
 function dateTokens(name, expected) {
@@ -207,7 +213,7 @@ function coordinatesFromOrder(plan, named, show, entries) {
 }
 function orderHint(data, plan, named) {
     if (!named || data?.results?.[0]?.imdb_id !== plan.imdb || !Array.isArray(data.subtitles)) return false;
-    return data.subtitles.slice(0,30).some(g => Array.isArray(g?.unpack_files) && g.unpack_files.length <= 150 &&
+    return data.subtitles.slice(0,30).some(g => Array.isArray(g?.unpack_files) && g.unpack_files.length <= MAX_MEMBERS &&
         g.unpack_files.some(m => m && hasTitleTokens(m.name,named.tokens) && hasTitleTokens(m.release_name,named.tokens) &&
             episodes(m.name).some(([s,e]) => s !== plan.season || e !== plan.episode)));
 }
@@ -248,21 +254,95 @@ function hasTitleTokens(label, title) {
     const words = titleTokens(label);
     return title.length > 0 && words.some((_, i) => title.every((word, n) => words[i+n] === word));
 }
+const SEASON_WORDS = new Set(['s', 'season', 'sezon', 'temporada', 'الموسم']);
+const EPISODE_WORDS = new Set(['e', 'ep', 'episode', 'bolum', 'capitulo', 'cap', 'chapter', 'الحلقة', 'حلقة']);
+const NOISE_WORDS = new Set(('web dl webdl webrip hdtv bluray brrip bdrip hdrip dvdrip nf netflix amzn dsnp hmax hevc avc sd hd fhd uhd ' +
+    'ar ara arabic en eng english tr tur turkish es spa esp spanish full final hi sdh cc sub subs subtitle subtitles ' +
+    'عربي العربية مترجم مترجمة ترجمة').split(' '));
+const words = value => titleTokens(String(value).replace(/(\p{L})(?=\p{Nd})/gu, '$1 ').replace(/(\p{Nd})(?=\p{L})/gu, '$1 '));
+function readName(label, titles) {
+    const clean = sl(label)
+        .replace(/[\u0660-\u0669\u06f0-\u06f9]/g, d => String(d.charCodeAt(0) & 15))
+        .replace(/_/g, ' ')
+        .replace(/[\[(](?:19|20)\d\d[\])]/g, ' ')
+        .replace(/(?<![a-z0-9])(?:\d{3,4}x\d{3,4}|\d{3,4}[pi]|4k|[hx][ .-]?26[45]|(?:8|10)[ .-]?bits?|v\d)(?![a-z0-9])/g, ' ')
+        .replace(/(?<![a-z])(?:ddp|dd\+|dd|eac3|ac3|aac|dts|atmos)[ .+-]*[2567][ .][01](?![0-9])/g, ' ')
+        .replace(/\[[^\]\d]*\]/g, ' ');
+    let list = words(clean), titled = false;
+    for (const title of titles) {
+        let joined = '', k = 0;
+        while (k < list.length && joined.length < title.length) joined += list[k++];
+        if (joined === title) { list = list.slice(k); titled = true; break; }
+    }
+    const numbers = [], seasons = new Set();
+    let unknown = false;
+    for (let i = 0; i < list.length; i++) {
+        const word = list[i], next = list[i + 1];
+        if (/^\d+$/.test(word)) {
+            if (next === 'sezon') { seasons.add(Number(word)); i++; }
+            else numbers.push(Number(word));
+        } else if (SEASON_WORDS.has(word) && /^\d+$/.test(next || '')) { seasons.add(Number(next)); i++; }
+        else if (!EPISODE_WORDS.has(word) && !NOISE_WORDS.has(word)) unknown = true;
+    }
+    return { numbers, unknown, titled, season: seasons.size === 1 ? [...seasons][0] : null, mixed: seasons.size > 1 };
+}
+
+const COUNTRY_LANGUAGES = {
+    turkey: ['tur'], turkiye: ['tur'], mexico: ['spa'], spain: ['spa'], argentina: ['spa'], colombia: ['spa'], chile: ['spa'],
+    peru: ['spa'], venezuela: ['spa'], brazil: ['pob', 'por'], portugal: ['por'], 'south korea': ['kor'], korea: ['kor'],
+    japan: ['jpn'], india: ['hin'], iran: ['fas'], france: ['fra'], germany: ['deu'], italy: ['ita'], china: ['zho'],
+    russia: ['rus'], thailand: ['tha']
+};
+function originalLanguages(meta) {
+    for (const part of String(meta?.country || '').split(',')) {
+        const found = COUNTRY_LANGUAGES[sl(part).trim()];
+        if (found) return found;
+    }
+    return [];
+}
+const proofWeight = proof => proof.endsWith('-bucket') ? 2 : proof.startsWith('filename-') ? 1 : 0;
+
+const CODEPAGES = Object.fromEntries(Object.entries({
+    'windows-1254': 'tur tr', 'windows-1250': 'pl pol cs ces hu hun ro ron hr hrv sl slv sk slk bs bos',
+    'windows-1251': 'rus bg bul uk ukr mk mkd', 'windows-1252': 'eng spa por pob fra deu ita nld ind da dan sv swe no nor fi fin ms msa ca cat',
+    'windows-1253': 'el ell', 'windows-1257': 'lt lit lv lav et est', 'windows-874': 'tha', 'windows-1258': 'vie',
+    'euc-kr': 'kor', shift_jis: 'jpn', gb18030: 'zho', big5: 'zht'
+}).flatMap(([page, langs]) => langs.split(' ').map(lang => [lang, page])));
+function legacyText(bytes, lang, fallback) {
+    const utf16 = (bytes[0] === 255 && bytes[1] === 254) || (bytes[0] === 254 && bytes[1] === 255);
+    if (!utf16) {
+        const loose = new TextDecoder('utf-8').decode(bytes);
+        const bad = (loose.match(/\uFFFD/g) || []).length;
+        if ((loose.match(/[^\x00-\x7F\uFFFD]/g) || []).length > bad * 3) return loose;
+        if (CODEPAGES[lang]) {
+            try { return new TextDecoder(CODEPAGES[lang]).decode(bytes); } catch {}
+        }
+    }
+    return typeof fallback === 'string' ? fallback : '';
+}
+
 function matchedMembers(data, plan, key) {
     const first = data?.results?.[0];
-    if (data?.status !== true || first?.imdb_id !== plan.imdb || first.type !== (plan.movie ? 'movie' : 'tv') ||
+    const sameWork = first?.imdb_id === plan.imdb ||
+        Boolean(plan.tmdb) && !first?.imdb_id && Number(first?.tmdb_id) === plan.tmdb;
+    if (data?.status !== true || !sameWork || first.type !== (plan.movie ? 'movie' : 'tv') ||
         !Array.isArray(data.subtitles)) return [];
     const title = compact(first.name);
-    if (title.length < 4) return [];
+    if (title.length < 2) return [];
+    const shortTitle = title.length < 4;
     const parentTitles = [titleTokens(first.name), titleTokens(first.slug)];
+    const knownNames = [first.name, first.slug, plan.alias].filter(Boolean);
+    const startsNamed = f => parentTitles.some(t => t.length > 0 && t.every((word, i) => titleTokens(f)[i] === word));
+    const knownTitles = [...new Set(knownNames.map(v => words(v).join('')).filter(v => v.length >= 2))].sort((a, b) => b.length - a.length);
     const abs = plan.absolute;
     const matches = [];
     for (const group of data.subtitles.slice(0, 30)) {
-        if (!group || !Array.isArray(group.unpack_files) || !group.unpack_files.length || group.unpack_files.length > 150) continue;
+        if (!group || !Array.isArray(group.unpack_files) || !group.unpack_files.length || group.unpack_files.length > MAX_MEMBERS) continue;
         const archive = archiveLocation(group.url, key);
         if (!archive) continue;
         const parentTitle = parentTitles.some(t => hasTitleTokens(group.release_name, t));
         const parentSeason = Number(group.season), from = Number(group.episode_from), to = Number(group.episode_end);
+        const parentNamed = knownNames.some(v => hasTitleTokens(group.release_name, titleTokens(v)));
         const rows = [];
         for (const m of group.unpack_files) {
             if (!m) continue;
@@ -278,7 +358,7 @@ function matchedMembers(data, plan, key) {
             const stem = name.slice(0, -ext.length - 1);
             const own = { s: Number(m.season), e: Number(m.episode) };
             const files = [stem, release];
-            const titleEvidence = files.every(f => compact(f).startsWith(title));
+            const titleEvidence = files.every(shortTitle ? startsNamed : f => compact(f).startsWith(title));
             const c = files.flatMap(episodes), n = files.flatMap(f => [...ordinal(f), ...adjacentOrdinal(f)]);
             if (plan.singleAirDate && plan.otherAirDates?.size) {
                 const stamps = files.map(f => dateTokens(f,plan.singleAirDate));
@@ -371,9 +451,28 @@ function matchedMembers(data, plan, key) {
                 [...files,group.release_name].every(f => compactBroadcast(f,ordinalProof.titles,from));
             const movie = plan.movie && group.unpack_files.length === 1 && r.titleEvidence && !r.c.length &&
                 !r.n.length && !r.own.s && !r.own.e && !parentSeason;
-            if (!(exact || datedAbsolute || datedMapping || externalAbsolute || broadcastMapped || namedPack || dvdMapped || exactBroadcastBucket || movie || (compactPack && +r.short[0] === abs))) continue;
+            const named = readName(files[0], knownTitles), other = readName(r.release, knownTitles);
+            const number = named.numbers.length === 1 ? named.numbers[0] : null;
+            const readable = !plan.movie && plan.season > 0 && !plan.order && number != null && !named.unknown && !named.mixed &&
+                (named.titled || parentNamed) && !other.mixed && other.numbers.every(n => n === number) &&
+                (other.season == null || other.season === plan.season || other.season === 1) &&
+                [...episodes(r.release)].every(([s, e]) => e === number && (s === plan.season || s === 1));
+            const relativeName = readable && number === plan.episode && !r.c.length &&
+                (named.season == null || named.season === plan.season) && memberAgrees &&
+                (parentSeason === plan.season || !parentSeason && (!plan.offset || named.season === plan.season)) &&
+                (!(from > 0 && to >= from) || from <= plan.episode && to >= plan.episode);
+            const ownAbsolute = r.own.s === plan.season && r.own.e === abs;
+            const ownFlat = [0, 1].includes(r.own.s) && [0, abs].includes(r.own.e) && [0, 1].includes(parentSeason);
+            const seasonLabelled = named.season === plan.season && plan.season !== 1 ||
+                named.season == null && parentSeason === plan.season && plan.season !== 1 || ownAbsolute;
+            const absoluteName = readable && plan.offset > 0 && number === abs &&
+                (named.season == null || named.season === 1 || named.season === plan.season) &&
+                r.c.every(([s, e]) => e === abs && (s === 1 || s === plan.season)) &&
+                (ownFlat || memberAgrees || ownAbsolute) && (plan.size < abs || memberAgrees && !seasonLabelled);
+            if (shortTitle && !startsNamed(files[0])) continue;
+            if (!(exact || datedAbsolute || datedMapping || externalAbsolute || broadcastMapped || namedPack || dvdMapped || exactBroadcastBucket || movie || relativeName || absoluteName || (compactPack && +r.short[0] === abs))) continue;
             matches.push({ ...r, proof: dual ? 'dual-number' : exact ? 'exact-coordinate' : movie ? 'movie-member' :
-                datedAbsolute ? 'dated-absolute' : datedMapping ? 'dated-alternate-bucket' : (externalAbsolute || broadcastMapped) ? plan.mapped.proof : dvdMapped ? 'dvd-ordered-episode' : namedPack ? 'number-and-episode-title' : exactBroadcastBucket ? 'labelled-original-broadcast' : 'season-boundary-pack' });
+                datedAbsolute ? 'dated-absolute' : datedMapping ? 'dated-alternate-bucket' : (externalAbsolute || broadcastMapped) ? plan.mapped.proof : dvdMapped ? 'dvd-ordered-episode' : namedPack ? 'number-and-episode-title' : exactBroadcastBucket ? 'labelled-original-broadcast' : relativeName ? 'filename-number' : absoluteName ? 'filename-absolute' : 'season-boundary-pack' });
         }
     }
     const unique = new Map();
@@ -382,7 +481,7 @@ function matchedMembers(data, plan, key) {
         if (!unique.has(k)) unique.set(k, r);
     }
     return [...unique.values()].sort((a,b) => Number(b.lang === 'ara') - Number(a.lang === 'ara') || Number(a.hi) - Number(b.hi) ||
-        Number(a.proof.endsWith('-bucket')) - Number(b.proof.endsWith('-bucket')));
+        proofWeight(a.proof) - proofWeight(b.proof));
 }
 
 function decode(bytes, record, decoded) {
@@ -393,7 +492,7 @@ function decode(bytes, record, decoded) {
     try {
         const enc = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
         text = new TextDecoder(enc, { fatal: true }).decode(bytes);
-    } catch { if (typeof decoded !== 'string' || !decoded) return null; text = decoded; }
+    } catch { text = legacyText(bytes, record.lang, decoded); if (!text) return null; }
     if (record.ext === 'srt') {
         if ([...text.matchAll(/^\s*\d\d:\d\d:\d\d[,.]\d{3}\s*-->\s*\d\d:\d\d:\d\d[,.]\d{3}/gm)].length < 3) return null;
     } else if (!/^\[Events\]/mi.test(text) || [...text.matchAll(/^Dialogue:\s*[^\n]+$/gmi)].length < 3) return null;
@@ -403,6 +502,7 @@ function decode(bytes, record, decoded) {
 function createService({ http = axios, db = require('../core/core').database, now = Date.now,
     archiveMember = (...args) => require('../ai/ai').shared.subdlArchiveMember(...args) } = {}) {
     const pending = new Map(), reads = new Map(), metaTasks = new Map(), quota = new Map(), empty = new Map();
+    const queues = new Map();
     const archiveCooldown = new Map();
     const crosswalkTasks = new Map();
     const state = key => {
@@ -413,16 +513,24 @@ function createService({ http = axios, db = require('../core/core').database, no
             for (const [q, v] of quota) if (v.end <= t) quota.delete(q);
             if (quota.size >= 400) return null;
         }
-        const value = { end: t + 86400000, block: previous?.block || 0, calls: 0, active: false };
+        const value = { end: t + 86400000, block: previous?.block || 0, calls: 0 };
         quota.set(k, value);
         return value;
     };
-    async function request(url, opts, key) {
+    function request(url, opts, key) {
+        const k = hash('quota', key);
+        const next = (queues.get(k) || Promise.resolve()).then(() => send(url, opts, key));
+        const tail = next.catch(() => {});
+        queues.set(k, tail);
+        tail.then(() => { if (queues.get(k) === tail) queues.delete(k); });
+        return next;
+    }
+    async function send(url, opts, key) {
         const q = state(key);
-        if (!q || q.active || q.block > now() || q.calls >= 240) return null;
-        q.active = true; q.calls++;
+        if (!q || q.block > now() || q.calls >= 240) return null;
+        q.calls++;
         try {
-            return await http.get(url, { timeout: 10000, maxRedirects: 0, maxContentLength: 3 * MAX_BYTES,
+            return await http.get(url, { timeout: 10000, maxRedirects: 0, maxContentLength: 12 * MAX_BYTES,
                 headers: { 'User-Agent': 'NuvioSubtitles v1.0.0', Accept: 'application/json' }, ...opts });
         } catch (e) {
             const status = e?.response?.status;
@@ -434,12 +542,13 @@ function createService({ http = axios, db = require('../core/core').database, no
                 console.log('[SubDL Extended] HTTP ' + status + '; lookup paused');
             }
             return null;
-        } finally { q.active = false; }
+        }
     }
-    function metadata(imdb) {
-        if (metaTasks.get(imdb)?.expires > now()) return metaTasks.get(imdb).task;
+    function metadata(imdb, type = 'series') {
+        const cacheKey = type + ':' + imdb;
+        if (metaTasks.get(cacheKey)?.expires > now()) return metaTasks.get(cacheKey).task;
         if (metaTasks.size >= 100) metaTasks.delete(metaTasks.keys().next().value);
-        const path = '/meta/series/' + imdb + '.json';
+        const path = '/meta/' + type + '/' + imdb + '.json';
         const url = 'https://v3-cinemeta.strem.io' + path;
         const options = { timeout: 3200, maxRedirects: 0, maxContentLength: 6 * MAX_BYTES,
             validateStatus: status => status === 200 || status === 307 || status === 308 };
@@ -452,8 +561,8 @@ function createService({ http = axios, db = require('../core/core').database, no
             }
             return response.status === 200 ? response.data?.meta || null : null;
         })().catch(() => null);
-        metaTasks.set(imdb, { task, expires: now() + 3600000 });
-        task.then(m => { if (!m && metaTasks.get(imdb)?.task === task) metaTasks.delete(imdb); });
+        metaTasks.set(cacheKey, { task, expires: now() + 3600000 });
+        task.then(m => { if (!m && metaTasks.get(cacheKey)?.task === task) metaTasks.delete(cacheKey); });
         return task;
     }
     function crosswalk(url, maxContentLength) {
@@ -603,13 +712,15 @@ function createService({ http = axios, db = require('../core/core').database, no
         const run = (async () => {
             if (empty.get(ck) > now()) return [];
             const cached = await db.loadDoc(LIST, ck);
-            if (cached?.expires > now() && cached.limit >= limit && Array.isArray(cached.rows) && cached.rows.every(r => {
+            const reusable = cached?.expires > now() && Array.isArray(cached.rows) && cached.rows.every(r => {
                 const ref = parseRef(r.url); return ref && ref.scope === scope && ref.id === id && ref.ext === r.format;
-            })) return cached.rows.slice(0, limit);
+            });
+            if (reusable && cached.rev === 2 && cached.limit >= limit && !(cached.retryAt <= now())) return cached.rows.slice(0, limit);
             const meta = match[2] != null ? await metadata(match[1]) : null;
             const plan = planFor(id, meta, now());
             if (!plan) return [];
-            const rows = [], used = new Set();
+            const rows = [], pool = [], used = new Set();
+            plan.alias = typeof meta?.name === 'string' ? meta.name : '';
             plan.named = namedEpisode(plan, meta);
             const regular = canonicalEpisode(plan,meta), n = broadcastNumber(regular);
             if (plan.season > 1 && plan.absolute === n && n > plan.episode && plan.singleAirDate &&
@@ -628,37 +739,41 @@ function createService({ http = axios, db = require('../core/core').database, no
             const hasAbsolute = plan.absolute != null && plan.season !== 0;
             const queries = hasAbsolute ? [{ episode_number: plan.absolute }, direct,
                 ...(plan.absolute !== plan.episode ? [{ season_number: plan.season, episode_number: plan.absolute }] : [])] : [direct];
-            let observed = false, interrupted = false, budgetUsed = false, checkedDvd = false;
-            const responses = [];
-            const lookupV1 = q => request(API, { params: { imdb_id: plan.imdb, type: plan.movie ? 'movie' : 'tv', subs_per_page: 30,
+            let observed = false, interrupted = false, budgetUsed = false, checkedDvd = false, notFound = false, extra = 4;
+            const responses = [], paged = [];
+            const lookupV1 = q => request(API, { params: { ...(plan.tmdb ? { tmdb_id: plan.tmdb } : { imdb_id: plan.imdb }),
+                    type: plan.movie ? 'movie' : 'tv', subs_per_page: 30,
                     unpack: 1, client: 'custom_integration', ...q, api_key: key } }, key);
-            async function collect(data, candidatePlan, keep = () => true) {
-                for (const candidate of matchedMembers(data, candidatePlan, key).filter(keep).sort((a,b) => Number(preferredCandidate(b)) - Number(preferredCandidate(a)))) {
-                    if (rows.length >= limit) break;
+            const enough = () => pool.filter(c => c.lang === 'ara').length >= limit;
+            function collect(data, candidatePlan, keep = () => true) {
+                for (const candidate of matchedMembers(data, candidatePlan, key).filter(keep)) {
                     const fingerprint = [candidate.md5 || candidate.where.path,candidate.lang,candidate.ext].join(':');
                     if (used.has(fingerprint)) continue;
                     used.add(fingerprint);
-                    const pack = hash(scope, candidate.where.parent), token = hash(scope, id, candidate.archive, candidate.where.path, fingerprint);
-                    const url = BASE + '/v1/' + scope + '/' + pack + '/' + id + '/' + token + '.' + candidate.ext;
-                    const expires = now() + TTL;
-                    if (!await db.saveDoc(RECEIPT, url, { expires, archive: candidate.archive, name: candidate.name,
-                        ext: candidate.ext, lang: candidate.lang, size: candidate.size, md5: candidate.md5 })) continue;
-                    rows.push({ url, expires, id: token, name: cleanLabel(candidate.name), lang: candidate.lang, format: candidate.ext,
-                        uploader: candidate.author, hearingImpaired: candidate.hi,
-                        ...(candidate.proof === 'labelled-original-broadcast' ? {_originalBroadcast:true} : {}), _site: SITE, _source: SITE, playerSourceId: token.slice(0, 12) });
+                    pool.push({ ...candidate, fingerprint });
                 }
             }
-            for (const q of queries) {
-                if (rows.length >= limit) break;
+            async function widen(q) {
+                if (interrupted || extra <= 0 || enough()) return null;
+                extra--;
+                const r = await lookupV1(q);
+                if (!r || r.status !== 200) { interrupted = true; return null; }
+                if (r.data?.status !== true) return null;
+                responses.push(r.data);
+                collect(r.data, plan);
+                return r.data;
+            }
+            async function runQueries() { for (const q of queries) {
+                if (enough()) break;
                 const r = await lookupV1(q);
                 if (!r || r.status !== 200) { interrupted = true; break; }
                 if (r.data?.status !== true) {
-                    if (/can'?t find movie or tv/i.test(String(r.data?.error || ''))) continue;
+                    if (/can'?t find movie or tv/i.test(String(r.data?.error || ''))) { notFound = true; continue; }
                     interrupted = true; break;
                 }
                 observed = true;
                 responses.push(r.data);
-                if (!checkedDvd && !rows.length && orderHint(r.data,plan,plan.named)) {
+                if (!checkedDvd && !pool.length && orderHint(r.data,plan,plan.named)) {
                     checkedDvd = true;
                     plan.order = await dvdOrder(plan,plan.named);
                     const ready = plan.order ? matchedMembers(r.data,plan,key) : [];
@@ -667,38 +782,74 @@ function createService({ http = axios, db = require('../core/core').database, no
                         budgetUsed = true;
                         const alt = await lookupV1({season_number:plan.order.season,episode_number:plan.order.episode,
                             ...(ready.length ? {languages:'AR'} : {})});
-                        if (alt?.status === 200 && alt.data?.status === true) await collect(alt.data,plan,
+                        if (alt?.status === 200 && alt.data?.status === true) collect(alt.data,plan,
                             c => c.proof === 'dvd-ordered-episode');
                         else if (!alt || alt.status !== 200) interrupted = true;
                     }
                 }
-                await collect(r.data, plan);
+                collect(r.data, plan);
                 if (interrupted) break;
+                if (Number(r.data.total_pages) > 1) {
+                    paged.push(q);
+                    const arabic = await widen({ ...q, languages: 'AR' });
+                    if (arabic?.subtitles?.length && Number(arabic.total_pages) > 1) await widen({ ...q, languages: 'AR', page: 2 });
+                }
+            } }
+            await runQueries();
+            if (!observed && !interrupted && notFound) {
+                const info = meta || await metadata(plan.imdb, plan.movie ? 'movie' : 'series');
+                if (Number.isSafeInteger(info?.moviedb_id) && info.moviedb_id > 0 && (!info.imdb_id || info.imdb_id === plan.imdb)) {
+                    plan.tmdb = info.moviedb_id;
+                    await runQueries();
+                }
             }
-            if (!rows.length && !interrupted && observed && !checkedDvd) {
+            extra = Math.max(extra, 1);
+            for (const q of paged) {
+                if (pool.length || interrupted) break;
+                await widen({ ...q, page: 2 });
+            }
+            if (!pool.length && !interrupted && observed && !checkedDvd) {
                 const mapped = await alternate(plan, meta);
                 if (mapped) {
                     const augmented = {...plan, mapped};
                     for (const data of responses) {
-                        await collect(data, augmented);
-                        if (rows.length >= limit) break;
+                        collect(data, augmented);
+                        if (enough()) break;
                     }
-                    if (!rows.length && !budgetUsed) {
+                    if (!pool.length && !budgetUsed) {
                         budgetUsed = true;
                         const r = await lookupV1({season_number:0, episode_number:mapped.number});
-                        if (r?.status === 200 && r.data?.status === true) await collect(r.data, augmented);
+                        if (r?.status === 200 && r.data?.status === true) collect(r.data, augmented);
                     }
                 }
             }
-            if (!budgetUsed && !interrupted && observed && rows.length < limit) {
-                const q = plan.broadcast && !rows.some(r => r._originalBroadcast) ?
+            if (!budgetUsed && !interrupted && observed && !enough()) {
+                const q = plan.broadcast && !pool.some(c => c.proof === 'labelled-original-broadcast') ?
                     {season_number:0,episode_number:plan.broadcast.number} : null;
                 if (q && !queries.some(p => p.season_number === q.season_number && p.episode_number === q.episode_number)) {
                     const r = await lookupV1(q);
-                    if (r?.status === 200 && r.data?.status === true) await collect(r.data, plan);
+                    if (r?.status === 200 && r.data?.status === true) collect(r.data, plan);
                 }
             }
-            if (rows.length) await db.saveDoc(LIST, ck, { limit, rows, expires: Math.min(...rows.map(r => r.expires)) });
+            const original = originalLanguages(meta);
+            const languageRank = lang => lang === 'eng' ? 0 : original.includes(lang) ? 1 : 2;
+            pool.sort((a,b) => Number(b.lang === 'ara') - Number(a.lang === 'ara') ||
+                Number(preferredCandidate(b)) - Number(preferredCandidate(a)) || languageRank(a.lang) - languageRank(b.lang) ||
+                Number(a.hi) - Number(b.hi) || proofWeight(a.proof) - proofWeight(b.proof));
+            for (const candidate of pool) {
+                if (rows.length >= limit) break;
+                const pack = hash(scope, candidate.where.parent), token = hash(scope, id, candidate.archive, candidate.where.path, candidate.fingerprint);
+                const url = BASE + '/v1/' + scope + '/' + pack + '/' + id + '/' + token + '.' + candidate.ext;
+                const expires = now() + TTL;
+                if (!await db.saveDoc(RECEIPT, url, { expires, archive: candidate.archive, name: candidate.name,
+                    ext: candidate.ext, lang: candidate.lang, size: candidate.size, md5: candidate.md5 })) continue;
+                rows.push({ url, expires, id: token, name: cleanLabel(candidate.name), lang: candidate.lang, format: candidate.ext,
+                    uploader: candidate.author, hearingImpaired: candidate.hi,
+                    ...(candidate.proof === 'labelled-original-broadcast' ? {_originalBroadcast:true} : {}), _site: SITE, _source: SITE, playerSourceId: token.slice(0, 12) });
+            }
+            if (interrupted && reusable && cached.rows.length > rows.length) return cached.rows.slice(0, limit);
+            if (rows.length) await db.saveDoc(LIST, ck, { rev: 2, limit, rows, expires: Math.min(...rows.map(r => r.expires)),
+                ...(interrupted && !enough() ? { retryAt: now() + 600000 } : {}) });
             else if (observed) {
                 if (empty.size >= 256) empty.delete(empty.keys().next().value);
                 empty.set(ck, now() + 120000);
