@@ -9,6 +9,7 @@ const { resetGuardProgress } = require('./ai/ai-name-guard').progress;
 const { getSubDL, getTSubDL } = require('./sources/subdl');
 const extended = require('./sources/subdl-extended');
 const { getSubSource } = require('./sources/subsource');
+const { filterOsv3 } = require('./sources/osv3-filter');
 const { getHebHindiSubs, getHebHindiPinSources } = require('./sources/hebHindi');
 const { getArabicSubsForCorrection, getRawArabicSubContent, verifyArabicSub } = require('./sources/araFetch');
 const { setOsComCreds } = require('./sources/oscom');
@@ -963,9 +964,9 @@ async function fetchMirrorEnglish(imdbId, season, episode, type, sharedOsPromise
             const isSeries = type === 'series' || type === 'anime' || !!season;
             const mediaType = isSeries ? 'series' : 'movie';
             const mTargetId = isSeries && season ? [imdbId, season, episode || 1].join(':') : imdbId;
-            const response = await axios.get('https://opensubtitles-v3.strem.io/subtitles/' + mediaType + '/' + mTargetId + '.json', {
+            const response = await filterOsv3(axios.get('https://opensubtitles-v3.strem.io/subtitles/' + mediaType + '/' + mTargetId + '.json', {
                 timeout: 3800
-            });
+            }), mTargetId);
             subs = (response.data && response.data.subtitles) || [];
         }
         return subs
@@ -1763,7 +1764,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         const osUrl = 'https://opensubtitles-v3.strem.io/subtitles/' + finalType + '/' + finalTargetId + '.json';
         logRequestLine(targetId, finalTargetId, finalType, isPrefetch, fromBot);
         let foreignLookupFailed = false;
-        const fetchOs = () => axios.get(osUrl, { timeout: bgQuality ? 6500 : 3800 })
+        const fetchOs = () => filterOsv3(axios.get(osUrl, { timeout: bgQuality ? 6500 : 3800 }), finalTargetId)
             .then(res => (res && res.data && Array.isArray(res.data.subtitles)) ? res.data.subtitles : [])
             .catch(e => {
                 foreignLookupFailed = true;
@@ -2081,7 +2082,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
                 const id = { imdbId: assImdbId, season: assSeason, episode: assEpisode, type: finalType };
                 const opts = { ...id, targetId: finalTargetId, subdlKey: addonCfg.subdlKey, subsourceKey: addonCfg.subsourceKey };
                 let os;
-                const readOs = () => os ||= axios.get(osUrl, { timeout: 6500 }).then(r => r.data?.subtitles || []).catch(() => []);
+                const readOs = () => os ||= filterOsv3(axios.get(osUrl, { timeout: 6500 }), finalTargetId).then(r => r.data?.subtitles || []).catch(() => []);
                 const requests = [];
                 for (const { site, lang } of new Map(wanted.map(p => [p.site + '|' + p.lang, p])).values()) {
                     if (lang === 'heb' || lang === 'hin') requests.push(getHebHindiPinSources(opts, site, lang, readOs));

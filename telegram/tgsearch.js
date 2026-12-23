@@ -1,6 +1,7 @@
 'use strict';
 const { geminiMediumThinking } = require('../ai/name-book');
 const { TSUBDL, sourceId } = require('../core/source-identity');
+const { filterOsv3 } = require('../sources/osv3-filter');
 const axios = require('axios');
 const crypto = require('crypto');
 const settings = require('../core/core').settings;
@@ -1300,8 +1301,8 @@ function until(promise, end) {
 }
 async function bestReferences(type, target, config, language, end) {
   if (Date.now() >= end) return [];
-  const response = await until(axios.get('https://opensubtitles-v3.strem.io/subtitles/'+type+'/'+target+'.json',
-    {timeout:Math.max(1,Math.min(15000,end-Date.now()))}),end);
+  const response = await until(filterOsv3(axios.get('https://opensubtitles-v3.strem.io/subtitles/'+type+'/'+target+'.json',
+    {timeout:Math.max(1,Math.min(15000,end-Date.now()))}),target),end);
   const entries = response?.data?.subtitles;
   if (!Array.isArray(entries)) return [];
   const langs = [...new Set([language,'en'].filter(Boolean))];

@@ -7,6 +7,7 @@ const { geminiMediumThinking } = require('../ai/name-book');
 const axios = require('axios');
 const crypto = require('crypto');
 const { getSubDL } = require('./subdl');
+const { filterOsv3 } = require('./osv3-filter');
 const { getSubSource } = require('./subsource');
 const { getOsCom, isOsComUrl, downloadOsComText } = require('./oscom');
 const { getWyzieAss } = require('./wyzie');
@@ -520,10 +521,10 @@ async function fetchOsMirrorArabic(imdbId, season, episode, type, isPrefetch = f
     const mediaType = isSeries ? 'series' : 'movie';
     const targetId = isSeries && season ? [imdbId, season, episode || 1].join(':') : imdbId;
     try {
-        const response = await axios.get('https://opensubtitles-v3.strem.io/subtitles/' + mediaType + '/' + targetId + '.json', {
+        const response = await filterOsv3(axios.get('https://opensubtitles-v3.strem.io/subtitles/' + mediaType + '/' + targetId + '.json', {
             headers: { 'User-Agent': 'NuvioSubtitles v1.0.0' },
             timeout: isPrefetch ? 6500 : 3200
-        });
+        }), targetId);
         const data = response.data || {};
         const mirrorOut = (data.subtitles || [])
             .filter(s => (s.lang || '').toLowerCase().startsWith('ar') && s.url)
