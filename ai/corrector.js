@@ -1941,7 +1941,7 @@ function voiceSourceUrl(source, item) {
   if (!/^[a-z0-9_.-]{1,64}$/i.test(id)) return null;
   let parsed;
   try { parsed = subtitleUrl(item.url); } catch { return null; }
-  const host = parsed.hostname, under = domain => host === domain || host.endsWith('.' + domain);
+  const host = parsed.hostname, under = domain => host === domain
   const itemSite = voiceSourceSite(item.site);
   const legacyTop = host === 'subdl.strem.top' && ['subdl', TSUBDL].includes(site) &&
     ['subdl', TSUBDL].includes(itemSite);
