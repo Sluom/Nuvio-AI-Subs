@@ -1215,7 +1215,7 @@ function rescueRace(primaryModel, run, { usable, exhausted, attempted, pool, ntf
       open++;
       if (index) {
         const slow = chain[index - 1];
-        const reason = why === 'silent' ? `ما رد خلال ${silentLimitOf(slow) / 1000} ث` : why === 'choke' ? `اختنق ${HEDGE_AFTER_FAILS} مرات` : 'ما أنجز الدفعة';
+        const reason = why === 'silent' ? `ما رد خلال ${silentLimitOf(slow) / 1000} ث` : why === 'choke' ? `اختنق ${HEDGE_AFTER_FAILS} مرات` : why === 'unreadable' ? 'رجّع رد ما ينقرا' : 'ما أنجز الدفعة';
         console.log(`\u200F[طلب احتياطي 🏇] (${shortModel(slow)}) ${reason} ⟵ شغّلت (${shortModel(model)}) بالتوازي لهالدفعة (${lines} سطر).`);
         if (index === 1) notifyModel({ ...ntf, kind: 'choke', model: shortModel(primaryModel), other: shortModel(model), fails: HEDGE_AFTER_FAILS });
       }
@@ -1232,7 +1232,11 @@ function rescueRace(primaryModel, run, { usable, exhausted, attempted, pool, ntf
         const row = { index, model, reply };
         if (reply) replies.push(row);
         if (reply && usable(reply)) return settle(row);
-        if (!reply || exhausted(reply)) launch(index + 1, 'failed');
+        const unreadable = !!reply && !exhausted(reply);
+        if (unreadable) console.log(`\u200F[رد ما ينقرا ⚠] (${shortModel(model)}) دفعة (${lines} سطر).`);
+        // A rescuer that answers with nothing usable must not leave the chunk waiting on a slow primary.
+        if (!unreadable) launch(index + 1, 'failed');
+        else if (index) launch(index + 1, 'unreadable');
         if (!open) settle(null);
       });
     };
