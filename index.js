@@ -224,6 +224,7 @@ class RequestQueue {
 const globalTranslationQueue = new RequestQueue(1);
 const MAX_BACKGROUND_ROUNDS = 3;
 const ROUND_PAUSE_MS = 45000;
+const CORRECTOR_ROUND_PAUSE_MS = 10000;
 
 
 const ALT_SEARCH_MS = 15000;
@@ -604,7 +605,7 @@ function startTranslationJob({ cacheKey, handler, targetUrl, userKeys, userModel
                 if (healKind && isMistralModel(activeModel) && nextStep && nextStep.phase !== step.phase && phaseAttempts.size) {
                     notify.modelEvent({ kind: 'provider-failed', label, trackNum, targetId, models: [...phaseAttempts] });
                 }
-                if (nextStep && nextStep.phase === step.phase) await sleep(ROUND_PAUSE_MS);
+                if (nextStep && nextStep.phase === step.phase) await sleep(healKind ? CORRECTOR_ROUND_PAUSE_MS : ROUND_PAUSE_MS);
             }
             if (lastR && (lastR.missing > 0 || lastR.namesComplete === false)) {
                 if (lastR.missing > 0 && healKind && [...attemptedModels].some(isMistralModel)) notify.modelEvent({ kind: 'provider-failed', label, trackNum, targetId, models: [...attemptedModels] });

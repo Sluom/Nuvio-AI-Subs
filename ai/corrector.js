@@ -298,9 +298,17 @@ const LONG_TRACK_LAUNCH_DELAY_MS = 5000;
 const LONG_TRACK_MISSING_CHUNK = 100;
 const LONG_TRACK_MISSING_WAIT_MS = 5000;
 const GEMINI_CORRECTION_ATTEMPTS = 4;
-const { geminiRescueOrder, geminiLineRound } = require('./translation-engine');
+const { geminiRescueOrder } = require('./translation-engine');
 const FALLBACK_WAIT_MS = 10000;
 const HEDGE_AFTER_FAILS = 2;
+const CHOKE_RETRY_MS = 3000;
+const LITE_SILENT_MS = 20000;
+const SILENT_MS = 60000;
+const RESCUER_ATTEMPTS = 2;
+const RESCUE_SPLIT_CHUNK = 150;
+const CORRECTOR_RESCUERS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const CORRECTOR_HEAVY = ['gemini-helium', 'gemini-3.6-flash'];
+const silentLimitOf = model => /flash-lite/i.test(model) ? LITE_SILENT_MS : SILENT_MS;
 const GEMINI_PROVIDER_ROUNDS = 3;
 const GEMINI_RESCUE_ROUNDS = 3;
 
@@ -1099,9 +1107,11 @@ ${JSON.stringify(items)}`;
     if (!activeKey) return { status: hook.cancelled ? 'cancelled' : 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
+    let silentTimer, rateLimited = false;
     try {
       if (hook?.cancelled) return { status: 'cancelled', map: new Map() };
       hook?.attempted?.add(cleanModel);
+      if (hook?.onSilent) silentTimer = setTimeout(hook.onSilent, silentLimitOf(cleanModel));
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig,
@@ -1138,11 +1148,13 @@ ${JSON.stringify(items)}`;
       keyCooldowns.set(activeKey, Date.now() + cd);
       console.log(`[تبريد طارئ - مصحح] (${shortModel(cleanModel)}) ...${cleanKey.slice(-4)} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       try { require('../telegram/tgnotify').notify.apiError(status, shortModel(cleanModel)); } catch (e) {}
-      if (hook && hook.onFail) hook.onFail();
+      rateLimited = status === 429;
+      if (hook && hook.onFail) hook.onFail(status);
     } finally {
+      clearTimeout(silentTimer);
       hook.pool.release(activeKey);
     }
-    if (!hook.cancelled && attempt + 1 < attempts) await delay(2000 + (Math.random() * 2000));
+    if (!rateLimited && !hook.cancelled && attempt + 1 < attempts) await delay(CHOKE_RETRY_MS);
   }
   return { status: 'api_exhausted', map: new Map() };
 }
@@ -1183,56 +1195,70 @@ async function correctItemsWithRecovery(items, keysArray, modelName, ctx = null,
   }
   return done;
 }
-const fallbackModelOf = m => geminiRescueOrder(m)[1];
 const notifyModel = ev => { try { require('../telegram/tgnotify').notify.modelEvent(ev); } catch (e) {  } };
-function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
-  const fbModel = fallbackModelOf(primaryModel);
-  const ids = items.map(it => it.id);
-  const isComplete = m => !!m && ids.every(id => m.get(id));
-  const primary = new AbortController(), fallback = new AbortController();
-  const priHook = { get cancelled() { return primary.signal.aborted; }, signal: primary.signal, fails: 0, onFail: null, attempted, pool };
-  const fbHook = { get cancelled() { return fallback.signal.aborted; }, signal: fallback.signal, attempted, pool };
+function rescueRace(primaryModel, run, { usable, exhausted, attempted, pool, ntf, lines }) {
+  const chain = [primaryModel, ...CORRECTOR_RESCUERS.filter(m => m !== normalizeGeminiModelId(primaryModel))];
   return new Promise(resolve => {
-    let priMap = null, fbMap = null, fbStarted = false, settled = false;
-    const finish = (map, winner) => {
+    const stop = new AbortController();
+    const replies = [];
+    let settled = false, launched = 0, open = 0;
+    const settle = winner => {
       if (settled) return;
       settled = true;
-      if (winner === 'fb') {
-        primary.abort();
-        console.log(`\u200F[طلب احتياطي ✅] (${shortModel(fbModel)}) أنجز الدفعة (${items.length} سطر) قبل (${shortModel(primaryModel)}).`);
-        notifyModel({ ...ntf, kind: 'fallback-won', model: shortModel(fbModel), other: shortModel(primaryModel) });
-      } else if (winner === 'pri') {
-        fallback.abort();
-        if (fbStarted) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) فاز أولاً ⟵ ألغيت الاحتياطي.`);
+      stop.abort();
+      resolve({ winner, replies, rescued: launched > 1 });
+    };
+    const launch = (index, why) => {
+      if (settled || index !== launched || index >= chain.length) return;
+      const model = chain[index];
+      launched++;
+      open++;
+      if (index) {
+        const slow = chain[index - 1];
+        const reason = why === 'silent' ? `ما رد خلال ${silentLimitOf(slow) / 1000} ث` : why === 'choke' ? `اختنق ${HEDGE_AFTER_FAILS} مرات` : 'ما أنجز الدفعة';
+        console.log(`\u200F[طلب احتياطي 🏇] (${shortModel(slow)}) ${reason} ⟵ شغّلت (${shortModel(model)}) بالتوازي لهالدفعة (${lines} سطر).`);
+        if (index === 1) notifyModel({ ...ntf, kind: 'choke', model: shortModel(primaryModel), other: shortModel(model), fails: HEDGE_AFTER_FAILS });
       }
-      resolve(map);
+      let chokes = 0;
+      const hook = {
+        get cancelled() { return stop.signal.aborted; }, signal: stop.signal, attempted, pool,
+        attemptLimit: index ? RESCUER_ATTEMPTS : GEMINI_CORRECTION_ATTEMPTS,
+        onFail: status => { if (status !== 429 && ++chokes === HEDGE_AFTER_FAILS) launch(index + 1, 'choke'); },
+        onSilent: () => launch(index + 1, 'silent')
+      };
+      run(model, hook).catch(() => null).then(reply => {
+        open--;
+        if (settled) return;
+        const row = { index, model, reply };
+        if (reply) replies.push(row);
+        if (reply && usable(reply)) return settle(row);
+        if (!reply || exhausted(reply)) launch(index + 1, 'failed');
+        if (!open) settle(null);
+      });
     };
-    const check = () => {
-      if (settled) return;
-      if (isComplete(priMap)) return finish(priMap, 'pri');
-      if (isComplete(fbMap)) return finish(fbMap, 'fb');
-      if (priMap !== null && (!fbStarted || fbMap !== null)) {
-        const merged = new Map(fbMap || []);
-        merged.modelById = new Map(fbMap?.modelById || []);
-        for (const [id, text] of priMap) if (text) { merged.set(id, text); merged.modelById.set(id, priMap.modelById?.get(id) || primaryModel); }
-        finish(merged, 'merge');
-      }
-    };
-    priHook.onFail = () => {
-      if (++priHook.fails !== HEDGE_AFTER_FAILS || fbStarted || settled) return;
-      fbStarted = true;
-      console.log(`\u200F[طلب احتياطي 🏇] (${shortModel(primaryModel)}) اختنق ${HEDGE_AFTER_FAILS} مرات ⟵ شغّلت (${shortModel(fbModel)}) بالتوازي لهالدفعة (${items.length} سطر).`);
-      notifyModel({ ...ntf, kind: 'choke', model: shortModel(primaryModel), other: shortModel(fbModel), fails: HEDGE_AFTER_FAILS });
-      correctItemsWithRecovery(items, keysArray, fbModel, ctx, fbHook)
-        .catch(() => new Map())
-        .then(m => { fbMap = m; check(); });
-    };
-    correctItemsWithRecovery(items, keysArray, primaryModel, ctx, priHook)
-      .catch(() => new Map())
-      .then(m => { priMap = m; check(); });
+    launch(0);
   });
 }
-async function runLongCorrection(items, keysArray, model, hedge, { context, accept, attempted, notifyCtx, pool }) {
+async function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
+  const complete = m => items.every(it => m.get(it.id));
+  const { winner, replies, rescued } = await rescueRace(primaryModel,
+    (model, hook) => correctItemsWithRecovery(items, keysArray, model, ctx, hook),
+    { usable: complete, exhausted: m => !complete(m), attempted, pool, ntf, lines: items.length });
+  if (winner) {
+    if (winner.index) {
+      console.log(`\u200F[طلب احتياطي ✅] (${shortModel(winner.model)}) أنجز الدفعة (${items.length} سطر) قبل (${shortModel(primaryModel)}).`);
+      notifyModel({ ...ntf, kind: 'fallback-won', model: shortModel(winner.model), other: shortModel(primaryModel) });
+    } else if (rescued) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) فاز أولاً ⟵ ألغيت الاحتياطي.`);
+    return winner.reply;
+  }
+  const merged = new Map();
+  merged.modelById = new Map();
+  for (const { model, reply } of replies.sort((a, b) => b.index - a.index)) {
+    for (const [id, text] of reply) if (text) { merged.set(id, text); merged.modelById.set(id, reply.modelById?.get(id) || model); }
+  }
+  return merged;
+}
+async function runLongCorrection(items, keysArray, model, { context, accept, attempted, notifyCtx, pool }) {
   model = normalizeGeminiModelId(model || 'gemini-3.1-flash-lite');
   const live = keysArray.filter(k => !deadKeys.has(k));
   if (!items.length || !live.length) return;
@@ -1242,22 +1268,13 @@ async function runLongCorrection(items, keysArray, model, hedge, { context, acce
   const started = [false, false];
   let secondOpen = !secondLimit;
   async function request(batch) {
-    let activeModel = model, failures = 0;
     const ctx = context(batch);
-    for (let attempt = 0; attempt < GEMINI_CORRECTION_ATTEMPTS; attempt++) {
-      const before = failures;
-      const reply = await correctChunkStrict(batch, keysArray, activeModel, ctx, {
-        attempted, pool, attemptLimit: 1, onFail: () => { failures++; }
-      });
-      if (reply.status !== 'api_exhausted') return { ...reply, model: activeModel };
-      if (hedge && activeModel === model && failures === HEDGE_AFTER_FAILS) {
-        activeModel = fallbackModelOf(model);
-        console.log(`[Corrector long] sequential fallback ${shortModel(model)} -> ${shortModel(activeModel)} | ${batch.length} lines`);
-        notifyModel({ ...notifyCtx, kind: 'choke', model: shortModel(model), other: shortModel(activeModel), fails: HEDGE_AFTER_FAILS });
-      }
-      if (attempt + 1 < GEMINI_CORRECTION_ATTEMPTS && failures !== before) await delay(2000 + Math.random() * 2000);
-    }
-    return { status: 'api_exhausted' };
+    const exhausted = reply => reply.status === 'api_exhausted' || reply.status === 'no_keys';
+    const { winner, replies } = await rescueRace(model,
+      (activeModel, hook) => correctChunkStrict(batch, keysArray, activeModel, ctx, hook),
+      { usable: reply => reply.status === 'ok' && reply.map.size > 0, exhausted, attempted, pool, ntf: notifyCtx, lines: batch.length });
+    const row = winner || replies.find(r => !exhausted(r.reply) && r.reply.status !== 'cancelled');
+    return row ? { ...row.reply, model: row.model } : { status: 'api_exhausted' };
   }
 
   const primary = [];
@@ -1556,7 +1573,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     saveTrackMap('line', lineCacheKey, dirty.splice(0));
   };
   
-  const runBatchWithModel = async (itemsToRun, activeModel, hedge = false) => {
+  const runBatchWithModel = async (itemsToRun, activeModel) => {
     const chunks = [];
     const chunkSize = modelChunk(activeModel);
     for (let i = 0; i < itemsToRun.length; i += chunkSize) chunks.push(itemsToRun.slice(i, i + chunkSize));
@@ -1575,9 +1592,9 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
               notifyModel({ ...opts.notifyCtx, kind: 'choke', model: 'Mistral', fails: mistralFailures });
             }
           } };
-          const map = hedge && !isMistralModel(activeModel)
+          const map = !isMistralModel(activeModel)
             ? await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels, pool)
-            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistral ? mistralHook : { attempted: attemptedModels, pool });
+            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistralHook);
           for (const it of chunk) {
             const text = map.get(it.id);
             if (text && results[it.id] == null) {
@@ -1624,8 +1641,8 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     }
   };
   
-  const runCorrection = (items, activeModel, hedge = false) => long
-    ? runLongCorrection(items, keysArray, activeModel, hedge, {
+  const runCorrection = (items, activeModel) => long
+    ? runLongCorrection(items, keysArray, activeModel, {
       attempted: attemptedModels, notifyCtx: opts.notifyCtx, pool,
       context: batch => {
         const ctx = buildChunkContext(cues, batch);
@@ -1640,25 +1657,46 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         save: persistDirty
       }
     })
-    : runBatchWithModel(items, activeModel, hedge);
+    : runBatchWithModel(items, activeModel);
 
-  const lineRound = isMistralModel(modelName)
-    ? { active: modelName, hedge: true }
-    : geminiLineRound(modelName, opts.round);
+  const primaryModel = isMistralModel(modelName) ? modelName : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   if (toDo.length > 0) {
-    await runCorrection(toDo, lineRound.active, lineRound.hedge);
+    await runCorrection(toDo, primaryModel);
   }
   
   let unprocessed = toDo.filter(it => results[it.id] == null);
   if (!isMistralModel(modelName) && unprocessed.length > 0 && !keysArray.every(k => deadKeys.has(k))) {
-    const primaryClean = lineRound.active;
-    const fallbackModel = lineRound.backup;
-    console.log(`\u200F[إنقاذ تلقائي 🚑] بقى ${unprocessed.length} سطر باختناق (${shortModel(primaryClean)}) ⟵ أنتظر ${FALLBACK_WAIT_MS / 1000} ث وأحوّل إلى (${shortModel(fallbackModel)})`);
-    notifyModel({ ...opts.notifyCtx, kind: 'rescue', model: shortModel(primaryClean), other: shortModel(fallbackModel) });
+    const pieces = [];
+    for (let i = 0; i < unprocessed.length; i += RESCUE_SPLIT_CHUNK) pieces.push(unprocessed.slice(i, i + RESCUE_SPLIT_CHUNK));
+    const heavy = CORRECTOR_HEAVY.slice(0, pieces.length);
+    const heavyNames = heavy.map(shortModel).join(' و');
+    console.log(`\u200F[إنقاذ تلقائي 🚑] بقى ${unprocessed.length} سطر ما أنجزها (${shortModel(primaryModel)}) ولا المنقذين ⟵ أنتظر ${FALLBACK_WAIT_MS / 1000} ث وأقسمها ${RESCUE_SPLIT_CHUNK} على (${heavyNames})`);
+    notifyModel({ ...opts.notifyCtx, kind: 'rescue', model: shortModel(primaryModel), other: heavyNames });
     await delay(FALLBACK_WAIT_MS);
-    await runCorrection(unprocessed, fallbackModel);
+    let next = 0;
+    const rescueWorker = async () => {
+      while (next < pieces.length && aliveKeyCount(keysArray)) {
+        const index = next++, piece = pieces[index], model = CORRECTOR_HEAVY[index % CORRECTOR_HEAVY.length];
+        try {
+          const around = buildChunkContext(cues, piece);
+          const ctx = { before: prepareCorrectionContext(around.before), after: prepareCorrectionContext(around.after) };
+          const map = await correctItemsWithRecovery(piece, keysArray, model, ctx, { attempted: attemptedModels, pool, attemptLimit: RESCUER_ATTEMPTS });
+          for (const it of piece) {
+            const text = map.get(it.id);
+            if (text && results[it.id] == null) {
+              applyLine(it.id, text);
+              lastModel = model;
+            }
+          }
+          persistDirty();
+        } catch (e) {
+          console.log(`[مصحح] خطأ بمهمة (${shortModel(model)}): ${e && e.message}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CORRECTOR_LAUNCH_GROUP, pieces.length) }, rescueWorker));
     unprocessed = toDo.filter(it => results[it.id] == null);
-    if (unprocessed.length > 0 && attemptedModels.has(normalizeGeminiModelId(primaryClean)) && attemptedModels.has(fallbackModel)) notifyModel({ ...opts.notifyCtx, kind: 'both-failed', model: shortModel(primaryClean), other: shortModel(fallbackModel) });
+    if (unprocessed.length > 0 && attemptedModels.has(primaryModel) && heavy.some(m => m !== primaryModel && attemptedModels.has(m))) notifyModel({ ...opts.notifyCtx, kind: 'both-failed', model: shortModel(primaryModel), other: heavyNames });
   }
   
   const missing = unprocessed.length;
