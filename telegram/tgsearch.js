@@ -1564,7 +1564,7 @@ async function evaluateBestTracks(session, progress) {
       site = track.source,
       keys = session.coverageKeys || {};
     const key = site === 'subdl' ? keys.subdlKey : keys.subsourceKey;
-    const owner = coverageAccount(track.uploader),
+    const owner = coverageRequestAccount(track.uploader),
       release = coverageRelease(track.name);
     if (!key || !owner || release.length < 6 || Date.now() >= end) return;
     const page = await memo(seasonPages, site + ':' + season, () =>
@@ -1576,7 +1576,7 @@ async function evaluateBestTracks(session, progress) {
       }, end)
     );
     const matches = (page || []).filter(
-      (item) => coverageAccount(item.uploader) === owner && coverageRelease(item.fileName) === release
+      (item) => coverageRequestAccount(item.uploader) === owner && coverageRelease(item.fileName) === release
     );
     if (matches.length !== 1) return;
     const item = matches[0];
