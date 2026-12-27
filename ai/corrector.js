@@ -1038,7 +1038,7 @@ function createCorrectionKeyPool(keys) {
 
 async function correctChunkStrict(items, keysArray, modelName, ctx = null, hook = null) {
   const cleanModel = isMistralModel(modelName) ? MISTRAL_MODEL : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
-  const generationConfig = { temperature: 0.1, responseMimeType: "application/json", ...geminiMediumThinking(cleanModel) };
+  const generationConfig = { temperature: 0.1, responseMimeType: "application/json", ...geminiMediumThinking(cleanModel), ...(/^gemini-3\.5-flash-lite(?:-|$)/i.test(cleanModel) && { thinkingConfig: { thinkingLevel: 'MINIMAL' } }) };
   const ctxBlock = ctx && (ctx.before.length || ctx.after.length)
     ? `\nCONTEXT (READ-ONLY): Use these lines ONLY to understand if a sentence continues across entries.\ncontext_before: ${JSON.stringify(ctx.before)}\ncontext_after: ${JSON.stringify(ctx.after)}\n`
     : '';
