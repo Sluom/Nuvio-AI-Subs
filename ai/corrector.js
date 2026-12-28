@@ -1243,26 +1243,8 @@ function rescueRace(primaryModel, run, { usable, exhausted, attempted, pool, ntf
     launch(0);
   });
 }
-async function hedgedCorrectItems(items, keysArray, primaryModel, ctx, ntf = {}, attempted, pool) {
-  const complete = m => items.every(it => m.get(it.id));
-  const { winner, replies, rescued } = await rescueRace(primaryModel,
-    (model, hook) => correctItemsWithRecovery(items, keysArray, model, ctx, hook),
-    { usable: complete, exhausted: m => !complete(m), attempted, pool, ntf, lines: items.length });
-  if (winner) {
-    if (winner.index) {
-      console.log(`\u200F[طلب احتياطي ✅] (${shortModel(winner.model)}) أنجز الدفعة (${items.length} سطر) قبل (${shortModel(primaryModel)}).`);
-      notifyModel({ ...ntf, kind: 'fallback-won', model: shortModel(winner.model), other: shortModel(primaryModel) });
-    } else if (rescued) console.log(`\u200F[طلب احتياطي] (${shortModel(primaryModel)}) فاز أولاً ⟵ ألغيت الاحتياطي.`);
-    return winner.reply;
-  }
-  const merged = new Map();
-  merged.modelById = new Map();
-  for (const { model, reply } of replies.sort((a, b) => b.index - a.index)) {
-    for (const [id, text] of reply) if (text) { merged.set(id, text); merged.modelById.set(id, reply.modelById?.get(id) || model); }
-  }
-  return merged;
-}
-async function runLongCorrection(items, keysArray, model, { context, accept, attempted, notifyCtx, pool }) {
+// One queue for every Gemini track size; only the base chunk, the second-wave delay and the log tag differ.
+async function runQueuedCorrection(items, keysArray, model, { context, accept, attempted, notifyCtx, pool, chunk, waveDelay, tag }) {
   model = normalizeGeminiModelId(model || 'gemini-3.1-flash-lite');
   const live = keysArray.filter(k => !deadKeys.has(k));
   if (!items.length || !live.length) return;
@@ -1277,12 +1259,13 @@ async function runLongCorrection(items, keysArray, model, { context, accept, att
     const { winner, replies } = await rescueRace(model,
       (activeModel, hook) => correctChunkStrict(batch, keysArray, activeModel, ctx, hook),
       { usable: reply => reply.status === 'ok' && reply.map.size > 0, exhausted, attempted, pool, ntf: notifyCtx, lines: batch.length });
+    if (winner?.index) console.log(`\u200F[طلب احتياطي ✅] (${shortModel(winner.model)}) أنجز الدفعة (${batch.length} سطر) قبل (${shortModel(model)}).`);
     const row = winner || replies.find(r => !exhausted(r.reply) && r.reply.status !== 'cancelled');
     return row ? { ...row.reply, model: row.model } : { status: 'api_exhausted' };
   }
 
   const primary = [];
-  for (let i = 0; i < items.length; i += LONG_TRACK_CHUNK) primary.push(items.slice(i, i + LONG_TRACK_CHUNK));
+  for (let i = 0; i < items.length; i += chunk) primary.push(items.slice(i, i + chunk));
   let primaryLeft = primary.length;
   const waiting = new Map(), queued = [], retries = new Map();
   let idleTimer, waveTimer;
@@ -1307,7 +1290,7 @@ async function runLongCorrection(items, keysArray, model, { context, accept, att
         }
       }
       if (!waiting.size) return;
-      console.log(`[Corrector long] missing buffered: ${waiting.size} lines`);
+      console.log(`[${tag}] missing buffered: ${waiting.size} lines`);
       while (waiting.size >= LONG_TRACK_MISSING_CHUNK) enqueue('threshold', LONG_TRACK_MISSING_CHUNK);
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -1318,13 +1301,13 @@ async function runLongCorrection(items, keysArray, model, { context, accept, att
     async function run(batch) {
       const reply = await request(batch);
       if (reply.status === 'no_keys' || reply.status === 'api_exhausted') {
-        console.log(`[Corrector long] defer to rescue: ${reply.status} | ${batch.length} lines`);
+        console.log(`[${tag}] defer to rescue: ${reply.status} | ${batch.length} lines`);
         return;
       }
       if ((reply.status === 'bad_ids' || reply.status === 'bad_format' ||
           (reply.status === 'ok' && !reply.map.size)) && batch.length > 1) {
         const mid = Math.ceil(batch.length / 2);
-        console.log(`[Corrector long] split malformed reply | ${batch.length} lines`);
+        console.log(`[${tag}] split malformed reply | ${batch.length} lines`);
         await run(batch.slice(0, mid));
         await run(batch.slice(mid));
         return;
@@ -1351,10 +1334,10 @@ async function runLongCorrection(items, keysArray, model, { context, accept, att
           const isPrimary = !queued.length;
           const job = isPrimary ? { batch: primary.shift() } : queued.shift();
           const { batch } = job;
-          if (!isPrimary) console.log(`[Corrector long] missing launch: ${job.reason} | ${batch.length} lines`);
+          if (!isPrimary) console.log(`[${tag}] missing launch: ${job.reason} | ${batch.length} lines`);
           if (!started[wave]) {
             started[wave] = true;
-            console.log(`[Corrector long] wave ${wave + 1}/${secondLimit ? 2 : 1} | up to ${limits[wave]} workers | ${LONG_TRACK_CHUNK} lines per base batch`);
+            console.log(`[${tag}] wave ${wave + 1}/${secondLimit ? 2 : 1} | up to ${limits[wave]} workers | ${chunk} lines per base batch`);
           }
           running[wave]++;
           void run(batch).catch(e => {
@@ -1374,7 +1357,7 @@ async function runLongCorrection(items, keysArray, model, { context, accept, att
     if (secondLimit) waveTimer = setTimeout(() => {
       secondOpen = true;
       pump();
-    }, LONG_TRACK_LAUNCH_DELAY_MS);
+    }, waveDelay);
     pump();
   });
 }
@@ -1577,11 +1560,10 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     saveTrackMap('line', lineCacheKey, dirty.splice(0));
   };
   
-  const runBatchWithModel = async (itemsToRun, activeModel) => {
+  const runMistral = async (itemsToRun, activeModel) => {
     const chunks = [];
     const chunkSize = modelChunk(activeModel);
     for (let i = 0; i < itemsToRun.length; i += chunkSize) chunks.push(itemsToRun.slice(i, i + chunkSize));
-    const mistral = isMistralModel(activeModel);
     const currentWorkers = Math.min(modelKeyCount(keysArray, activeModel), modelWorkers(activeModel), chunks.length);
     async function batchWorker() {
       while (chunks.length > 0 && modelKeyCount(keysArray, activeModel)) {
@@ -1596,9 +1578,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
               notifyModel({ ...opts.notifyCtx, kind: 'choke', model: 'Mistral', fails: mistralFailures });
             }
           } };
-          const map = !isMistralModel(activeModel)
-            ? await hedgedCorrectItems(chunk, keysArray, activeModel, ctx, opts.notifyCtx, attemptedModels, pool)
-            : await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistralHook);
+          const map = await correctItemsWithRecovery(chunk, keysArray, activeModel, ctx, mistralHook);
           for (const it of chunk) {
             const text = map.get(it.id);
             if (text && results[it.id] == null) {
@@ -1612,42 +1592,15 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         }
       }
     }
-    if (!currentWorkers) return;
-    if (mistral) {
-      await Promise.all(Array.from({ length: currentWorkers }, () => batchWorker()));
-      return;
-    }
-    const firstCount = Math.min(CORRECTOR_LAUNCH_GROUP, currentWorkers);
-    const secondCount = currentWorkers - firstCount;
-    const startWave = (count, wave) => {
-      const workerSlots = Math.min(count, aliveKeyCount(keysArray), chunks.length);
-      if (!workerSlots) return Promise.resolve();
-      console.log(`[Corrector wave ${wave}/${secondCount ? 2 : 1}] (${shortModel(activeModel)}) ${workerSlots} workers | ${chunkSize} lines per batch`);
-      return Promise.all(Array.from({ length: workerSlots }, () => batchWorker()));
-    };
-    if (!secondCount) {
-      await startWave(firstCount, 1);
-    } else {
-      const firstWork = startWave(firstCount, 1);
-      let timer;
-      const scheduled = new Promise(resolve => { timer = setTimeout(resolve, CORRECTOR_LAUNCH_DELAY_MS); });
-      try {
-        await Promise.race([scheduled, firstWork.then(() => chunks.length ? scheduled : undefined)]);
-        const secondWork = startWave(secondCount, 2);
-        await Promise.all([firstWork, secondWork]);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-    if (chunks.length && aliveKeyCount(keysArray)) {
-      const remainingWorkers = Math.min(aliveKeyCount(keysArray), modelWorkers(activeModel), chunks.length);
-      await Promise.all(Array.from({ length: remainingWorkers }, () => batchWorker()));
-    }
+    await Promise.all(Array.from({ length: currentWorkers }, () => batchWorker()));
   };
   
-  const runCorrection = (items, activeModel) => long
-    ? runLongCorrection(items, keysArray, activeModel, {
+  const runCorrection = (items, activeModel) => isMistralModel(activeModel)
+    ? runMistral(items, activeModel)
+    : runQueuedCorrection(items, keysArray, activeModel, {
       attempted: attemptedModels, notifyCtx: opts.notifyCtx, pool,
+      chunk: CHUNK, waveDelay: long ? LONG_TRACK_LAUNCH_DELAY_MS : CORRECTOR_LAUNCH_DELAY_MS,
+      tag: long ? 'Corrector long' : 'Corrector',
       context: batch => {
         const ctx = buildChunkContext(cues, batch);
         return { before: prepareCorrectionContext(ctx.before), after: prepareCorrectionContext(ctx.after) };
@@ -1660,8 +1613,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
         },
         save: persistDirty
       }
-    })
-    : runBatchWithModel(items, activeModel);
+    });
 
   const primaryModel = isMistralModel(modelName) ? modelName : normalizeGeminiModelId(modelName || 'gemini-3.1-flash-lite');
   if (toDo.length > 0) {
@@ -1941,7 +1893,7 @@ function voiceSourceUrl(source, item) {
   if (!/^[a-z0-9_.-]{1,64}$/i.test(id)) return null;
   let parsed;
   try { parsed = subtitleUrl(item.url); } catch { return null; }
-  const host = parsed.hostname, under = domain => host === domain
+  const host = parsed.hostname, under = domain => host === domain || host.endsWith('.' + domain);
   const itemSite = voiceSourceSite(item.site);
   const legacyTop = host === 'subdl.strem.top' && ['subdl', TSUBDL].includes(site) &&
     ['subdl', TSUBDL].includes(itemSite);
