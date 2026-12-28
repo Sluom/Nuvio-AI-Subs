@@ -1504,7 +1504,7 @@ async function correctAllCues(cues, keysArray, modelName, cacheKey, opts = {}) {
     ...(isMistralModel(namesModel) ? {
       mistralText: (prompt, opts) => mistralAuthorized(keysArray) ? mistralClient.request(prompt, opts) : Promise.resolve({ status: 'no_keys' }),
       mistralNamesChunk: MISTRAL_NAMES_CHUNK, mistralClassifyBatch: MISTRAL_CLASSIFY_BATCH, mistralClassifyWorkers: MISTRAL_CLASSIFY_WORKERS
-    } : { nameRescueModels: geminiRescueOrder(namesModel).slice(0, 3) })
+    } : { nameRescueModels: [...new Set([geminiRescueOrder(namesModel)[0], ...CORRECTOR_RESCUERS])] })
   };
   const namesWorkers = isMistralModel(namesModel) ? MISTRAL_NAMES_WORKERS : 3;
   const startBook = texts => {
