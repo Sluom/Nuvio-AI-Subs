@@ -9,97 +9,143 @@ function geminiRescueOrder(model) {
   const primary = normalizeRescueModel(model) || LITE_31;
   return [...new Set([primary, HELIUM, LITE_35, LITE_31, FLASH_RESCUE])].slice(0, 4);
 }
-function geminiLineRound(model, round) {
-  const order = geminiRescueOrder(model);
-  return round === 2
-    ? { active: order[2], backup: order[3], hedge: false }
-    : { active: order[0], backup: order[1], hedge: true };
-}
-
 function initScheduler() {
 'use strict';
-
-const { raceTranslation } = module.exports.race;
 
 const CHUNK = 300;
 const MAX_WORKERS = 16;
 const GROUP = 8;
 const LAUNCH_DELAY_MS = 3000;
 const LONG_THRESHOLD = 1600;
-const LONG_CHUNK = 400;
+const LONG_CHUNK = 300;
 const LONG_LAUNCH_DELAY_MS = 5000;
 const MISSING_CHUNK = 100;
 const MISSING_WAIT_MS = 5000;
+// Same rescue rules as the Arabic corrector (ai/corrector.js).
 const HEDGE_AFTER_FAILURES = 2;
 const REQUEST_ATTEMPTS = 4;
+const RESCUER_ATTEMPTS = 2;
+const CHOKE_RETRY_MS = 3000;
+const LITE_SILENT_MS = 50000;
+const SILENT_MS = 60000;
 const RESCUE_WAIT_MS = 10000;
+const RESCUE_SPLIT_CHUNK = 150;
+const RESCUERS = [LITE_35, LITE_31];
+const HEAVY = [HELIUM, FLASH_RESCUE];
+
+const silentLimitOf = model => /flash-lite/i.test(model) ? LITE_SILENT_MS : SILENT_MS;
+const retryDelay = status => status === 429 ? 0 : CHOKE_RETRY_MS;
+const shortName = model => {
+  const lite = model.match(/^gemini-(\d+(?:\.\d+)?)-flash-lite/i);
+  if (lite) return lite[1] + ' لايت';
+  const flash = model.match(/^gemini-(\d+(?:\.\d+)?)-flash/i);
+  return flash ? flash[1] + ' فلاش' : model;
+};
+const exhausted = reply => reply.status === 'api_exhausted' || reply.status === 'no_keys';
+
+// The primary runs first; each next rescuer joins beside it and the first usable reply wins.
+function rescueRace(primary, run, { event, lines }) {
+  const chain = [primary, ...RESCUERS.filter(m => m !== primary)];
+  return new Promise(resolve => {
+    const stop = new AbortController();
+    const replies = [];
+    let settled = false, launched = 0, open = 0;
+    const settle = winner => {
+      if (settled) return;
+      settled = true;
+      stop.abort();
+      resolve({ winner, replies });
+    };
+    const launch = (index, why) => {
+      if (settled || index !== launched || index >= chain.length) return;
+      const model = chain[index];
+      launched++;
+      open++;
+      if (index) {
+        const slow = chain[index - 1];
+        const reason = why === 'silent' ? `ما رد خلال ${silentLimitOf(slow) / 1000} ث` : why === 'choke' ? `اختنق ${HEDGE_AFTER_FAILURES} مرات` : why === 'unreadable' ? 'رجّع رد ما ينقرا' : 'ما أنجز الدفعة';
+        console.log(`\u200F[AI طلب احتياطي 🏇] (${shortName(slow)}) ${reason} ⟵ شغّلت (${shortName(model)}) بالتوازي لهالدفعة (${lines} سطر).`);
+        if (index === 1) event({ kind: 'choke', model: primary, other: model, fails: HEDGE_AFTER_FAILURES });
+      }
+      let chokes = 0;
+      const hooks = {
+        signal: stop.signal,
+        attemptLimit: index ? RESCUER_ATTEMPTS : REQUEST_ATTEMPTS,
+        silentMs: silentLimitOf(model),
+        retryDelay,
+        onTransportFailure: status => { if (status !== 429 && ++chokes === HEDGE_AFTER_FAILURES) launch(index + 1, 'choke'); },
+        onSilent: () => launch(index + 1, 'silent')
+      };
+      run(model, hooks).catch(() => null).then(reply => {
+        open--;
+        if (settled) return;
+        const row = { index, model, reply };
+        if (reply) replies.push(row);
+        if (reply && reply.status === 'ok' && reply.map.size > 0) return settle(row);
+        const unreadable = !!reply && !exhausted(reply);
+        if (unreadable) console.log(`\u200F[AI رد ما ينقرا ⚠] (${shortName(model)}) دفعة (${lines} سطر).`);
+        // A rescuer that answers with nothing usable must not leave the chunk waiting on a slow primary.
+        if (!unreadable) launch(index + 1, 'failed');
+        else if (index) launch(index + 1, 'unreadable');
+        if (!open) settle(null);
+      });
+    };
+    launch(0);
+  });
+}
 
 async function scheduleTranslation(items, keys, model, deps) {
   if (!items.length) return;
   const long = items.length > LONG_THRESHOLD;
   const size = long ? LONG_CHUNK : CHUNK;
-  const { active, backup, hedge } = geminiLineRound(model, deps.round);
-  const { accepted, event, delay, takeKey } = deps;
+  const tag = long ? 'AI long' : 'AI';
+  const active = normalizeRescueModel(model) || LITE_31;
+  const { accepted, accept, context, request, recover, deadKeys, takeKey, delay, event, maxMissingRetries } = deps;
   if (long) console.log(`[AI long] enabled | pending=${items.length} | base chunk=${size}`);
-  await phase(items, active, hedge ? backup : null);
-  const missing = items.filter(it => !accepted(it.id));
-  if (!backup || !missing.length || keys.every(k => deps.deadKeys.has(k))) return;
-  console.log(`[AI rescue] ${backup} | ${missing.length} lines | ${RESCUE_WAIT_MS / 1000}s`);
-  event({ kind: 'rescue', model: active, other: backup });
-  await delay(RESCUE_WAIT_MS);
-  await phase(missing, backup, null);
+  await phase();
 
-  async function phase(work, active, alternateModel) {
-    const { deadKeys, context, accept, request, recover, maxMissingRetries } = deps;
+  const unprocessed = items.filter(it => !accepted(it.id));
+  if (!unprocessed.length || keys.every(k => deadKeys.has(k))) return;
+  const pieces = [];
+  for (let i = 0; i < unprocessed.length; i += RESCUE_SPLIT_CHUNK) pieces.push(unprocessed.slice(i, i + RESCUE_SPLIT_CHUNK));
+  const heavyNames = HEAVY.slice(0, pieces.length).map(shortName).join(' و');
+  console.log(`[AI rescue] ${heavyNames} | ${unprocessed.length} lines | ${RESCUE_WAIT_MS / 1000}s`);
+  event({ kind: 'rescue', model: active, other: heavyNames });
+  await delay(RESCUE_WAIT_MS);
+  let next = 0;
+  const rescueWorker = async () => {
+    while (next < pieces.length && keys.some(k => !deadKeys.has(k))) {
+      const index = next++, piece = pieces[index], heavy = HEAVY[index % HEAVY.length];
+      try {
+        await recover(piece, heavy, context(piece), {
+          takeKey, attemptLimit: RESCUER_ATTEMPTS, retryDelay, splitMin: 1,
+          onProgress: delta => accept(delta, heavy)
+        });
+      } catch (e) {
+        console.log(`[AI scheduler] batch failed | ${heavy} | ${e?.name || 'Error'}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(GROUP, pieces.length) }, rescueWorker));
+
+  async function phase() {
     const primary = [];
-    for (let i = 0; i < work.length; i += size) primary.push(work.slice(i, i + size));
+    for (let i = 0; i < items.length; i += size) primary.push(items.slice(i, i + size));
     const live = [...new Set(keys)].filter(k => !deadKeys.has(k));
     if (!live.length) return;
-    const workers = Math.min(MAX_WORKERS, live.length, long ? MAX_WORKERS : primary.length);
-    const first = Math.min(GROUP, workers);
-    const second = workers - first;
+    const first = Math.min(GROUP, live.length);
+    const second = Math.min(MAX_WORKERS - first, live.length - first);
     const limits = [first, second], running = [0, 0], started = [false, false];
     let secondOpen = !second;
 
-    const choke = (batch, other) => {
-      console.log(`[AI ${long ? 'long] sequential fallback' : 'hedge]'} ${active} -> ${other} | ${batch.length} lines`);
-      event({ kind: 'choke', model: active, other, fails: HEDGE_AFTER_FAILURES });
-    };
-    const won = (batch, other) => {
-      console.log(`[AI fallback-won] ${other} | ${batch.length} lines`);
-      event({ kind: 'fallback-won', model: other, other: active });
-    };
-    async function runShort(batch) {
+    async function send(batch) {
       const ctx = context(batch);
-      const run = (part, model, hooks) => recover(part, model, ctx, {
-        ...hooks, onTransportFailure: hooks.onFailure, onFailure: undefined,
-        takeKey, splitMin: 1
-      });
-      if (alternateModel) {
-        const map = await raceTranslation(batch, active, run, (a, b) => choke(batch, b), accept, true, alternateModel);
-        if (map.size === batch.length && map.lastModel === alternateModel) won(batch, alternateModel);
-      } else {
-        await run(batch, active, { onProgress: delta => accept(delta, active) });
-      }
-    }
-    async function sendLong(batch) {
-      let current = active, failures = 0;
-      const ctx = context(batch);
-      for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
-        const before = failures;
-        const reply = await request(batch, current, ctx, {
-          attemptLimit: 1,
-          takeKey,
-          onTransportFailure: () => { failures++; }
-        });
-        if (reply.status !== 'api_exhausted') return { ...reply, model: current };
-        if (alternateModel && current === active && failures === HEDGE_AFTER_FAILURES) {
-          current = alternateModel;
-          choke(batch, current);
-        }
-        if (attempt + 1 < REQUEST_ATTEMPTS && failures !== before) await delay(2000 + Math.random() * 2000);
-      }
-      return { status: 'api_exhausted' };
+      const { winner, replies } = await rescueRace(active,
+        (current, hooks) => request(batch, current, ctx, { ...hooks, takeKey }),
+        { event, lines: batch.length });
+      if (winner?.index) console.log(`\u200F[AI طلب احتياطي ✅] (${shortName(winner.model)}) أنجز الدفعة (${batch.length} سطر) قبل (${shortName(active)}).`);
+      const row = winner || replies.find(r => !exhausted(r.reply) && r.reply.status !== 'aborted');
+      return row ? { ...row.reply, model: row.model } : { status: 'api_exhausted' };
     }
 
     const waiting = new Map(), queued = [], retries = new Map();
@@ -125,7 +171,7 @@ async function scheduleTranslation(items, keys, model, deps) {
           }
         }
         if (!waiting.size) return;
-        console.log(`[AI long] missing buffered: ${waiting.size} lines`);
+        console.log(`[${tag}] missing buffered: ${waiting.size} lines`);
         while (waiting.size >= MISSING_CHUNK) enqueue('threshold');
         clearTimeout(idleTimer);
         idleTimer = undefined;
@@ -133,24 +179,26 @@ async function scheduleTranslation(items, keys, model, deps) {
         else if (waiting.size) idleTimer = setTimeout(() => { flush('idle-timeout'); pump(); }, MISSING_WAIT_MS);
         pump();
       }
-      async function runLong(batch) {
-        const reply = await sendLong(batch);
+      async function run(batch) {
+        const reply = await send(batch);
         if (reply.status === 'no_keys' || reply.status === 'api_exhausted') {
-          console.log(`[AI long] defer to rescue: ${reply.status} | ${batch.length} lines`);
+          console.log(`[${tag}] defer to rescue: ${reply.status} | ${batch.length} lines`);
           return;
         }
         if ((reply.status === 'bad_ids' || reply.status === 'bad_format') && batch.length > 1) {
           const mid = Math.ceil(batch.length / 2);
-          console.log(`[AI long] split malformed reply | ${batch.length} lines`);
-          await runLong(batch.slice(0, mid));
-          await runLong(batch.slice(mid));
+          console.log(`[${tag}] split malformed reply | ${batch.length} lines`);
+          await run(batch.slice(0, mid));
+          await run(batch.slice(mid));
           return;
         }
-        const delta = reply.map || new Map();
-        accept(delta, reply.model);
+        accept(reply.map || new Map(), reply.model);
         if (reply.status === 'aborted') return;
         const missing = batch.filter(it => !accepted(it.id));
-        if (!missing.length && reply.model !== active) won(batch, reply.model);
+        if (!missing.length && reply.model !== active) {
+          console.log(`[AI fallback-won] ${reply.model} | ${batch.length} lines`);
+          event({ kind: 'fallback-won', model: reply.model, other: active });
+        }
         if (missing.length) defer(missing);
       }
       function pump() {
@@ -163,13 +211,13 @@ async function scheduleTranslation(items, keys, model, deps) {
           while (running[wave] < limits[wave] && (queued.length || primary.length)) {
             const isPrimary = !queued.length;
             const job = isPrimary ? { batch: primary.shift() } : queued.shift();
-            if (!isPrimary) console.log(`[AI long] missing launch: ${job.reason} | ${job.batch.length} lines`);
+            if (!isPrimary) console.log(`[${tag}] missing launch: ${job.reason} | ${job.batch.length} lines`);
             if (!started[wave]) {
               started[wave] = true;
-              console.log(`[AI${long ? ' long' : ''} wave ${wave + 1}/${second ? 2 : 1}] ${active} | up to ${Math.min(limits[wave], 1 + primary.length + queued.length)} workers | ${size} lines per base batch`);
+              console.log(`[AI${long ? ' long' : ''} wave ${wave + 1}/${second ? 2 : 1}] ${active} | up to ${limits[wave]} workers | ${size} lines per base batch`);
             }
             running[wave]++;
-            void (long ? runLong : runShort)(job.batch).catch(e => {
+            void run(job.batch).catch(e => {
               console.log(`[AI scheduler] batch failed | ${active} | ${e?.name || 'Error'}`);
             }).finally(() => {
               running[wave]--;
@@ -483,7 +531,7 @@ return { AI_MODELS, supported, bothModelsFailed, selectAiModel, alternate, raceT
 
 let quality, race, scheduler;
 module.exports = {
-  geminiRescueOrder, geminiLineRound,
+  geminiRescueOrder,
   get quality() { return quality ??= initQuality(); },
   get race() { return race ??= initRace(); },
   get scheduler() { return scheduler ??= initScheduler(); }

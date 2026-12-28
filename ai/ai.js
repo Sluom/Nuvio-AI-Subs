@@ -612,12 +612,14 @@ ${JSON.stringify(items)}`;
     if (!activeKey) return { status: 'no_keys', map: new Map() };
     const cleanKey = String(activeKey).trim();
     const url = `${DEFAULT_GEMINI_API_URL}/models/${cleanModel}:generateContent`;
+    let silentTimer, failStatus;
     try {
       const sent = hooks.accepted ? items.filter(it => !hooks.accepted(it.id)) : items;
       if (!sent.length) return { status: 'aborted', map: new Map() };
       const actualContext = hooks.context ? hooks.context(sent) : ctx;
       const prompt = buildPrompt(sent, actualContext);
       hooks.onAttempt?.(cleanModel);
+      if (hooks.onSilent) silentTimer = setTimeout(hooks.onSilent, hooks.silentMs);
       const r = await axios.post(url, {
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig,
@@ -663,16 +665,18 @@ ${JSON.stringify(items)}`;
       const cd = cooldownForStatus(status);
       keyCooldowns.set(activeKey, Math.max(keyCooldowns.get(activeKey) || 0, Date.now() + cd));
       if (late) return { status: 'aborted', map: new Map() };
-      hooks.onTransportFailure?.();
+      failStatus = status;
+      hooks.onTransportFailure?.(status);
       hooks.onFailure?.();
       console.log(`[تبريد طارئ] ${cleanModel} -> ${Math.ceil(cd / 1000)}s (status:${status})`);
       noteApiError(status, cleanModel);
     } finally {
+      clearTimeout(silentTimer);
       lease?.release();
     }
     if (attempt + 1 < attempts) {
-      const backoffDelay = 2000 + (Math.random() * 2000);
-      await delayUnlessAborted(backoffDelay, hooks.signal);
+      const backoffDelay = hooks.retryDelay ? hooks.retryDelay(failStatus) : 2000 + (Math.random() * 2000);
+      if (backoffDelay) await delayUnlessAborted(backoffDelay, hooks.signal);
     }
   }
   return { status: 'api_exhausted', map: new Map() };
@@ -1203,7 +1207,7 @@ async function translateAllCues(cues, keysArray, modelName, concurrency, cacheKe
     const guarded = { ...validator, accepted };
     const withTracking = hooks => ({ ...hooks, ...guarded, context, onAttempt: name => attemptedModels.add(name) });
     await scheduleTranslation(toDo, keysArray, primary, {
-      deadKeys, takeKey, delay, round: guardOptions?.round, maxMissingRetries: MAX_MISSING_RETRIES,
+      deadKeys, takeKey, delay, maxMissingRetries: MAX_MISSING_RETRIES,
       accepted, accept, context, event: modelEvent,
       recover: (batch, model, ctx, hooks) =>
         translateItemsWithRecovery(batch, keysArray, model, enhancedCastPrompt, ctx, srcLang, withTracking(hooks)),
