@@ -682,9 +682,13 @@ function pickBatchTrack(tracks, ext, want, pin, ai = false) {
     (x.source === 'subdl-extended') === extendedTrack).sort((a, b) => a.track - b.track);
   if (!same.length) return null;
   if (pin) {
-    const match = same.find(x => x.pinned && (ai ? aiPins : srcpins).matches(pin,
-      { url: x.url, _site: x.source, name: x.name, lang: x.sourceLang }));
-    if (match) return { t: match, exact: true, pinned: true };
+    // An array holds this episode's own pins (series with season pins), the preferred one first.
+    for (const each of Array.isArray(pin) ? pin : [pin]) {
+      const match = same.find(x => x.pinned && (ai ? aiPins : srcpins).matches(Array.isArray(pin) ? { ...each, strictPack: true } : each,
+        { url: x.url, _site: x.source, name: x.name, lang: x.sourceLang })) ||
+        (Array.isArray(pin) && same.find(x => x.pinned && x.track === each.track));
+      if (match) return { t: match, exact: true, pinned: true };
+    }
   }
   if (ai) {
     const pinned = same.find(x => x.pinned);
@@ -1313,6 +1317,22 @@ function onBatchResult(r) {
 }
 if (notify && notify.onResult) notify.onResult(onBatchResult);
 
+// With season pins in the series, a batch that started from a pinned track follows the pins
+// that apply to each episode's own season; otherwise it keeps following the track it started on.
+async function batchPinFor(b, id) {
+  // SubDL Extended has its own pins.
+  if (!b.pin || b.pin.site === 'subdl-extended') return b.pin;
+  const store = b.ai ? aiPins : srcpins;
+  try {
+    if (!await store.hasSeasonPins(id)) return b.pin;
+    // Batch lists place the first pin of each kind on track 1, so describe them the same way.
+    const pins = store.firstSlots(await store.forSeries(id)).filter(p => p.kind === b.ext);
+    // The pin the batch started on stays first wherever it still applies.
+    const own = pins.find(p => p.site === b.pin.site && (b.pin.pack && p.pack ? p.pack === b.pin.pack : p.name === b.pin.name));
+    return own ? [own, ...pins.filter(p => p !== own)] : pins;
+  } catch { return b.pin; }
+}
+
 async function fetchCompletion(b, id) {
   for (let a = 0; a <= BATCH_LIST_RETRIES && !b.stopped && !b.lost; a++) {
     if (a) await sleepFor(b, BATCH_LIST_RETRY_MS);
@@ -1517,11 +1537,12 @@ async function runBatch(b) {
         const epNo = nx.id.split(':').slice(1).join(':');
         let pick = null;
         let listOk = false;
+        const episodePin = await batchPinFor(b, nx.id);
         for (let a = 0; a <= BATCH_LIST_RETRIES && !b.stopped && !b.lost; a++) {
           if (a > 0) { await sleepFor(b, BATCH_LIST_RETRY_MS); if (b.stopped || b.lost) break; }
           const tracks = await fetchTracks('series', nx.id, b.rawOverride, true).catch(() => null);
           if (tracks) listOk = true;
-          pick = pickBatchTrack(tracks, b.ext, b.track, b.pin, b.ai);
+          pick = pickBatchTrack(tracks, b.ext, b.track, episodePin, b.ai);
           if (pick) break;
         }
         if (b.stopped || b.lost) break;
@@ -1756,7 +1777,7 @@ const isBatchActive = () => !!activeBatch;
 return {
   GAP_CHOICES_MIN, gapMinOf, batchLineText, BATCH_PICK_TEXT, takeCount, askCount,
   onCountCallback, getMeta, seriesPlan, nextInSeries, allBatchPlan, leftInSeason,
-  nextOf, pickBatchTrack, recoverBatches, onBatchResume,
+  nextOf, pickBatchTrack, batchPinFor, recoverBatches, onBatchResume,
   onBatchResult, onBatchDownload, onBatchRetryCallback, startBatch, stopBatch,
   startBatchRecovery, stopBatchRecovery, isBatchActive
 };

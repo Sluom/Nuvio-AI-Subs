@@ -21,6 +21,7 @@ function harness(t) {
   t.mock.method(db, 'saveDoc', async (ns, key, value) => { docs.set(ns + ':' + key, value); return true; });
   t.mock.method(settings, 'get', key => key === 'show_ai_always');
   t.mock.method(aiSourcePins, 'forSeries', async () => pins);
+  t.mock.method(aiSourcePins, 'allFor', async () => pins);
   t.mock.method(aiSourcePins, 'statusFor', () => ({ state: 'none' }));
   t.mock.method(aiSourcePins, 'add', async (_id, pin) => {
     pins.push(pin);
@@ -160,7 +161,10 @@ test('Telegram download, retry, pin/unpin and clear display 1–4 while retainin
   await bot._t.onAiAction(cq(dl.callback_data));
   assert.match(downloadsSent[0][1], /AI4\.ass$/);
   await bot._t.onAiAction(cq(pin.callback_data));
-  const unpin = h.sent.find(x => x.method === 'editMessageReplyMarkup').reply_markup.inline_keyboard[1][0];
+  assert.deepEqual(h.pinActions, []);
+  const choices = h.sent.find(x => x.method === 'editMessageReplyMarkup').reply_markup.inline_keyboard;
+  await bot._t.onAiAction(cq(choices[1][1].callback_data));
+  const unpin = h.sent.filter(x => x.method === 'editMessageReplyMarkup').at(-1).reply_markup.inline_keyboard[1][0];
   assert.match(unpin.text, /ASS 4/);
   await bot._t.onAiAction(cq(unpin.callback_data));
   assert.deepEqual(h.pinActions, [['add',4], ['remove',4]]);

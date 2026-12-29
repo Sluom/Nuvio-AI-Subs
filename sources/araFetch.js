@@ -1284,6 +1284,8 @@ async function fetchAllSourcesOnce({ imdbId, season, episode, type, subdlKey, su
     };
 }
 
+const pinIdOf = (imdbId, season, episode) => season != null && episode != null ? imdbId + ':' + season + ':' + episode : imdbId;
+
 function resultKeyOf({ imdbId, season, episode, subdlKey, subsourceKey, priorityPins = false }) {
     const rawKeysStr = [subdlKey || '', subsourceKey || ''].join('|');
     const keyHash = crypto.createHash('md5').update(rawKeysStr).digest('hex').slice(0, 8);
@@ -1313,7 +1315,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
 
     let seriesPins = [];
     if (!preview && (type === 'series' || (season != null && episode != null))) {
-        try { seriesPins = await srcpins.forSeries(imdbId); } catch (_) {}
+        try { seriesPins = await srcpins.forSeries(pinIdOf(imdbId, season, episode)); } catch (_) {}
     }
     if (priorityPins) seriesPins = srcpins.firstSlots(seriesPins);
     retryPins?.push(...seriesPins);
@@ -1445,7 +1447,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
                 ? await verify(await waitForRow(pinResolution.resolve(pin, rowsFor(pin), true))) : null);
         }));
         if (hits.some(Boolean)) {
-            const live = await srcpins.forSeries(imdbId);
+            const live = await srcpins.forSeries(pinIdOf(imdbId, season, episode));
             const active = new Set((priorityPins ? srcpins.firstSlots(live) : live).map(srcpins.tokenOf));
             const accepted = hits.filter(hit => hit && active.has(srcpins.tokenOf(hit.pin)));
             for (const { pin, item } of accepted) pinResolution.confirm(pin, item);
@@ -1486,7 +1488,7 @@ async function getArabicSubsForCorrectionOnce({ imdbId, season, episode, type, s
                     priorityPins,
                     quietPins: true, pinEpisode: epInfo
                 });
-                const active = seriesPins.length ? await srcpins.forSeries(imdbId) : [];
+                const active = seriesPins.length ? await srcpins.forSeries(pinIdOf(imdbId, season, episode)) : [];
                 const configured = priorityPins ? srcpins.firstSlots(active) : active;
                 const receipts = [...(value.pinnedAss || []), ...value.correctorSrt].filter(item => item?._packPin);
                 if (receipts.length && configured.length) {
@@ -1525,7 +1527,7 @@ async function recoverPinnedPacks(args, previous) {
     const eligible = previous.pinMissing.filter(pinPack.opposite);
     if (!eligible.length || !args.subdlKey || args.season == null || args.episode == null) return previous;
     await pinRetrySleep(pinPack.WAIT_MS);
-    const current = await srcpins.forSeries(args.imdbId);
+    const current = await srcpins.forSeries(pinIdOf(args.imdbId, args.season, args.episode));
     const configured = args.priorityPins ? srcpins.firstSlots(current) : current;
     const tokens = new Set(configured.map(srcpins.tokenOf));
     const epInfo = { season: args.season, episode: args.episode };
@@ -1547,7 +1549,7 @@ async function recoverPinnedPacks(args, previous) {
         }
     });
     if (!hits.some(hit => hit.item._packPin?.startsWith('season:'))) return placePinReceipts(previous, configured, hits, epInfo);
-    const live = await srcpins.forSeries(args.imdbId);
+    const live = await srcpins.forSeries(pinIdOf(args.imdbId, args.season, args.episode));
     const active = new Set((args.priorityPins ? srcpins.firstSlots(live) : live).map(srcpins.tokenOf));
     return placePinReceipts(previous, configured, hits.filter(hit => active.has(srcpins.tokenOf(hit.pin))), epInfo);
 }

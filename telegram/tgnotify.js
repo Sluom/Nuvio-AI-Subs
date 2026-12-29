@@ -412,7 +412,8 @@ const notify = (() => {
     const title = await titleOf(id, 'series').catch(() => null);
     enqueue([rtl('⚠️ مصدر AI المثبّت ما ظهر بعد إعادة البحث'),
       rtl('🎬 ' + latin((title ? title + ' · ' : '') + id)),
-      rtl('📌 ' + latin(pin.kind.toUpperCase() + ' ' + pin.track + ' · ' + sourceLabel(pin.site) + ' · ' + (pin.name || pin.pack)))].join('\n'), null, null, true);
+      rtl('📌 ' + latin(pin.kind.toUpperCase() + ' ' + pin.track + ' · ' + sourceLabel(pin.site) + ' · ' + (pin.name || pin.pack))),
+      rtl('🗓 ' + (pin.season === undefined ? 'كل المواسم' : 'الموسم ' + pin.season))].join('\n'), null, null, true);
   }
   async function aiNoticeMarkup(ev, enabled = ENABLED) {
     if (!enabled || !ev.aiJob) return null;
@@ -439,7 +440,8 @@ const notify = (() => {
     if (ev.kind !== 'done') return { inline_keyboard: [[btn('r', (ev.kind === 'partial' ? '🔁 أكمل الناقص فقط' : '🔁 أعد المحاولة') + assLabel)]] };
     const rows = [[btn('d', '📥 تحميل ' + d.ext.toUpperCase() + ' تراك ' + shown)]];
     if (canPin && d.site && d.name) {
-      rows.push([active ? btn('u', '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + active.track : '') + ' ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر' + assLabel)]);
+      const scope = active?.season === undefined ? '' : ' · موسم ' + active.season;
+      rows.push([active ? btn('u', '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + active.track : '') + scope + ' ✓ (اضغط للإلغاء)') : btn('p', '📌 ثبّت هذا المصدر' + assLabel)]);
     }
     return { inline_keyboard: rows };
   }
@@ -940,11 +942,12 @@ const pins = (() => {
   const slotOf = k => (k === 'ass' ? 'a' : 's');
   const deleteData = (imdb, pin, from) =>
     ['pd', imdb, slotOf(pin.kind), pin.track, from, srcpins.tokenOf(pin)].join(':');
+  const scopeLabel = season => (season === undefined ? 'كل المواسم' : 'الموسم ' + season);
 
   function noticeButton(slot, track, targetId, pin, retry) {
     const tail = [slot, track, targetId];
     return pin
-      ? { text: '📌 مثبّت ✓ (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: 'success',
+      ? { text: '📌 مثبّت ✓' + (pin.season === undefined ? '' : ' موسم ' + pin.season) + ' (اضغط للإلغاء)' + (retry ? ' 🔄' : ''), style: 'success',
           callback_data: ['pu', ...tail, pin.track, srcpins.tokenOf(pin)].join(':') }
       : { text: '📌 ثبّت هذا المصدر', style: 'danger', callback_data: ['pn', ...tail].join(':') };
   }
@@ -960,30 +963,48 @@ const pins = (() => {
     out.push(rtl('🔢 ' + latin(kindName(pin.kind)) + ' تراك ' + pin.track));
     out.push(rtl('📦 ' + latin(sourceLabel(pin.site) + (pin.pack ? ' ' + pin.pack : ''))));
     if (pin.name) out.push(rtl('📝 ' + latin(pin.name)));
+    out.push(rtl('🗓 ' + scopeLabel(pin.season)));
     return out;
   }
 
-  function listView(rows) {
+  function listView(rows, page = 0) {
     const flat = [];
     for (const r of rows || []) for (const p of r.pins) flat.push({ imdb: r.imdb, pin: p, engine: r.engine });
     if (!flat.length) {
       return { text: [rtl('📌 ما عندك تثبيتات حالياً.'), rtl('اضغط 📌 ثبّت هذا المصدر تحت إشعار «اكتمل» لتثبيت مصدر لمسلسل.')].join('\n'), markup: null };
     }
-    const shown = flat.slice(0, MAX_SHOWN);
-    const lines = [rtl('📌 التثبيتات الحالية (' + flat.length + ')')];
+    const clip = (value, max) => { const text = String(value || ''); return text.length > max ? text.slice(0, max - 1) + '…' : text; };
+    // Pages hold at most MAX_SHOWN pins and stay under Telegram's message limit.
+    const starts = [0];
+    let size = 0;
+    flat.forEach((x, i) => {
+      const length = 90 + clip(x.pin.title || x.imdb, 60).length + x.imdb.length + clip(x.pin.name, 100).length + String(x.pin.pack || '').length;
+      if (i && (i - starts.at(-1) >= MAX_SHOWN || size + length > 3600)) { starts.push(i); size = 0; }
+      size += length;
+    });
+    const pages = starts.length;
+    const at = Math.min(Math.max(0, page), pages - 1);
+    const first = starts[at];
+    const shown = flat.slice(first, starts[at + 1]);
+    const lines = [rtl('📌 التثبيتات الحالية (' + flat.length + ')' + (pages > 1 ? ' · صفحة ' + (at + 1) + ' من ' + pages : ''))];
     const buttons = [];
     shown.forEach((x, i) => {
-      const n = KEYCAPS[i] || String(i + 1);
+      const num = first + i + 1;
+      const n = KEYCAPS[num - 1] || String(num);
       lines.push('');
-      lines.push(rtl(n + ' 🎬 ' + latin((x.pin.title || x.imdb) + ' (' + x.imdb + ')')));
+      lines.push(rtl(n + ' 🎬 ' + latin(clip(x.pin.title || x.imdb, 60) + ' (' + x.imdb + ')')));
       lines.push(rtl('   ' + latin((x.engine === 'ai' ? 'AI ' : '') + kindName(x.pin.kind)) + ' تراك ' + x.pin.track + ' ← ' + latin(sourceLabel(x.pin.site) + (x.pin.pack ? ' ' + x.pin.pack : ''))));
-      if (x.pin.name) lines.push(rtl('   📝 ' + latin(x.pin.name)));
+      lines.push(rtl('   🗓 ' + scopeLabel(x.pin.season)));
+      if (x.pin.name) lines.push(rtl('   📝 ' + latin(clip(x.pin.name, 100))));
       const short = String(x.pin.title || x.imdb).slice(0, 14);
-      buttons.push({ text: '🗑 ألغِ ' + (i + 1) + ' (' + short + ')', style: trackStyle(x.pin.kind), callback_data: x.engine === 'ai' ? ['pa', x.imdb, slotOf(x.pin.kind), x.pin.track, aiPins.tokenOf(x.pin)].join(':') : deleteData(x.imdb, x.pin, 'l') });
+      buttons.push({ text: '🗑 ألغِ ' + num + ' (' + short + (x.pin.season === undefined ? '' : ' · م' + x.pin.season) + ')', style: trackStyle(x.pin.kind), callback_data: x.engine === 'ai' ? ['pa', x.imdb, slotOf(x.pin.kind), x.pin.track, aiPins.tokenOf(x.pin)].join(':') : deleteData(x.imdb, x.pin, 'l') });
     });
-    if (flat.length > shown.length) lines.push('', rtl('+' + (flat.length - shown.length) + ' تثبيت آخر ما انعرض'));
     const kb = [];
     for (let i = 0; i < buttons.length; i += 2) kb.push(buttons.slice(i, i + 2));
+    const nav = [];
+    if (at > 0) nav.push({ text: 'السابق', callback_data: 'pl:' + (at - 1) });
+    if (at + 1 < pages) nav.push({ text: 'التالي', callback_data: 'pl:' + (at + 1) });
+    if (nav.length) kb.push(nav);
     return { text: lines.join('\n'), markup: { inline_keyboard: kb } };
   }
 
@@ -1001,24 +1022,49 @@ const pins = (() => {
     }
   }
 
-  async function setRow(cq, slot, track, targetId, pin) {
+  // Replaces the pin button of a notification (or its season choice rows) with `rows`.
+  async function swapRows(cq, slot, track, targetId, rows) {
     const kb = cq.message?.reply_markup?.inline_keyboard;
     if (!Array.isArray(kb) || !cq.message.chat) return;
+    const ours = new Set([cq.data, ...['pn', 'ps', 'pe', 'pb'].map(op => [op, slot, track, targetId].join(':'))]);
+    let placed = false;
+    const next = kb.flatMap(row => {
+      if (!row.some(item => ours.has(item.callback_data))) return [row.map(styledByData)];
+      if (placed) return [];
+      placed = true;
+      return rows;
+    });
+    await H.tg('editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: next } }).catch(() => {});
+  }
+
+  async function setRow(cq, slot, track, targetId, pin) {
     const button = noticeButton(slot, track, targetId, pin);
     if (Buffer.byteLength(button.callback_data) > 64) return;
-    const next = kb.map(row => row.map(item => (item.callback_data === cq.data ? button : styledByData(item))));
-    await H.tg('editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: next } }).catch(() => {});
+    await swapRows(cq, slot, track, targetId, [[button]]);
+  }
+
+  async function askScope(cq, m) {
+    const slot = m[1], track = +m[2], targetId = m[3];
+    if (!/^tt\d+:\d+:\d+$/.test(targetId)) { await H.answerCb(cq, 'التثبيت للمسلسلات فقط'); return; }
+    await srcpins.loadRemap(targetId);
+    const data = op => [op, slot, track, targetId].join(':');
+    await swapRows(cq, slot, track, targetId, [
+      [{ text: '📌 لهذا الموسم (' + srcpins.seasonOf(targetId) + ')', style: 'danger', callback_data: data('ps') },
+        { text: '📌 لكل المواسم', style: 'danger', callback_data: data('pe') }],
+      [{ text: '↩️ رجوع', callback_data: data('pb') }]
+    ]);
+    await H.answerCb(cq, 'تثبّت لهذا الموسم لو لكل المواسم؟');
   }
 
   const FAIL_TEXT = {
     db: 'قاعدة البيانات ما ردّت، جرّب مرة ثانية',
-    full: 'وصلت الحد الأعلى للتثبيتات لهذا المسلسل (' + srcpins.MAX_PINS_PER_SERIES + ')',
+    full: 'وصلت الحد الأعلى للتثبيتات (' + srcpins.MAX_PINS_PER_SERIES + ') لهذا الموسم أو لكل المواسم',
     noid: 'ما قدرت أحدد هوية هذا المصدر',
     bad: 'طلب غير صالح',
     changed: 'التثبيت اتغيّر أو هذا الزر قديم. افتح /pin حتى تشوف التثبيتات الحالية.'
   };
 
-  async function onPin(cq, m) {
+  async function onPin(cq, m, thisSeason) {
     const slot = m[1];
     const kind = srcpins.kindOf(slot);
     const track = +m[2];
@@ -1030,13 +1076,18 @@ const pins = (() => {
     if (!entry || !entry.url) { await H.answerCb(cq, 'ما لقيت معلومات هذا التراك (يمكن انمسح ترتيبه)'); return; }
     let title = null;
     try { title = notify && notify.titleOf ? await notify.titleOf(targetId, 'series') : null; } catch (e) { title = null; }
+    await srcpins.loadRemap(targetId);
+    const season = srcpins.seasonOf(targetId);
+    // A remapped episode's numbering differs from the season's, so it cannot anchor following the uploader.
+    const remapped = season !== Number(targetId.split(':')[1]);
     const pin = {
       kind, track,
       site: String(entry._site || entry._source || '').toLowerCase(),
       pack: srcpins.packOf(entry.url),
       name: String(entry.name || '').trim(),
       title: title || '',
-      origin: pinContinuity.originFrom(targetId, entry, srcpins)
+      origin: thisSeason && remapped ? null : pinContinuity.originFrom(targetId, entry, srcpins),
+      ...(thisSeason ? { season } : {})
     };
     const res = await srcpins.add(imdb, pin);
     if (!res.ok) { await H.answerCb(cq, FAIL_TEXT[res.reason] || 'تعذر التثبيت'); return; }
@@ -1045,8 +1096,10 @@ const pins = (() => {
       await setRow(cq, slot, track, targetId, res.pin);
       return;
     }
-    console.log('[تثبيت 📌] ' + imdb + ' ' + kindName(kind) + ' تراك ' + track + ' ⟵ ' + sourceLabel(pin.site) + ' ' + (pin.pack || pin.name));
-    await H.answerCb(cq, '📌 تم التثبيت');
+    console.log('[تثبيت 📌] ' + imdb + ' ' + kindName(kind) + ' تراك ' + track + ' (' + scopeLabel(pin.season) + ') ⟵ ' + sourceLabel(pin.site) + ' ' + (pin.pack || pin.name));
+    const overridden = !thisSeason && (await srcpins.allFor(imdb)).some(p => p.season === season && p.kind === kind);
+    await H.answerCb(cq, '📌 تم التثبيت' + (thisSeason ? ' للموسم ' + season : ' لكل المواسم') +
+      (overridden ? ' · الموسم ' + season + ' إله تثبيت خاص ويبقى هو الغالب' : ''));
     await setRow(cq, slot, track, targetId, res.pin);
     const chatId = cq.message && cq.message.chat && cq.message.chat.id;
     const lines = [rtl('📌 تم تثبيت المصدر'), ...pinLines(res.pin, imdb, true)];
@@ -1107,8 +1160,23 @@ const pins = (() => {
         }
         return;
       }
+      m = /^pl:(\d{1,3})$/.exec(data);
+      if (m) {
+        const view = listView(await listEngines() || [], +m[1]);
+        await H.answerCb(cq);
+        await H.tg('editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+          text: view.text, disable_web_page_preview: true, reply_markup: view.markup || { inline_keyboard: [] } }).catch(() => {});
+        return;
+      }
       m = /^pn:([sa]):(\d+):(.+)$/.exec(data);
-      if (m) return await onPin(cq, m);
+      if (m) return await askScope(cq, m);
+      m = /^p([se]):([sa]):(\d+):(.+)$/.exec(data);
+      if (m) return await onPin(cq, m.slice(1), m[1] === 's');
+      m = /^pb:([sa]):(\d+):(.+)$/.exec(data);
+      if (m) {
+        await setRow(cq, m[1], +m[2], m[3], null);
+        return await H.answerCb(cq);
+      }
       m = /^pu:([sa]):(\d+):(tt\d+:\d+:\d+):([1-4]):([0-9a-f]{16})$/.exec(data);
       if (m) return await onUnpinFromNotice(cq, m);
       m = /^pd:(tt\d+):([sa]):([1-4]):([lc]):([0-9a-f]{16})$/.exec(data);
@@ -1596,7 +1664,7 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
         const rows = [];
         const { track, score, reason, reference, duplicateOf, failed } = result;
         const rating = failed ? 'تعذّر فحصه' : score != null ? score + '/100' : group.compared === 1 ? 'المتاح' : 'بدون درجة';
-        lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(sourceLabel(track.site)) + ' · ' + latin(rating) + (result.pinned ? ' 📌' : '')));
+        lines.push(rtl(track.ext.toUpperCase() + ' ' + track.track + ' · ' + latin(sourceLabel(track.site)) + ' · ' + latin(rating) + (result.pinned ? ' 📌' + (result.pinSeason === undefined ? '' : ' م' + result.pinSeason) : '')));
         if (score != null && !duplicateOf) lines.push(rtl(reference ? 'المعنى مفحوص مقابل مرجع ' + latin(reference) + (result.dub ? ' · ترجمة دبلجة، الدليل أضعف' : '') : 'دون تقييم دقة المعنى'));
         if (duplicateOf) lines.push(rtl('مطابق لمحتوى تراك ' + duplicateOf));
         if (track.name) lines.push(rtl('اسم الرفع: ') + latin(track.name));
@@ -1649,7 +1717,8 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
     if (session.confirm) {
       const { id, current, token } = session.confirm;
       lines.push(rtl('⚠️ راح تستبدل التثبيت السابق ' + latin(current.site + ' · ' + (current.pack || current.name)) +
-        ' بالتراك ' + latin(id.toUpperCase()) + '.'));
+        ' بالتراك ' + latin(id.toUpperCase()) +
+        (session.confirm.season === undefined ? ' (لكل المواسم).' : ' (للموسم ' + session.confirm.season + ').')));
       rows.push([{ text: 'استبدل التثبيت', style: trackStyle(current.kind), callback_data: 'bc:' + session.token + ':' + token }, { text: 'إلغاء', callback_data: 'bnx:' + session.token + ':' + token }]);
     }
     await editMsg(session.msg, lines.join('\n').trimEnd(), { inline_keyboard: rows });
@@ -1742,7 +1811,35 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
     }
   }
 
-  async function bestPin(cq, session, id, expectedPin) {
+  const pinnable = (session, id) => {
+    const group = session.results.find(group => id?.startsWith(group.ext + '-'));
+    const selected = group?.entries.find(result => result.id === id);
+    return selected?.pin && (!selected.pinned || selected.track.source === 'subdl-extended') ? selected : null;
+  };
+
+  // Asks whether the pin is for the season being compared or for every season.
+  async function askPinScope(cq, session, id, back) {
+    const selected = pinnable(session, id);
+    if (!selected) return answerCb(cq, 'هذا الخيار غير متاح');
+    // SubDL Extended keeps its own pin, which has no season choice.
+    if (selected.track.source === 'subdl-extended') return bestPin(cq, session, id, null);
+    const season = Number(session.requested?.season);
+    session.stage = 'pinScope';
+    session.at = Date.now();
+    session.scope = { id, back };
+    await answerCb(cq);
+    const button = (text, op) => ({ text, style: trackStyle(selected.track.ext), callback_data: op + ':' + session.token + ':' + id });
+    await editMsg(session.msg, session.head.slice(0, 1).concat(
+      rtl('📌 تثبيت ' + latin(selected.track.ext.toUpperCase() + ' ' + selected.track.track + ' · ' + sourceLabel(selected.track.site))),
+      rtl('تثبّته لهذا الموسم لو لكل المواسم؟'),
+      rtl('ℹ️ تثبيت الموسم يغلب تثبيت كل المواسم.')
+    ).join('\n'), { inline_keyboard: [
+      [button('📌 لهذا الموسم (' + season + ')', 'bps'), button('📌 لكل المواسم', 'bpg')],
+      [{ text: '↩️ رجوع', callback_data: 'bpx:' + session.token + ':' + id }]
+    ] });
+  }
+
+  async function bestPin(cq, session, id, expectedPin, season) {
     const group = session.results.find(group => id?.startsWith(group.ext + '-'));
     const selected = group?.entries.find(result => result.id === id);
     if (!selected?.pin || (selected.pinned && selected.track.source !== 'subdl-extended')) return answerCb(cq, 'هذا الخيار غير متاح');
@@ -1758,18 +1855,28 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       }
       const originId = [session.imdb, session.requested?.season, session.requested?.episode].join(':');
       const origin = pinContinuity.originFrom(originId, selected.track, srcpins);
-      const r = await srcpins.add(session.imdb, { ...selected.pin, origin }, { expectedPin, moveToFirst: true });
+      const scope = season === undefined ? {} : { season };
+      const r = await srcpins.add(session.imdb, { ...selected.pin, origin, ...scope }, { expectedPin, moveToFirst: true });
+      const mark = () => {
+        for (const result of group.entries) if (result.pinSeason === season) result.pinned = false;
+        selected.pinned = true;
+        selected.pinSeason = season;
+      };
       if (r.ok) {
         session.confirm = null;
-        for (const result of group.entries) result.pinned = result === selected;
-        await answerCb(cq, '📌 تم تثبيت المصدر للحلقات الجاية');
+        mark();
+        const current = Number(session.requested?.season);
+        const overridden = season === undefined &&
+          (await srcpins.allFor(session.imdb)).some(p => p.season === current && p.kind === group.ext);
+        await answerCb(cq, '📌 تم تثبيت المصدر ' + (season === undefined ? 'لكل المواسم' : 'للموسم ' + season) +
+          (overridden ? ' · الموسم ' + current + ' إله تثبيت خاص ويبقى هو الغالب' : ''));
       } else if (r.reason === 'changed' && r.current) {
         if (srcpins.matches({ ...r.current, strictPack: true }, { url: selected.track.url, _site: selected.pin.site, name: selected.pin.name })) {
           session.confirm = null;
-          for (const result of group.entries) result.pinned = result === selected;
+          mark();
           await answerCb(cq, '📌 المصدر مثبّت بالفعل');
         } else {
-          session.confirm = { id, current: { ...r.current }, expectedPin: JSON.stringify(r.current), token: crypto.randomBytes(6).toString('hex') };
+          session.confirm = { id, season, current: { ...r.current }, expectedPin: JSON.stringify(r.current), token: crypto.randomBytes(6).toString('hex') };
           await answerCb(cq, 'تأكد من التثبيت السابق قبل استبداله');
         }
       } else {
@@ -1820,7 +1927,16 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       await answerCb(cq);
       return showCoverage(session, Number(arg));
     }
-    if (op === 'bsp' && session.stage === 'coverageResult' && session.report.result.id === arg) return bestPin(cq, session, arg, null);
+    if (op === 'bsp' && session.stage === 'coverageResult' && session.report.result.id === arg) {
+      return askPinScope(cq, session, arg, 'coverageResult');
+    }
+    if ((op === 'bps' || op === 'bpg' || op === 'bpx') && session.stage === 'pinScope' && session.scope.id === arg) {
+      if (op === 'bps') return bestPin(cq, session, arg, null, Number(session.requested?.season));
+      if (op === 'bpg') return bestPin(cq, session, arg, null);
+      session.stage = session.scope.back;
+      await answerCb(cq);
+      return session.stage === 'coverageResult' ? showCoverage(session) : bestShowResults(session);
+    }
     if (session.stage !== 'done') return answerCb(cq, 'الخيار غير متاح حالياً');
     if (op === 'bw' && !session.confirm) {
       const r = session.results.flatMap(g => g.entries).find(e => e.id === arg);
@@ -1845,9 +1961,9 @@ function createBestMenu({ tg, rtl, latin, loadCtx, getCtx, withTimeout, fetchTra
       await answerCb(cq);
       return bestShowResults(session);
     }
-    if (op === 'bp' && !session.confirm) return bestPin(cq, session, arg, null);
+    if (op === 'bp' && !session.confirm) return askPinScope(cq, session, arg, 'done');
     if ((op === 'bc' || op === 'bnx') && session.confirm?.token === arg) {
-      if (op === 'bc') return bestPin(cq, session, session.confirm.id, session.confirm.expectedPin);
+      if (op === 'bc') return bestPin(cq, session, session.confirm.id, session.confirm.expectedPin, session.confirm.season);
       session.confirm = null;
       await answerCb(cq, 'أُلغي الاستبدال');
       return bestShowResults(session);

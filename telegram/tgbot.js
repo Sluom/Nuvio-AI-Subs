@@ -832,7 +832,7 @@ async function selectCompletionTrack(b, tracks) {
   const valid = (tracks || []).filter(t => !t.ai && t.ext === b.ext && t.track >= 1 && t.path && t.url)
     .sort((a,z) => a.track - z.track);
   if (!valid.length) return null;
-  const pins = (await srcpins.forSeries(b.targetId || valid[0].targetId)).filter(p => p.kind === b.ext).sort((a,z) => a.track - z.track);
+  const pins = (await srcpins.forSeries(valid[0].targetId || b.targetId)).filter(p => p.kind === b.ext).sort((a,z) => a.track - z.track);
   for (const pin of pins) {
     const match = valid.find(t => t.source && srcpins.matches({ ...pin, strictPack: true }, { _site: t.source, url: t.url, name: t.name }));
     if (match) return match;
@@ -1268,7 +1268,7 @@ const { createBatchController } = require('./telegram-support');
 const {
   GAP_CHOICES_MIN, gapMinOf, batchLineText, BATCH_PICK_TEXT, takeCount, askCount,
   onCountCallback, getMeta, seriesPlan, nextInSeries, allBatchPlan, leftInSeason,
-  nextOf, pickBatchTrack, recoverBatches, onBatchResume,
+  nextOf, pickBatchTrack, batchPinFor, recoverBatches, onBatchResume,
   onBatchResult, onBatchDownload, onBatchRetryCallback, startBatch, stopBatch,
   startBatchRecovery, stopBatchRecovery, isBatchActive
 } = createBatchController({
@@ -1505,7 +1505,7 @@ async function retryAiPath(path, batch) {
   return { state: started === null ? 'failed' : started ? 'started' : 'ready' };
 }
 async function onAiAction(cq) {
-  const m = /^aj:([drpu]):([a-f0-9]{24})$/.exec(String(cq.data || ''));
+  const m = /^aj:([drpusgb]):([a-f0-9]{24})$/.exec(String(cq.data || ''));
   if (!m || aiActionsInFlight.has(m[2])) return answerCb(cq, 'جاري تنفيذ الإجراء أو أن الزر قديم.');
   aiActionsInFlight.add(m[2]);
   try {
@@ -1541,31 +1541,65 @@ async function onAiAction(cq) {
       return answerCb(cq, ok ? (m[1] === 'u' ? 'أُلغي تثبيت SubDL Extended' : 'تم تثبيت SubDL Extended لهذا المسلسل') : 'تعذّر تعديل تثبيت SubDL Extended');
     }
     const item = { url: d.url, _site: d.site, name: d.name, lang: d.pinLang || 'eng', _packPin: d._packPin };
-    const current = await aiPins.forSeries(d.id);
-    const hit = current.find(p => p.kind === d.ext && (aiPins.matches(p, item) || pinContinuity.matchesReceipt(p, item, aiPins)));
+    const all = await aiPins.allFor(d.id);
     if (m[1] === 'u') {
-      if (!hit || d.pinToken !== aiPins.tokenOf(hit)) return answerCb(cq, 'تغيّر التثبيت؛ افتح /pin من جديد.');
-      const r = await aiPins.remove(d.id, hit.kind, hit.track, d.pinToken);
-      return answerCb(cq, r.ok ? 'أُلغي تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + hit.track : '') + '.' : 'تعذّر إلغاء التثبيت.');
+      const gone = all.find(p => p.kind === d.ext && aiPins.tokenOf(p) === d.pinToken);
+      if (!gone) return answerCb(cq, 'تغيّر التثبيت؛ افتح /pin من جديد.');
+      const r = await aiPins.remove(d.id, gone.kind, gone.track, d.pinToken);
+      return answerCb(cq, r.ok ? 'أُلغي تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + gone.track : '') + '.' : 'تعذّر إلغاء التثبيت.');
+    }
+    await aiPins.loadRemap(d.id);
+    const season = aiPins.seasonOf(d.id);
+    const remapped = season !== Number(d.id.split(':')[1]);
+    // Replace the pin button (or the season choice rows) of this notification.
+    const swapPinRows = async rows => {
+      const keyboard = cq.message.reply_markup?.inline_keyboard;
+      if (!keyboard) return;
+      const ours = new RegExp('^aj:[psgb]:' + m[2] + '$');
+      let placed = false;
+      const next = keyboard.flatMap(row => {
+        if (!row.some(btn => ours.test(btn.callback_data || ''))) return [row];
+        if (placed) return [];
+        placed = true;
+        return rows;
+      });
+      await tg('editMessageReplyMarkup', { chat_id: chat, message_id: cq.message.message_id, reply_markup: { inline_keyboard: next } });
+    };
+    if (m[1] === 'b') {
+      await swapPinRows([[{ text: '📌 ثبّت هذا المصدر' + (d.ext === 'ass' ? ' · ASS ' + shown : ''), callback_data: 'aj:p:' + m[2] }]]);
+      return answerCb(cq);
     }
     if (!d.site || !aiJobs.releaseName(d.name)) return answerCb(cq, 'ما عندي اسم إصدار يكفي لتثبيت هذا المصدر.');
-    const currentSlot = current.find(p => p.kind === d.ext && p.track === d.n);
+    if (m[1] === 'p') {
+      await swapPinRows([
+        [{ text: '📌 لهذا الموسم (' + season + ')', callback_data: 'aj:s:' + m[2] }, { text: '📌 لكل المواسم', callback_data: 'aj:g:' + m[2] }],
+        [{ text: '↩️ رجوع', callback_data: 'aj:b:' + m[2] }]
+      ]);
+      return answerCb(cq, 'تثبّت لهذا الموسم لو لكل المواسم؟');
+    }
+    const scope = m[1] === 's' ? season : undefined;
+    const scoped = all.filter(p => p.season === scope);
+    const hit = scoped.find(p => p.kind === d.ext && (aiPins.matches(p, item) || pinContinuity.matchesReceipt(p, item, aiPins)));
+    const currentSlot = scoped.find(p => p.kind === d.ext && p.track === d.n);
     if (currentSlot && !hit) return answerCb(cq, 'هذا المكان مثبّت بمصدر آخر. ألغِه أولاً من /pin.');
     const title = await notify.titleOf(d.id, 'series').catch(() => '');
     const archive = /^(?:subdl|tsubdl)$/.test(normalizeSourceId(d.site)) ? srcpins.packOf(d.url) : '';
     const r = await aiPins.add(d.id, { kind: d.ext, track: d.n, site: d.site, name: d.name, lang: item.lang, title,
-      origin: pinContinuity.originFrom(d.id, item, aiPins),
+      ...(scope === undefined ? {} : { season: scope }),
+      origin: scope !== undefined && remapped ? null : pinContinuity.originFrom(d.id, item, aiPins),
       ...(/^\d+-\d+$/.test(archive) ? { rescuePack: archive } : {}) },
       { expectedPin: currentSlot ? JSON.stringify(currentSlot) : null });
-    await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + shown : '') + '.' : 'تعذّر تثبيت المصدر.');
+    const overridden = r.ok && scope === undefined && all.some(p => p.season === season && p.kind === d.ext);
+    await answerCb(cq, r.ok ? 'تم تثبيت مصدر AI' + (d.ext === 'ass' ? ' — ASS ' + shown : '') +
+      (scope === undefined ? ' لكل المواسم' : ' للموسم ' + scope) + '.' +
+      (overridden ? ' الموسم ' + season + ' إله تثبيت خاص ويبقى هو الغالب.' : '') : 'تعذّر تثبيت المصدر.');
     if (r.ok && cq.message.reply_markup?.inline_keyboard) {
       const pinToken = aiPins.tokenOf(r.pin);
       const descriptor = { ...d, pinToken };
       const token = aiJobs.digest(d.key, 'unpin', pinToken);
       if (await db.saveDoc('ai-action', token, descriptor)) {
-        const rows = cq.message.reply_markup.inline_keyboard.map(row => row.map(btn => btn.callback_data === cq.data
-          ? { text: '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + r.pin.track : '') + ' ✓ (اضغط للإلغاء)', callback_data: 'aj:u:' + token } : btn));
-        await tg('editMessageReplyMarkup', { chat_id: chat, message_id: cq.message.message_id, reply_markup: { inline_keyboard: rows } });
+        await swapPinRows([[{ text: '📌 مثبّت' + (d.ext === 'ass' ? ' · ASS ' + r.pin.track : '') +
+          (r.pin.season === undefined ? ' · كل المواسم' : ' · موسم ' + r.pin.season) + ' ✓ (اضغط للإلغاء)', callback_data: 'aj:u:' + token }]]);
       }
     }
   } catch (e) {
@@ -1604,14 +1638,14 @@ async function handleUpdate(u) {
       await answerCb(cq, 'جاري جلب الترجمات');
       return onRequest(chatId, target, 0);
     }
-    if (cq && /^(?:br|bi|bp|bc|bnx|bw|bv|bsm|bsr|bsb|bsv|bsp):/.test(data)) return await onBestCallback(cq);
+    if (cq && /^(?:br|bi|bp|bc|bnx|bw|bv|bsm|bsr|bsb|bsv|bsp|bps|bpg|bpx):/.test(data)) return await onBestCallback(cq);
     if (cq && /^aj:/.test(data)) return await onAiAction(cq);
     if (cq && /^go:/.test(data)) return await onGoCallback(cq);
     if (cq && /^rr:/.test(data)) return await onRerequestCallback(cq);
     if (cq && /^pk:/.test(data)) return await getter.pack.callback(cq);
     if (cq && /^gt:/.test(data)) return await getter.onGetCallback(cq);
     if (cq && /^dl:/.test(data)) return await getter.onDlCallback(cq);
-    if (cq && /^p[nuda]:/.test(data)) return await pinner.onPinCallback(cq);
+    if (cq && /^p[nudasebl]:/.test(data)) return await pinner.onPinCallback(cq);
     if (cq && /^fd:/.test(data)) return await onFindCallback(cq);
     if (cq && /^fs:/.test(data)) {
       if (!startSearch(() => onSmartCallback(cq))) await answerCb(cq, SEARCH_BUSY_TEXT);
@@ -1782,5 +1816,5 @@ loadCtx().catch(() => {});
 
 module.exports = {
   start, stop, batchDispatch: batchState.dispatchState, holdBatchEpisode: batchState.holdEpisode, noteTrack, noteAiTrack, registerAiClear, registerAraClear, noteContext, onDrop, registerCompletionLive: fn => { completionLive = fn; }, enabled: ENABLED,
-  _t: { recoverBatches, seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive }
+  _t: { recoverBatches, seriesPlan, nextInSeries, sendSettings, onSettingsCallback, onSlotsCmd, settingsText, settingsKeyboard, currentSlots, handleUpdate, keyOf, hashOf, parseRequest, fetchTracks, startPath, askCount, startBatch, stopBatch, pickBatchTrack, batchPinFor, onBatchResult, onAiAction, leftInSeason, nextOf, getMeta, clearEpisode, clearTrack, clearOrder, configWithModel, swapPathConfig, trackRows, askOrder, onOrderTarget, orderAsks, getPendingOrder: () => pendingOrder, checkDbSize, reqs, finds, parseFind, parseQuery, parseEpisode, isPlainSearchText, cinemetaSearch, mergeResults, nameSim, foldText, osaDistance, jaroWinkler, trigramSim, extractJson, rankItems, onFind, getPendingEp: () => search.getPendingEp(), idle: () => lastSearch, isSearchBusy: () => searchBusy, getCtx: () => ctx, isBatchActive }
 };

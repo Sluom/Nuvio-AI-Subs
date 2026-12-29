@@ -1632,6 +1632,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         };
         const serveSaved = async saved => {
             finalTargetId = saved.finalTargetId || targetId;
+            srcpins.noteRemap(finalTargetId, targetId);
             if (!extendedId && /^tt\d+(?::\d+:\d+)?$/.test(finalTargetId)) extendedId = finalTargetId;
             console.log('[قائمة محفوظة 📦] ' + targetId + ' ⟵ جاهزة من قاعدة التراكات بدون طلب للمواقع' + (isPrefetch ? ' (خلفية)' : ''));
             const pins = priorityPins ? await srcpins.forSeries(finalTargetId) : [];
@@ -1744,6 +1745,7 @@ app.get(['/subtitles/:type/:reqId(*)', '/:config/subtitles/:type/:reqId(*)'], as
         if (!originalKitsuId && /^tt\d+:\d+:\d+$/.test(finalTargetId)) {
             const alt = await resolveAbsoluteTtId(finalTargetId);
             if (alt) {
+                srcpins.noteRemap(alt, finalTargetId);
                 finalTargetId = alt;
                 finalType = 'series';
                 const mappedList = await readSaved(alt);

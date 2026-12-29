@@ -712,6 +712,32 @@ const externalTracks = (() => {
   return { owner, digest, token, collection, binding, bind, authorized, list, get, change, save, blob, original };
 })();
 
+// An episode without results is re-requested as tt:1:<absolute number>; its pins still belong to the original season.
+const pinSeasonRemaps = (() => {
+  const known = new Map();
+  const keyOf = id => 'pin_season_' + id;
+  const form = /^(tt\d+):(\d+):\d+$/;
+  function note(remapped, original) {
+    const to = form.exec(String(remapped || '')), from = form.exec(String(original || ''));
+    if (!to || !from || to[1] !== from[1] || Number(to[2]) !== 1 || Number(from[2]) <= 1) return;
+    const season = Number(from[2]);
+    if (known.get(remapped) === season) return;
+    known.set(remapped, season);
+    if (known.size > 500) known.delete(known.keys().next().value);
+    Promise.resolve().then(() => database.saveDoc('job', keyOf(remapped), { season })).catch(() => {});
+  }
+  async function load(id) {
+    if (known.has(id)) return;
+    let timer;
+    const doc = await Promise.race([
+      Promise.resolve().then(() => database.loadDoc('job', keyOf(id))),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })
+    ]).catch(() => null).finally(() => clearTimeout(timer));
+    if (Number.isInteger(doc?.season)) known.set(id, doc.season);
+  }
+  return { note, load, get: id => known.get(id) };
+})();
+
 const createSourcePins = (engine = 'ara') => {
   const keyOf = imdb => engine === 'ai' ? 'ai:' + imdb : imdb;
   const { releaseName } = require('./core-support').aiJobs;
@@ -731,6 +757,21 @@ const createSourcePins = (engine = 'ara') => {
 
   const imdbOf = id => { const m = /^(tt\d+)/.exec(String(id || '')); return m ? m[1] : ''; };
   const kindOf = k => (k === 'a' || k === 'ass' ? 'ass' : (k === 's' || k === 'srt' ? 'srt' : ''));
+  // A pin without `season` covers every season; a pin with `season` covers that season only.
+  const validSeason = v => Number.isInteger(v) && v >= 0;
+  const seasonOf = id => {
+    const m = /^tt\d+:(\d+):\d+/.exec(String(id || ''));
+    return m ? pinSeasonRemaps.get(String(id)) ?? Number(m[1]) : null;
+  };
+  const seasonArg = (id, season) => season === undefined ? seasonOf(id)
+    : (season !== null && /^\d+$/.test(String(season)) ? Number(season) : null);
+
+  // The season's own pins replace the all-season pins of the same kind (SRT or ASS).
+  function forSeason(pins, season) {
+    const own = season === null ? [] : pins.filter(p => p.season === season);
+    const owned = new Set(own.map(p => p.kind));
+    return own.concat(pins.filter(p => p.season === undefined && !owned.has(p.kind)));
+  }
 
   function packOf(url) {
     const u = String(url || '').trim();
@@ -758,7 +799,8 @@ const createSourcePins = (engine = 'ara') => {
 
   function tokenOf(pin) {
     return crypto.createHash('sha256')
-      .update(JSON.stringify([pin.kind, pin.track, pinKeySite(pin.site), pin.pack, pin.name, pin.at, pin.revision, ...(engine === 'ai' ? [pin.lang] : [])]))
+      .update(JSON.stringify([pin.kind, pin.track, pinKeySite(pin.site), pin.pack, pin.name, pin.at, pin.revision, ...(engine === 'ai' ? [pin.lang] : []),
+        ...(pin.season === undefined ? [] : ['s' + pin.season])]))
       .digest('hex').slice(0, 16);
   }
 
@@ -828,11 +870,27 @@ const createSourcePins = (engine = 'ara') => {
 
   const clean = v => {
     const arr = v && Array.isArray(v.pins) ? v.pins : [];
-    return arr.filter(p => p && kindOf(p.kind) && Number.isInteger(p.track) && p.track >= 1 && p.track <= 4)
+    return arr.filter(p => p && kindOf(p.kind) && Number.isInteger(p.track) && p.track >= 1 && p.track <= 4 &&
+        (p.season === undefined || validSeason(p.season)))
       .map(p => sourceId(p.site) === p.site ? p : { ...p, site: sourceId(p.site) });
   };
 
-  async function forSeries(id) {
+  async function forSeries(id, season) {
+    const pins = await allFor(id);
+    if (!pins.some(p => p.season !== undefined)) return pins;
+    if (season === undefined) await loadRemap(id);
+    return forSeason(pins, seasonArg(id, season));
+  }
+
+  async function loadRemap(id) {
+    if (/^tt\d+:1:\d+$/.test(String(id || ''))) await pinSeasonRemaps.load(String(id));
+  }
+
+  async function hasSeasonPins(id) {
+    return (await allFor(id)).some(p => p.season !== undefined);
+  }
+
+  async function allFor(id) {
     const imdb = imdbOf(id);
     if (!imdb) return [];
     const hit = mem.get(imdb);
@@ -875,9 +933,9 @@ const createSourcePins = (engine = 'ara') => {
     return at > 0 && (!savedAt || at > savedAt);
   }
 
-  function peek(id) {
+  function peek(id, season) {
     const hit = mem.get(imdbOf(id));
-    return hit ? hit.pins.slice() : [];
+    return hit ? forSeason(hit.pins, seasonArg(id, season)) : [];
   }
 
   function serialized(fn) {
@@ -912,24 +970,26 @@ const createSourcePins = (engine = 'ara') => {
   async function add(id, pin, options = {}) {
     const imdb = imdbOf(id);
     const kind = kindOf(pin && pin.kind);
-    if (!imdb || !kind || !(pin.track >= 1 && pin.track <= 4)) return { ok: false, reason: 'bad' };
+    if (!imdb || !kind || !(pin.track >= 1 && pin.track <= 4) ||
+        (pin.season !== undefined && !validSeason(pin.season))) return { ok: false, reason: 'bad' };
     return serialized(async () => {
       const cur = await readFresh(imdb);
       if (cur === null) return { ok: false, reason: 'db' };
-      const old = cur.find(p => p.kind === kind && p.track === pin.track) || null;
+      const sameScope = p => p.season === pin.season;
+      const old = cur.find(p => sameScope(p) && p.kind === kind && p.track === pin.track) || null;
       if (options.expectedPin !== undefined && (old ? JSON.stringify(old) : null) !== pinSnapshot(options.expectedPin)) {
         return { ok: false, reason: 'changed', current: old };
       }
       if (!options.moveToFirst) {
         const identity = { ...pin, site: sourceId(String(pin.site || '').toLowerCase()), name: String(pin.name || '').slice(0, 200) };
-        const existing = cur.find(p => p.kind === kind && sameRelease(p, identity));
+        const existing = cur.find(p => sameScope(p) && p.kind === kind && sameRelease(p, identity));
         if (existing) {
           mem.set(imdb, { at: Date.now(), pins: cur });
           return { ok: true, already: true, pin: existing };
         }
       }
       const next = cur.filter(p => {
-        if (p.kind !== kind) return true;
+        if (p.kind !== kind || !sameScope(p)) return true;
         if (p.track === pin.track) return false;
         return !options.moveToFirst || !sameRelease(p, pin);
       });
@@ -940,6 +1000,7 @@ const createSourcePins = (engine = 'ara') => {
         name: String(pin.name || '').slice(0, 200),
         title: String(pin.title || '').slice(0, 80),
         ...(pin.origin ? { origin: pin.origin } : {}),
+        ...(pin.season === undefined ? {} : { season: pin.season }),
         at: new Date().toISOString(),
         ...(engine === 'ai' ? { lang: String(pin.lang || ''),
           ...(/^\d+-\d+$/.test(pin.rescuePack || '') ? { rescuePack: pin.rescuePack } : {}) } : {}),
@@ -947,8 +1008,9 @@ const createSourcePins = (engine = 'ara') => {
       };
       if (!rec.pack && !rec.name) return { ok: false, reason: 'noid' };
       next.push(rec);
-      if (next.length > MAX_PINS_PER_SERIES) return { ok: false, reason: 'full' };
-      next.sort((a, b) => (a.kind === b.kind ? a.track - b.track : (a.kind < b.kind ? -1 : 1)));
+      if (next.filter(sameScope).length > MAX_PINS_PER_SERIES) return { ok: false, reason: 'full' };
+      next.sort((a, b) => (a.season ?? -1) - (b.season ?? -1) ||
+        (a.kind === b.kind ? a.track - b.track : (a.kind < b.kind ? -1 : 1)));
       const ok = await save(imdb, next);
       return ok ? { ok: true, replaced: old, pin: rec } : { ok: false, reason: 'db' };
     });
@@ -961,8 +1023,8 @@ const createSourcePins = (engine = 'ara') => {
     return serialized(async () => {
       const cur = await readFresh(imdb);
       if (cur === null) return { ok: false, reason: 'db' };
-      const gone = cur.find(p => p.kind === kind && p.track === track) || null;
-      if (!gone || tokenOf(gone) !== expectedToken) return { ok: false, reason: 'changed' };
+      const gone = cur.find(p => p.kind === kind && p.track === track && tokenOf(p) === expectedToken) || null;
+      if (!gone) return { ok: false, reason: 'changed' };
       const ok = await save(imdb, cur.filter(p => p !== gone));
       return ok ? { ok: true, removed: gone } : { ok: false, reason: 'db' };
     });
@@ -996,7 +1058,7 @@ const createSourcePins = (engine = 'ara') => {
     return pin ? { state: 'missing', pin } : { state: 'none', pin: null };
   }
 
-  return { onChange, forSeries, changedAt, changedSince, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
+  return { onChange, forSeries, allFor, hasSeasonPins, seasonOf, loadRemap, noteRemap: pinSeasonRemaps.note, changedAt, changedSince, peek, add, remove, listAll, statusFor, applyPins, firstSlots, matches, tokenOf, packOf, imdbOf, kindOf, MAX_PINS_PER_SERIES };
 };
 const sourcePins = createSourcePins();
 const aiSourcePins = createSourcePins('ai');

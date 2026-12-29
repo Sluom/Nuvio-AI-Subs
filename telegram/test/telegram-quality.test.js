@@ -516,6 +516,8 @@ test('Telegram result pages retain format buttons, witness, coverage-only action
   assert.match(edits.at(-1).text, /علي/);
   assert.equal(pinCalls, 0);
   await press('bp', 'srt-1');
+  assert.equal(pinCalls, 0);
+  await press('bpg', 'srt-1');
   assert.equal(s.confirm.id, 'srt-1');
   assert.ok(!s.results[0].entries[0].pinned);
   await press('bc', s.confirm.token);
